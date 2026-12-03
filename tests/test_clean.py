@@ -92,7 +92,7 @@ def test_cli_warns_on_overlap_before_the_approved_line(home, repo, capsys):
     make_plan(home, repo, "pa", "approved", {"s1": ["a.py"]})
     make_plan(home, repo, "pb", "awaiting_approval", {"s1": ["a.py"]})
 
-    assert cli.main(["approve", "pb"]) == 0
+    assert cli.main(["approve", "pb", "--confirm"]) == 0
     cap = capsys.readouterr()
     assert "warning: plan pb shares files with plan pa: a.py" in cap.err
     assert cap.out.startswith("approved: running in the background")

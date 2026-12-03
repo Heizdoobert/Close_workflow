@@ -120,9 +120,9 @@ def test_gate_skips_missing_tools_and_catches_syntax(tmp_path, monkeypatch):
 
 def test_cli_message_and_enqueue(fake_redis, capsys, monkeypatch):
     monkeypatch.delenv("FLOW_EXEC", raising=False)
-    assert cli.main(["task: hello"]) == 0
+    assert cli.main(["task: hello", "--confirm"]) == 0
     assert "Task stored in Redis with ID" in capsys.readouterr().out
-    assert cli.main(["enqueue", "later"]) == 0
+    assert cli.main(["enqueue", "later", "--confirm"]) == 0
     tid = capsys.readouterr().out.strip()
     assert cli.main(["status", tid]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "queued"
@@ -131,7 +131,7 @@ def test_cli_message_and_enqueue(fake_redis, capsys, monkeypatch):
 
 def test_cli_redis_down_is_a_clean_error(monkeypatch, capsys):
     monkeypatch.setenv("REDIS_PORT", "1")
-    assert cli.main(["x"]) == 1
+    assert cli.main(["x", "--confirm"]) == 1
     assert "Failed to reach Redis" in capsys.readouterr().err
 
 
@@ -163,7 +163,7 @@ def test_enqueued_task_follows_the_callers_model_policy(fake_redis, capsys, monk
     monkeypatch.setattr(agents, "call", lambda chain, prompt, o, trace=None: (chains.append(chain), (agents.Result(True, "ok", backend=chain[0]), 0.0, {}))[1])
     monkeypatch.setattr(bridge, "recall", lambda m: "")
     monkeypatch.setattr(bridge, "learn", lambda *a: None)
-    assert cli.main(["enqueue", "do it", "--model", "gemini-3.8-flash-high"]) == 0
+    assert cli.main(["enqueue", "do it", "--model", "gemini-3.8-flash-high", "--confirm"]) == 0
     tid = capsys.readouterr().out.strip()
     assert (engine.INCOMING / f"{tid}.txt").read_text(encoding="utf-8") == "do it"
     engine.execute(tid, "do it")
@@ -179,7 +179,7 @@ def test_require_model_refuses_a_caller_that_does_not_name_its_model(fake_redis,
     monkeypatch.setattr(cli.plan, "create", lambda *a: pytest.fail("a plan was drafted without a model"))
     assert cli.main(["enqueue", "do it"]) == 1 and cli.main(["plan", "a goal"]) == 1
     assert "--model" in capsys.readouterr().err and not list(engine.INCOMING.glob("*.txt"))
-    assert cli.main(["enqueue", "do it", "--model", "gemini-3.8-flash-high"]) == 0
+    assert cli.main(["enqueue", "do it", "--model", "gemini-3.8-flash-high", "--confirm"]) == 0
 
 
 def _fake_agent(monkeypatch, text, seen=None):
@@ -197,7 +197,7 @@ def test_enqueued_task_runs_in_the_callers_folder_not_the_engine(fake_redis, cap
     seen = []
     _fake_agent(monkeypatch, "ok", seen)
     monkeypatch.chdir(proj)
-    assert cli.main(["enqueue", "review this"]) == 0
+    assert cli.main(["enqueue", "review this", "--confirm"]) == 0
     tid = capsys.readouterr().out.strip()
     engine.execute(tid, "review this")
     assert seen == [str(proj)] and engine.status(tid)["workdir"] == str(proj)

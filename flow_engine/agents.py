@@ -39,6 +39,27 @@ BASH_ALLOW = os.environ.get("FLOW_BASH_ALLOW", "Bash(python3:*) Bash(python:*) B
 PERMANENT = re.compile(r"\b(401|403)\b|api key|unauthori[sz]ed|forbidden|expired|invalid (model|argument)|(model|command) .{0,40}not found|unknown model|unsupported model|billing|"
                        r"OCI runtime|no such file or directory|exec failed|permission denied|docker daemon|not found in \$PATH", re.I)
 GPT_OSS = "gpt-oss-120b-medium"  # the model id `agy models` lists for GPT-OSS 120B
+# The three model defaults below are read from the environment at call time, so a user
+# can swap any of them (e.g. to qwen3.8:27B-256K) without editing code. The values here
+# are only the backward-compatible defaults.
+_DEFAULT_CODE_MODEL = "gpt-oss-120b-medium"      # hands-on work when the caller is a Gemini Flash parent -> FLOW_CODE_MODEL
+_DEFAULT_GENERAL_MODEL = "gemini-3.8-flash-low"  # planner/review/SHIP fallback when the caller is a Gemini Flash parent -> FLOW_GENERAL_MODEL
+_DEFAULT_AGY_MODEL = "gpt-oss-120b-medium"       # agy backend default when no model is given -> FLOW_AGY_MODEL
+
+
+def code_model() -> str:
+    """Model for hands-on sub-agent work (env-overridable, default GPT-OSS 120B)."""
+    return os.environ.get("FLOW_CODE_MODEL") or _DEFAULT_CODE_MODEL
+
+
+def general_model() -> str:
+    """Fallback model for planner/review/SHIP sub-agent work (env-overridable, default gemini-3.8-flash-low)."""
+    return os.environ.get("FLOW_GENERAL_MODEL") or _DEFAULT_GENERAL_MODEL
+
+
+def agy_default_model() -> str:
+    """agy backend's model when none is specified (env-overridable, default GPT-OSS 120B)."""
+    return os.environ.get("FLOW_AGY_MODEL") or _DEFAULT_AGY_MODEL
 
 # USD per million tokens (input, output) for the agy models in use. These are estimates: check them against the provider's price list.
 # Keys are regexes matched against the model id; the longest matching key wins.
@@ -154,17 +175,6 @@ def _slot():
             _release_file_slot(f)
     finally:
         sem.release()
-
-
-@contextmanager
-def slot():
-    """Hold one FLOW_MAX_AGENTS slot, the same one an agent call takes.
-
-    Used by the tests gate and plan.accept, so they share FLOW_MAX_AGENTS with agents
-    instead of running several full suites at once.
-    """
-    with _slot():
-        yield
 
 
 def new_group():
@@ -380,7 +390,7 @@ def agy_cost(model, tokens):
 
 def run_agy(model, prompt, o):
     exe = os.environ.get("FLOW_AGY") or shutil.which("agy")
-    model = model or GPT_OSS
+    model = model or agy_default_model()
     name = f"agy:{model}"
     if not exe:
         return _fail("agy CLI not found", name, False)
@@ -466,11 +476,35 @@ def policy_chain(parent_model, role="code"):
     Gemini Flash parent  -> role "code" (map, steps, scout: all hands-on work): GPT-OSS 120B pinned, persistent retries, never Gemini: if it cannot be called the work fails.
                             role "general" (planner, review, SHIP): Gemini itself, then the lighter one."""
     m = (parent_model or "").lower()
+    if os.environ.get("FLOW_POLICY", "").strip().lower() in ("off", "0", "false"):
+        return []  # policy disabled: never rewrite the caller's model choice
     if re.search(r"gpt-?oss.*120b", m):
         return [f"agy:{parent_model}!"]
     if "gemini" in m and "flash" in m:
-        return [f"agy:{GPT_OSS}!"] if role in ("code", "explorer") else [f"agy:{parent_model}", "agy:gemini-3.8-flash-low"]
+        return [f"agy:{code_model()}!"] if role in ("code", "explorer") else [f"agy:{parent_model}", f"agy:{general_model()}"]
     return []
+
+
+def require_confirm(action: str, rest) -> None:
+    """Mandatory human gate before flow-task acts: refuse unless the user confirmed.
+
+    `rest` is the raw argv after the command word. Confirmed by any of: `--confirm`,
+    or env FLOW_ASK_USER=0 (automation escape, e.g. the listener), or a yes typed here.
+    Without a terminal and without a confirmation it raises ValueError (clean CLI error)
+    instead of silently spending tokens. `action` names what was about to run (enqueue/approve).
+    """
+    if os.environ.get("FLOW_ASK_USER", "1") not in ("0", "off", "false") and "--confirm" not in rest:
+        isatty = getattr(sys.stdin, "isatty", None)
+        if not (isatty is not None and isatty() and getattr(sys.stdout, "isatty", lambda: False)()):
+            raise ValueError(
+                f"flow-task {action} is refused: a human has not confirmed this run.\n"
+                f"  confirm now:        flow-task {action} ... --confirm\n"
+                f"  or ask the user and re-run; automation may set FLOW_ASK_USER=0"
+            )
+        print(f"flow-task {action}: which model should run this, and do you approve? (y/n) ")
+        answer = sys.stdin.readline().strip().lower()
+        if answer not in ("y", "yes"):
+            raise ValueError(f"flow-task {action} cancelled by the user (no approval given)")
 
 
 def require_model(parent_model):
@@ -484,7 +518,7 @@ def chain_from_env(default=None, parent_model=None, role="code"):
     Per-role overrides win first: FLOW_CODE_BACKENDS (hands: map, steps), FLOW_EXPLORER_BACKENDS (scout)."""
     role_env = {"code": "FLOW_CODE_BACKENDS", "explorer": "FLOW_EXPLORER_BACKENDS"}.get(role)
     if role_env and os.environ.get(role_env):
-        return [s2.strip() for s2 in os.environ[role_env].split(",") if s2.strip()]
+        return [s.strip() for s in os.environ[role_env].split(",") if s.strip()]
     if os.environ.get("FLOW_BACKENDS"):  # an explicit chain always wins
         return [s.strip() for s in os.environ["FLOW_BACKENDS"].split(",") if s.strip()]
     chain = policy_chain(parent_model or os.environ.get("FLOW_PARENT_MODEL"), role)

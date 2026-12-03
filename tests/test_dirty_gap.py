@@ -61,9 +61,9 @@ def test_a_plan_approved_with_dirty_files_refuses_to_run_after_the_list_changes(
 
 def test_cli_approve_refuses_then_allow_dirty_flag_approves(env, capsys):
     pid = _dirty_plan(env)
-    assert cli.main(["approve", pid]) == 1
+    assert cli.main(["approve", pid, "--confirm"]) == 1
     assert "--allow-dirty" in capsys.readouterr().err
-    assert cli.main(["approve", pid, "--wait", "--allow-dirty"]) == 0
+    assert cli.main(["approve", pid, "--wait", "--allow-dirty", "--confirm"]) == 0
     assert _state(env, pid)["dirty_approved"] == ["?? scratch.txt"]
 
 
