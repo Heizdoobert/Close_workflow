@@ -185,7 +185,7 @@ def _run_gates(root, allowed):
             cfg = os.path.join(td, "gitleaks.toml")
             with open(cfg, "w", encoding="utf-8") as fh:
                 fh.write("[extend]\nuseDefault = true\n")  # pinned: a .gitleaks.toml in the tree cannot allowlist its own keys
-            r = _run(root, ["gitleaks", "dir", ".", "--no-banner", "--redact", "--ignore-gitleaks-allow", "-c", cfg, "-r", rep, "-f", "json"], timeout=120)
+            r = _run(root, ["gitleaks", "detect", "--source", ".", "--no-banner", "--redact", "--ignore-gitleaks-allow", "-c", cfg, "-r", rep, "-f", "json"], timeout=120)
             found = json.load(open(rep)) if os.path.exists(rep) and os.path.getsize(rep) else []
             gates["secrets"] = {"ok": r.returncode == 0, "engine": "gitleaks", "findings": [f"{f['File']}:{f['StartLine']} {f['RuleID']}" for f in found][:10]}
     else:
