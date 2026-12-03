@@ -39,9 +39,8 @@ BASH_ALLOW = os.environ.get("FLOW_BASH_ALLOW", "Bash(python3:*) Bash(python:*) B
 PERMANENT = re.compile(r"\b(401|403)\b|api key|unauthori[sz]ed|forbidden|expired|invalid (model|argument)|(model|command) .{0,40}not found|unknown model|unsupported model|billing|"
                        r"OCI runtime|no such file or directory|exec failed|permission denied|docker daemon|not found in \$PATH", re.I)
 GPT_OSS = "gpt-oss-120b-medium"  # the model id `agy models` lists for GPT-OSS 120B
-# The three model defaults below are read from the environment at call time, so a user
-# can swap any of them (e.g. to qwen3.8:27B-256K) without editing code. The values here
-# are only the backward-compatible defaults.
+# Flexible model selection: each default below is only a backward-compatible fallback.
+# Override at runtime without a code change: FLOW_CODE_MODEL, FLOW_GENERAL_MODEL, FLOW_AGY_MODEL.
 _DEFAULT_CODE_MODEL = "gpt-oss-120b-medium"      # hands-on work when the caller is a Gemini Flash parent -> FLOW_CODE_MODEL
 _DEFAULT_GENERAL_MODEL = "gemini-3.8-flash-low"  # planner/review/SHIP fallback when the caller is a Gemini Flash parent -> FLOW_GENERAL_MODEL
 _DEFAULT_AGY_MODEL = "gpt-oss-120b-medium"       # agy backend default when no model is given -> FLOW_AGY_MODEL
@@ -175,6 +174,17 @@ def _slot():
             _release_file_slot(f)
     finally:
         sem.release()
+
+
+@contextmanager
+def slot():
+    """Hold one FLOW_MAX_AGENTS slot, the same one an agent call takes.
+
+    Used by the tests gate and plan.accept, so they share FLOW_MAX_AGENTS with agents
+    instead of running several full suites at once.
+    """
+    with _slot():
+        yield
 
 
 def new_group():
@@ -518,7 +528,7 @@ def chain_from_env(default=None, parent_model=None, role="code"):
     Per-role overrides win first: FLOW_CODE_BACKENDS (hands: map, steps), FLOW_EXPLORER_BACKENDS (scout)."""
     role_env = {"code": "FLOW_CODE_BACKENDS", "explorer": "FLOW_EXPLORER_BACKENDS"}.get(role)
     if role_env and os.environ.get(role_env):
-        return [s.strip() for s in os.environ[role_env].split(",") if s.strip()]
+        return [s2.strip() for s2 in os.environ[role_env].split(",") if s2.strip()]
     if os.environ.get("FLOW_BACKENDS"):  # an explicit chain always wins
         return [s.strip() for s in os.environ["FLOW_BACKENDS"].split(",") if s.strip()]
     chain = policy_chain(parent_model or os.environ.get("FLOW_PARENT_MODEL"), role)

@@ -17,13 +17,13 @@ backends = ""
 # Pretend every caller is this model (applies the parent-model policy).    -> FLOW_PARENT_MODEL
 parent = ""
 # --- flexible model selection (no code change needed to swap models) ---
-# Hands-on sub-agent work (code/explorer) when a Gemini Flash caller has no backend chain. -> FLOW_CODE_MODEL
+# Hands-on sub-agents when the caller is a Gemini Flash parent.            -> FLOW_CODE_MODEL
 code_model = ""
-# Planner/review/SHIP fallback behind a Gemini Flash caller.               -> FLOW_GENERAL_MODEL
+# planner/review/SHIP fallback when the caller is a Gemini Flash parent.   -> FLOW_GENERAL_MODEL
 general_model = ""
-# agy backend default when a call names no model.                          -> FLOW_AGY_MODEL
+# agy backend's model when none is specified.                              -> FLOW_AGY_MODEL
 agy_model = ""
-# "off" disables the caller-model policy entirely (always use your own --model / backends). -> FLOW_POLICY
+# off/0/false disables the parent-model policy (callers keep their model). -> FLOW_POLICY
 policy = ""
-# "0" = automation may run without a per-call confirmation (listener, cron). -> FLOW_ASK_USER
+# on by default: ask the user before flow-task acts; 0 = automation escape. -> FLOW_ASK_USER
 ask_user = ""
