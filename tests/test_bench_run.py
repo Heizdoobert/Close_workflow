@@ -1,3 +1,4 @@
+import sys
 import json
 import os
 import subprocess
@@ -6,7 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from flow_engine import agents, bench
+from flow_engine import agents, bench, sandbox
+
+BWRAP = pytest.mark.skipif(sandbox.available() != 'bwrap', reason="runner cannot create a bwrap sandbox (no bubblewrap or blocked user namespaces)")
 
 
 def _fake(chain, prompt, o, trace=None, sleep=None):
@@ -30,6 +33,7 @@ def bench_dir(tmp_path, monkeypatch):
     return tmp_path
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: runs accept.sh via bash")
 def test_run_writes_results_and_trace(bench_dir, capsys):
     assert bench.cmd_run([]) == 0
     res = json.loads((bench_dir / 'harness' / 'runs' / '1' / 'results.json').read_text(encoding='utf-8'))
@@ -76,6 +80,8 @@ def test_run_task_refused_without_sandbox(bench_dir, monkeypatch):
         bench.run_task(bench.BENCH / 't1', 1)
 
 
+@BWRAP
+@pytest.mark.skipif(sys.platform == "win32", reason="executes the bwrap binary")
 def test_run_allowed_with_bwrap(bench_dir, monkeypatch):
     monkeypatch.delenv('FLOW_BENCH_UNSANDBOXED', raising=False)
     monkeypatch.setattr(bench.sandbox, 'available', lambda: 'bwrap')
@@ -94,6 +100,7 @@ def test_failed_call_still_writes_results(bench_dir, monkeypatch):
     assert res['tasks'] == {}
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: runs accept.sh via bash")
 def test_copy_takes_tracked_files_only(bench_dir, monkeypatch):
     (bench_dir / 'flow_engine').mkdir(exist_ok=True)
     (bench_dir / 'flow_engine' / 'gate.py').write_text('x', encoding='utf-8')
@@ -165,6 +172,7 @@ def _task(root, body):
     return d
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: runs accept.sh via bash")
 def test_accept_sh_does_not_inherit_api_key(accept_env):
     task = _task(accept_env, 'echo "KEY=${ANTHROPIC_API_KEY:-unset}"\nexit 0\n')
     res = bench.run_task(task, 1)

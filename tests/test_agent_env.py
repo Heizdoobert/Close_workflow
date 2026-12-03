@@ -1,3 +1,4 @@
+import sys
 import shlex
 import stat
 
@@ -17,6 +18,7 @@ def env_log(tmp_path, monkeypatch):
     return p
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: Linux HOME env-var semantics")
 def test_agent_env_drops_secret_names(monkeypatch):
     monkeypatch.setenv("REDIS_PASSWORD", "x")
     monkeypatch.setenv("FAKE_SERVICE_TOKEN", "x")
@@ -53,6 +55,7 @@ def test_agent_env_applies_extra(monkeypatch):
     assert secrets.agent_env({"NO_SANDBOX": "1"})["NO_SANDBOX"] == "1"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: #!/bin/sh fake CLI")
 def test_claude_subprocess_gets_filtered_env(tmp_path, monkeypatch, env_log):
     bindir = tmp_path / "dir with space"
     bindir.mkdir(parents=True)
@@ -76,6 +79,7 @@ def test_claude_subprocess_gets_filtered_env(tmp_path, monkeypatch, env_log):
     assert "REDIS_PASSWORD" not in names and "PATH" in names
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: #!/bin/sh fake CLI")
 def test_opencode_subprocess_gets_filtered_env_and_no_sandbox(tmp_path, monkeypatch, env_log):
     bindir = tmp_path / "dir with space"
     bindir.mkdir(parents=True)
@@ -97,6 +101,7 @@ def test_opencode_subprocess_gets_filtered_env_and_no_sandbox(tmp_path, monkeypa
     assert "REDIS_PASSWORD" not in names and "NO_SANDBOX" in names and "PATH" in names
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: runs POSIX shell acceptance")
 def test_acceptance_still_hides_fake_service_token(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_SERVICE_TOKEN", "x")
     r = plan.accept({"acceptance": 'test -z "${FAKE_SERVICE_TOKEN:-}"'}, str(tmp_path))
