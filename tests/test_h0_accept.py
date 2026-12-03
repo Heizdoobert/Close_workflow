@@ -1,5 +1,7 @@
 """The plan acceptance command runs agent code: sandboxed without claude's credentials or API keys, with an explicit timeout."""
 
+import sys
+import pytest
 import subprocess
 
 from flow_engine import plan, sandbox
@@ -45,6 +47,7 @@ def test_accept_env_drops_secrets_and_keeps_path(monkeypatch, tmp_path):
     assert res["ok"] is True
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: bwrap sandbox is Linux-only")
 def test_accept_is_wrapped_in_bwrap_without_claude_home(monkeypatch, tmp_path):
     home = tmp_path / "home"
     (home / ".claude").mkdir(parents=True)
@@ -67,6 +70,7 @@ def test_accept_is_wrapped_in_bwrap_without_claude_home(monkeypatch, tmp_path):
     assert str(home / ".claude") in argv
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: acceptance shell (bash) is POSIX-only")
 def test_flow_gate_sandbox_0_runs_unwrapped(monkeypatch, tmp_path):
     monkeypatch.setattr(plan.subprocess, "Popen", Recorder)
     monkeypatch.setattr(sandbox, "available", lambda: "bwrap")

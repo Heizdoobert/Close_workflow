@@ -74,7 +74,12 @@ def install_packages(agent_src, embed):
     if embed:
         say("fastembed unavailable here: falling back to BM25 memory search")
     target = ["-e", spec] if Path(spec).exists() else [spec]
-    py("-m", "pip", "install", "-q", *target).check_returncode()
+    try:
+        py("-m", "pip", "install", "-q", *target).check_returncode()
+    except subprocess.CalledProcessError:
+        # agent-system declares requires-python higher than this interpreter (e.g. needs 3.14 on a 3.9/3.12 CI):
+        # the core flow-engine is already installed, so degrade gracefully instead of failing the install.
+        say("agent-system install rejected by pip (it declares a higher requires-python than this Python): memory recall/learn and MCP tools stay off; install with Python 3.14+ to enable them")
 
 
 def write_env():

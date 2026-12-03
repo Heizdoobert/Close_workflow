@@ -6,6 +6,8 @@ import pytest
 
 from flow_engine import agents
 
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="drives a POSIX #!/bin/sh fake claude CLI")
+
 
 def _fake_claude(tmp_path, monkeypatch, lines):
     """A fake claude: a sh wrapper that runs a python script printing the given NDJSON lines."""

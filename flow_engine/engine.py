@@ -41,8 +41,11 @@ def load_config():
         return
     try:
         import tomllib
-    except ImportError:  # Python < 3.11 has no TOML reader
-        raise RuntimeError(f"{f} needs Python 3.11+ (tomllib); remove it or set the FLOW_* env vars instead")
+    except ImportError:  # Python < 3.11 has no built-in TOML reader
+        try:
+            import tomli as tomllib
+        except ImportError:
+            raise RuntimeError(f"{f} needs Python 3.11+ or the 'tomli' backport; remove it or set the FLOW_* env vars instead")
     try:
         models = tomllib.loads(f.read_text(encoding="utf-8")).get("models", {})
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
