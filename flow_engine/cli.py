@@ -1,4 +1,4 @@
-"""flow-task CLI.  flow-task "<message>"  | enqueue | status | listen | gate | doctor | exec"""
+"""flow-task CLI.  flow-task "<message>"  | enqueue | status | listen | gate | doctor | exec | route"""
 
 import json
 import os
@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 
-from flow_engine import __version__, agents, bench, bridge, doctor_api, engine, gate, interview, plan, sandbox, selftest
+from flow_engine import __version__, agents, bench, bridge, doctor_api, engine, gate, interview, orchestrator, plan, sandbox, selftest
 from flow_engine.resp import RedisError
 
 USAGE = ('usage: flow-task "<task message>"      store a task (with FLOW_EXEC=1 also run it)\n'
@@ -21,7 +21,8 @@ USAGE = ('usage: flow-task "<task message>"      store a task (with FLOW_EXEC=1 
          "       flow-task recover   resume plans whose runner died (no listener needed) and kill their orphan agent groups\n"
          "       flow-task clean [--older-than DAYS] [--result-branches]   remove finished plans' worktrees and flowstep/* branches (never a running plan)\n"
          '       flow-task bench run | compare | analyze | change   harness: run the bench tasks, diff runs, group failures, record a change\n'
-         "       flow-task doctor also reports the sandbox (bwrap) and gitleaks lines: a missing one is a warning, not a failure")
+         "       flow-task doctor also reports the sandbox (bwrap) and gitleaks lines: a missing one is a warning, not a failure\n"
+         '       flow-task route "<task description>"   analyze and recommend model routing (prints shell exports)')
 
 
 VALUE_FLAGS = ("--model", "--brief", "--qa")
@@ -107,6 +108,16 @@ def main(argv=None):
             return bench.main(rest)
         if cmd == "doctor":
             return doctor()
+        if cmd == "route" and rest:
+            request = _goal(rest)
+            decisions, exports = orchestrator.route_and_export(request)
+            print(orchestrator.format_routing_decisions(decisions))
+            print()
+            print(orchestrator.print_shell_exports(exports))
+            return 0
+        if cmd == "route":
+            print("usage: flow-task route \"<task description>\"", file=sys.stderr)
+            return 1
         if cmd == "listen":
             return engine.listen()
         if cmd == "gate":
