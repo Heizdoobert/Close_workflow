@@ -294,7 +294,8 @@ def _tool_result_text(content):
 
 
 def run_claude(model, prompt, o):
-    exe = claude_bin()
+    backend = sandbox.available()
+    exe = "claude" if backend == "kiri" else claude_bin()
     if not exe:
         return _fail("claude CLI not found (install it or set FLOW_CLAUDE)", f"claude:{model}", False)
     # ponytail: --setting-sources project + strict MCP + no slash commands cuts a ~125k-token session preamble to ~7k
@@ -305,7 +306,7 @@ def run_claude(model, prompt, o):
     if isinstance(o.events, list):
         i = cmd.index("--output-format")
         cmd[i + 1:i + 2] = ["stream-json", "--verbose"]
-    if sandbox.available() == "bwrap":
+    if backend is not None:
         cmd = sandbox.wrap(cmd, o.workdir)
     else:
         sandbox.warn_no_sandbox()

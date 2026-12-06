@@ -611,9 +611,10 @@ def accept(step, wt):
     # output goes to files, not pipes: a grandchild that outlives the kill cannot keep us waiting on an open pipe
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         env = no_secret_env()  # the planner wrote this command: it gets no API keys
-        bash = None if os.name == "nt" else shutil.which("bash")  # pipefail: `pytest | tail` must fail when pytest does (sh/dash only reports the last stage)
+        backend = sandbox.available() if os.environ.get("FLOW_GATE_SANDBOX") != "0" else None
+        bash = backend == "kiri" or (os.name != "nt" and shutil.which("bash"))
         argv = ["bash", "-o", "pipefail", "-c", cmd] if bash else cmd
-        if bash and os.environ.get("FLOW_GATE_SANDBOX") != "0" and sandbox.available() == "bwrap":
+        if bash and backend is not None:
             argv = sandbox.wrap(argv, wt, claude=False)  # agent code runs read-only outside the worktree, without claude's credentials
         timeout = int(os.environ.get("FLOW_ACCEPT_TIMEOUT", "300"))
         with agents.slot():
