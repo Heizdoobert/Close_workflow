@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import stat
 import subprocess
@@ -131,3 +132,229 @@ def test_real_bwrap_allows_worktree_write_and_blocks_parent_write(tmp_path):
         assert ok.returncode == 0 and Path(f"{inside}.2").exists()
     finally:
         shutil.rmtree(root, ignore_errors=True)
+
+
+def test_wrap_hides_secret_dir_and_engine_env_file(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / ".env").write_text("TOKEN=abc")
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(engine, "ROOT", root)
+
+    cmd = sandbox.wrap(["x"], str(wt))
+
+    assert any(cmd[i:i + 2] == ["--tmpfs", str(home / ".ssh")] for i in range(len(cmd) - 1))
+    assert any(cmd[i:i + 3] == ["--ro-bind", "/dev/null", str(root / ".env")] for i in range(len(cmd) - 2))
+
+
+def test_wrap_skips_secret_paths_that_do_not_exist(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
+    root = tmp_path / "empty-root"
+    root.mkdir()
+    monkeypatch.setattr(engine, "ROOT", root)
+    wt = tmp_path / "wt"
+    wt.mkdir()
+
+    cmd = sandbox.wrap(["x"], str(wt))
+
+    assert "--tmpfs" not in cmd and "/dev/null" not in cmd
+
+
+@pytest.mark.parametrize("rel", sandbox.SECRET_DIRS + sandbox.SECRET_FILES)
+def test_wrap_hides_each_listed_secret_path(rel, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    path = home / rel
+    if rel in sandbox.SECRET_DIRS:
+        path.mkdir(parents=True)
+        want = ["--tmpfs", str(path)]
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("secret")
+        want = ["--ro-bind", "/dev/null", str(path)]
+    root = tmp_path / "root"
+    root.mkdir()
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(engine, "ROOT", root)
+
+    cmd = sandbox.wrap(["x"], str(wt))
+
+    assert any(cmd[i:i + len(want)] == want for i in range(len(cmd)))
+
+
+def test_wrap_does_not_hide_secret_paths_inside_the_worktree(tmp_path, monkeypatch):
+    wt = tmp_path / "wt"
+    (wt / ".ssh").mkdir(parents=True)
+    (wt / ".env").write_text("TOKEN=abc")
+    monkeypatch.setenv("HOME", str(wt))
+    monkeypatch.setattr(engine, "ROOT", wt)
+
+    cmd = sandbox.wrap(["x"], str(wt))
+
+    assert str(wt / ".ssh") not in cmd and str(wt / ".env") not in cmd
+
+
+def test_real_bwrap_hides_engine_env_file(monkeypatch):
+    if sandbox.available() != "bwrap":
+        # no working bwrap here: the no-sandbox path above covers this host
+        assert sandbox.available() is None
+        return
+    # /tmp is writable inside the sandbox by design, so the probe tree lives in /var/tmp
+    root = Path(tempfile.mkdtemp(prefix="flow-sandbox-", dir="/var/tmp"))
+    try:
+        wt = root / "plans" / "p1" / "wt" / "s1"
+        wt.mkdir(parents=True)
+        (root / ".env").write_text("VISIBLE_MARK=1")
+        monkeypatch.setattr(engine, "ROOT", root)
+
+        # bwrap mounts binds nodev, so /dev/null over the file reads as "Permission denied" (another bwrap may read it as empty)
+        p = subprocess.run(sandbox.wrap(["sh", "-c", 'echo started; cat "$1"', "sh", str(root / ".env")], str(wt)), cwd=str(wt), capture_output=True, text=True)
+
+        assert "started" in p.stdout, p.stderr  # the sandbox really ran: a bwrap that failed to start prints nothing either
+        assert "VISIBLE_MARK" not in p.stdout
+        assert "VISIBLE_MARK" in (root / ".env").read_text()
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_no_signing_binds_copy_with_signing_off_over_global_gitconfig(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    original = "[commit]\n\tgpgsign = true\n"
+    (home / ".gitconfig").write_text(original)
+    root = tmp_path / "root"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(engine, "ROOT", root)
+    wt = tmp_path / "wt"
+    wt.mkdir()
+
+    flags = sandbox._no_signing(str(wt))
+
+    assert flags[0] == "--ro-bind" and flags[2] == str(home / ".gitconfig")
+    assert Path(flags[1]).parent == root / "logs" and Path(flags[1]).name.startswith("sandbox-gitconfig-")
+    copy = Path(flags[1])
+    text = copy.read_text()
+    assert text.startswith(original)
+    assert text.endswith("\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n")
+    assert stat.S_IMODE(copy.stat().st_mode) == 0o600
+
+
+def test_no_signing_binds_xdg_config_when_only_that_exists(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    xdg = home / ".config" / "git" / "config"
+    xdg.parent.mkdir(parents=True)
+    xdg.write_text("[user]\n\tname = x\n")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(engine, "ROOT", tmp_path / "root")
+    wt = tmp_path / "wt"
+    wt.mkdir()
+
+    flags = sandbox._no_signing(str(wt))
+
+    assert flags[0] == "--ro-bind" and flags[2] == str(xdg)
+
+
+def test_no_signing_returns_nothing_without_a_git_config(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
+    monkeypatch.setattr(engine, "ROOT", tmp_path / "root")
+    wt = tmp_path / "wt"
+    wt.mkdir()
+
+    assert sandbox._no_signing(str(wt)) == []
+
+
+def test_real_bwrap_signed_commit_works_only_with_signing_off(tmp_path, monkeypatch):
+    if sandbox.available() != "bwrap":
+        # no working bwrap here: the no-sandbox path above covers this host
+        assert sandbox.available() is None
+        return
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    key = home / ".ssh" / "key.pub"
+    key.write_text("ssh-ed25519 AAAA test")
+    (home / ".gitconfig").write_text(
+        "[user]\n\tname = Test\n\temail = test@example.com\n"
+        "[commit]\n\tgpgsign = true\n[gpg]\n\tformat = ssh\n"
+        f"[user]\n\tsigningkey = {key}\n"
+    )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(engine, "ROOT", tmp_path / "root")
+    env = {"PATH": os.environ["PATH"], "HOME": str(home)}
+
+    def fresh_repo(name):
+        repo = tmp_path / name
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        (repo / "a.txt").write_text("a")
+        subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True)
+        return repo
+
+    repo = fresh_repo("signed")
+    ok = subprocess.run(sandbox.wrap(["git", "-C", str(repo), "commit", "-qm", "x"], str(repo)), env=env, capture_output=True, text=True)
+    assert ok.returncode == 0, ok.stderr
+
+    monkeypatch.setattr(sandbox, "_no_signing", lambda wd: [])
+    repo2 = fresh_repo("unsigned")
+    bad = subprocess.run(sandbox.wrap(["git", "-C", str(repo2), "commit", "-qm", "x"], str(repo2)), env=env, capture_output=True, text=True)
+    assert bad.returncode != 0
+
+
+def _signing_home(tmp_path, monkeypatch, data=b"[commit]\n\tgpgsign = true\n"):
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".gitconfig").write_bytes(data)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(engine, "ROOT", tmp_path / "root")
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    return home, wt
+
+
+def test_no_signing_copies_a_config_that_is_not_utf8_byte_for_byte(tmp_path, monkeypatch):
+    data = b"[user]\n\tname = J\xf6rg\n[commit]\n\tgpgsign = true\n"  # Latin-1, not valid UTF-8
+    home, wt = _signing_home(tmp_path, monkeypatch, data)
+    flags = sandbox._no_signing(str(wt))
+    assert flags[0] == "--ro-bind" and flags[2] == str(home / ".gitconfig")
+    assert Path(flags[1]).read_bytes() == data + b"\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n"
+
+
+def test_wrap_binds_the_no_signing_copy_over_the_global_config(tmp_path, monkeypatch):
+    home, wt = _signing_home(tmp_path, monkeypatch)
+    cmd = sandbox.wrap(["true"], str(wt))
+    i = cmd.index(str(home / ".gitconfig"))
+    assert cmd[i - 2] == "--ro-bind" and Path(cmd[i - 1]).name.startswith("sandbox-gitconfig-")
+    assert cmd.index("--die-with-parent") > i
+
+
+def test_no_signing_skips_a_config_inside_the_worktree(tmp_path, monkeypatch):
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / ".gitconfig").write_text("[commit]\n\tgpgsign = true\n")
+    monkeypatch.setenv("HOME", str(wt))
+    monkeypatch.setattr(engine, "ROOT", tmp_path / "root")
+    assert sandbox._no_signing(str(wt)) == []
+
+
+def test_no_signing_returns_nothing_when_the_copy_cannot_be_written(tmp_path, monkeypatch):
+    home, wt = _signing_home(tmp_path, monkeypatch)
+    root = tmp_path / "root-is-a-file"
+    root.write_text("x")
+    monkeypatch.setattr(engine, "ROOT", root)
+    assert sandbox._no_signing(str(wt)) == []
+
+
+def test_no_signing_from_parallel_threads_gives_one_complete_copy(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    home, wt = _signing_home(tmp_path, monkeypatch)
+    with ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(lambda _: sandbox._no_signing(str(wt)), range(16)))
+    assert all(r == results[0] for r in results) and results[0][0] == "--ro-bind"
+    copy = Path(results[0][1])
+    assert copy.read_bytes().endswith(b"[tag]\n\tgpgsign = false\n")
+    assert stat.S_IMODE(copy.stat().st_mode) == 0o600
+    assert [p.name for p in copy.parent.iterdir()] == [copy.name]  # no temp file left behind

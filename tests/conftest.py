@@ -1,11 +1,31 @@
 """Fake Redis (RESP over TCP) so the suite needs no Redis, Docker or network."""
 
+import os
+import re
 import socketserver
 import threading
 
 import pytest
 
 from flow_engine import engine
+
+# The developer's real .env / config.toml leak into os.environ at import time
+# (engine.load_env / load_config): FLOW_BACKENDS then points every test at a
+# live backend instead of the fake claude/agy scripts, and FLOW_REQUIRE_MODEL=1
+# makes `flow-task plan` refuse before the brief check runs. CI has no .env, so
+# these tests must never depend on the host's configuration.
+_CONFIG_ENV = re.compile(r"^(FLOW_[A-Z_0-9]*|OPENAI_API_KEY|ANTHROPIC_API_KEY)$")
+
+
+@pytest.fixture(autouse=True)
+def isolated_config_env(monkeypatch):
+    """Remove every flow/model/backend env var a test does not set itself.
+
+    FLOW_SLOT_DIR is kept: isolated_agent_slots sets it per-test and the tests
+    gate runs this suite inside a runner where it matters.
+    """
+    for k in [k for k in os.environ if _CONFIG_ENV.match(k) and k != "FLOW_SLOT_DIR"]:
+        monkeypatch.delenv(k, raising=False)
 
 
 class _Handler(socketserver.StreamRequestHandler):
@@ -58,6 +78,26 @@ def isolated_agent_memory(monkeypatch, tmp_path_factory):
     db_dir = tmp_path_factory.mktemp("agent_db")
     monkeypatch.setenv("AGENT_SYSTEM_DB_DIR", str(db_dir))
     return db_dir
+
+
+@pytest.fixture(autouse=True)
+def isolated_flow_log(monkeypatch, tmp_path_factory):
+    """Flow log lines (engine.log, API call lines) go to a temp dir, never the repo's logs/."""
+    logs = tmp_path_factory.mktemp("flow_logs")
+    monkeypatch.setattr(engine, "LOGS", logs)
+    monkeypatch.setattr(engine, "LOG", logs / "flow_engine.log")
+    return logs
+
+
+@pytest.fixture(autouse=True)
+def isolated_agent_slots(monkeypatch, tmp_path_factory):
+    """A plan runner's knobs and the machine-wide agent slots never reach a test: the tests gate runs this suite inside a runner,
+    and its FLOW_PARALLEL=1 made the plans built by the tests run their steps one at a time."""
+    for k in ("FLOW_PARALLEL", "FLOW_MAX_AGENTS"):
+        monkeypatch.delenv(k, raising=False)
+    slots = tmp_path_factory.mktemp("agent_slots")
+    monkeypatch.setenv("FLOW_SLOT_DIR", str(slots))
+    return slots
 
 
 @pytest.fixture

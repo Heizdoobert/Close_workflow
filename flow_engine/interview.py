@@ -114,7 +114,7 @@ def step(goal, qa, chain, wd, rounds=None, trace=None):
     prompt = PROMPT.format(goal=goal, qa=qa_txt, wrap=WRAP if wrap else "", conf=CONFIDENT)
     cost = 0.0
     for _ in range(2):  # one repair round, like the planner
-        res, c, _t = agents.call(chain, prompt, agents.Opts(wd, agents.READ_TOOLS, float(os.environ.get("FLOW_INTERVIEW_USD", "0.10")), 300), trace if trace is not None else [])
+        res, c, _t = agents.call(chain, prompt, agents.Opts(wd, agents.READ_TOOLS, float(os.environ.get("FLOW_INTERVIEW_USD", "0.10")), 300, prompt_only=True), trace if trace is not None else [])
         cost += c
         if not res.ok:
             raise InterviewError(f"interview agent failed: {res.error}")
@@ -135,7 +135,7 @@ def _parse(reply, wrap):
         raise InterviewError(str(e))
     try:
         conf = max(0, min(100, int(o.get("confidence"))))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # Infinity and 1e999 parse as a float that int() cannot take
         raise InterviewError("confidence must be a number 0-100")
     cov = coverage(o.get("coverage"))
     r = {"confidence": conf, "coverage": cov, "hypothesis": _s(o.get("hypothesis"), 300), "missing": _s(o.get("missing"), 300), "question": _s(o.get("question"), 400), "guess": _s(o.get("guess"), 400), "brief": None}
@@ -158,7 +158,7 @@ def run_cli(goal, model=None, ask=input, out=print):
     """The interactive loop: ask, listen, and once the user confirms the brief, draft the plan. Returns the plan id."""
     from flow_engine import plan
     wd = plan.repo()
-    chain, qa, cost, rounds = agents.chain_from_env("claude:haiku", model), [], 0.0, int(os.environ.get("FLOW_INTERVIEW_ROUNDS", "8"))
+    chain, qa, cost, rounds = agents.chain_from_env(None, model), [], 0.0, int(os.environ.get("FLOW_INTERVIEW_ROUNDS", "8"))
     while True:
         r = step(goal, qa, chain, wd, rounds)
         cost += r["cost_usd"]
@@ -185,7 +185,7 @@ def main_step(goal, qa_file=None, model=None):
     """For agents without a terminal: one round as JSON on stdout. The agent asks the user, appends {q, a} to the qa file and calls again."""
     from flow_engine import plan
     qa = json.loads(open(qa_file, encoding="utf-8").read()) if qa_file and os.path.exists(qa_file) else []
-    r = step(goal, qa, agents.chain_from_env("claude:haiku", model), plan.repo())
+    r = step(goal, qa, agents.chain_from_env(None, model), plan.repo())
     if r["brief"]:
         r["brief"] = {**r["brief"], "qa": qa, "cost_usd": r["cost_usd"]}
     print(json.dumps(r, ensure_ascii=False))

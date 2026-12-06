@@ -14,7 +14,7 @@ Run and note the results:
 ```
 python3 --version || python --version || py --version     # need 3.9+
 git --version
-docker --version && docker info                            # optional: Redis/Grafana containers
+docker --version && docker info                            # optional: Redis container
 claude --version                                           # Claude Code CLI, optional
 ```
 - Python or git missing: install them with the OS package manager if you can without admin rights (`winget install Python.Python.3.12 Git.Git`, `brew install python git`, `apt install python3 python3-venv git`). If it needs admin or a GUI, stop and tell the user exactly what to install (the only allowed manual step).
@@ -29,7 +29,7 @@ Windows (PowerShell):
 ```
 py install.py --full
 ```
-Useful extras: `--service` (listener starts at login), `--no-embed` (skip the ~200 MB fastembed download), `--no-central-log` (Redis only, no Loki/Grafana), `--no-docker`, `--agent-system PATH_OR_URL`.
+Useful extras: `--service` (listener starts at login), `--no-embed` (skip the ~200 MB fastembed download), `--no-docker`, `--agent-system PATH_OR_URL`.
 
 `--full` does: venv -> install both projects -> `.env` with a random Redis password -> containers -> `flow-task`/`agent-system` on PATH (Windows: persisted in the user PATH) -> MCP registered in Claude Desktop, Cursor, Windsurf, Antigravity and Claude Code (user scope) -> the `task:[...]` block written into the Gemini, Cursor, Antigravity, Claude Code and OpenCode rules files -> the Claude skill copied to `~/.claude/skills/closed-loop-task-engine/`.
 
@@ -109,3 +109,24 @@ Commands you will use: `flow-task where` (state and next action), `show <plan>`,
 - What the user must do, if anything: restart Claude Code / Claude Desktop / Cursor / Antigravity so the MCP server loads; anything you could not install without admin rights.
 - How to use it: write `task:[what you want]` in an agent; it plans, shows the plan, waits for the user's OK, then runs in git worktrees and returns `plans/<id>/report.md` plus branch `flow/<id>`.
 - Not verified on this OS: say so if the OS is Windows or macOS and anything above failed or was skipped.
+
+## API mode (optional, off unless you set a key)
+- CLI mode stays the default. A chain entry `api:anthropic/<model>` or `api:openai/<model>` uses an API key instead of a CLI login.
+- Env vars (set the value yourself, never paste a key into a file or a task): `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `FLOW_API_BASE_URL` (optional endpoint override), `FLOW_PRICE_<MODEL>` (your own price per million tokens; without it the cost is unknown, never 0), `FLOW_POLICY_API_<ROLE>` (optional extra rung), `FLOW_API_CACHE=1` (retry cache, off by default).
+- A missing key means the chain falls through to the next backend; it is not an error that stops the plan.
+- **Limit:** the tool loop does not exist yet. API mode serves only calls that set `prompt_only`: the review pass, the three SHIP personas and the interview round. Planner, map, scout and steps stay on CLI, and a call outside those roles is refused with 'invalid argument: api backend only serves prompt-only calls'.
+- `https` is required for `FLOW_API_BASE_URL` except for localhost, 127.0.0.1 and ::1. Redirects are refused, so the key is never re-sent to another host.
+- `FLOW_API_MAX_BYTES` caps the response body (default 4000000); a larger body is a permanent error.
+- `FLOW_API_CACHE_MIN_CHARS` (default 4000): a longer prompt is sent with Anthropic `cache_control`. The saving is not measured.
+- Tokens are the unit of cost. `FLOW_PLAN_MAX_TOKENS` sets a per-plan billable-token budget (0 = off); `FLOW_BUDGET_CACHE_READ=1` counts cache reads; `FLOW_TOKEN_CHARS` is the rough chars-per-token estimate (not exact). USD is optional through `FLOW_PRICE_<MODEL>`. The plan report has a `## Token tổng` section.
+- `flow-task doctor` shows which modes are usable without printing a key.
+
+## Bench (harness A-D)
+- Layout: one task per folder, `harness/bench/<task>/task.md` (what to fix) and `harness/bench/<task>/accept.sh`. Reward = the exit code of `accept.sh` (0 = pass, 1 = fail); nothing else is scored.
+- `flow-task bench run`: runs every task and writes `harness/runs/<N>/results.json` and `harness/runs/<N>/trace/<task>.jsonl`. The trace holds the tool events per turn, each with `error` and `denied` taken from the tool results (a refused call is marked `denied`).
+- `flow-task bench compare`: diffs run N against N-1 (flips, regressions) and writes `harness/runs/<N>/eval.json` with the reason. It prints cost and turn totals for both runs and splits regressions into expected (in `--risk`) and unexpected.
+- `flow-task bench analyze`: groups the failing tasks by turn and by one of 7 component classes (22 files listed in `COMPONENTS`) and prints a short overview. A refused call in the last turn counts as `backends`.
+- `flow-task bench change --file F --evidence E --root R --fix X --predict T1,T2`: records the change in `harness/manifest/<N>.json` (4 fields, at most 2 files, only paths listed in `COMPONENTS`). `--predict none` stores an empty predict list; `--risk T1,T2` lists tasks that may regress on purpose. The last line is `NEXT: edit the files, then: flow-task bench run`.
+- `bench.py` is not in `COMPONENTS` on purpose, so the loop cannot edit its own measure.
+- Rule: `compare` restores the manifest's files to the N-1 snapshot when regressions are more than flips, or when no predicted task flipped. The reason is written to `eval.json`.
+- Every bench command ends with a `NEXT:` line that names the next command. Follow it.

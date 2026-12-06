@@ -4,17 +4,18 @@ import codecs
 import datetime
 import json
 import os
+import re
 import shutil
 import time
 from pathlib import Path
 
 from flow_engine import agents, bridge, gate
-from flow_engine.resp import Redis
+from flow_engine.resp import Redis, RedisError
 
 ROOT = Path(os.environ.get("FLOW_HOME") or Path(__file__).resolve().parent.parent)
 INCOMING, LOGS = ROOT / "incoming_tasks", ROOT / "logs"
 LOG = LOGS / "flow_engine.log"
-TTL = int(os.environ.get("TASK_TTL", "2592000"))
+TTL = 30 * 24 * 3600  # task:<id> lives 30 days
 
 
 def load_env():
@@ -27,7 +28,39 @@ def load_env():
                 os.environ.setdefault(k.strip(), v.strip())
 
 
+# config.toml [models] key -> the env var the engine already reads
+CONFIG_KEYS = {"task": "FLOW_MODEL", "default": "FLOW_DEFAULT_BACKEND", "bench": "FLOW_BENCH_BACKENDS", "backends": "FLOW_BACKENDS", "parent": "FLOW_PARENT_MODEL",
+               "code_model": "FLOW_CODE_MODEL", "general_model": "FLOW_GENERAL_MODEL", "agy_model": "FLOW_AGY_MODEL", "policy": "FLOW_POLICY", "ask_user": "FLOW_ASK_USER"}
+
+
+def load_config():
+    """Read ROOT/config.toml [models] into os.environ without overriding the caller's env or .env. An empty value means unset.
+    A broken file is an error, not a silent fall back to the default model."""
+    f = ROOT / "config.toml"
+    if not f.is_file():
+        return
+    try:
+        import tomllib
+    except ImportError:  # Python < 3.11 has no built-in TOML reader
+        try:
+            import tomli as tomllib
+        except ImportError:
+            raise RuntimeError(f"{f} needs Python 3.11+ or the 'tomli' backport; remove it or set the FLOW_* env vars instead")
+    try:
+        models = tomllib.loads(f.read_text(encoding="utf-8")).get("models", {})
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+        raise RuntimeError(f"bad {f}: {e}")
+    if not isinstance(models, dict):
+        raise RuntimeError(f"bad {f}: [models] must be a table")
+    for key, value in models.items():
+        if key not in CONFIG_KEYS or not isinstance(value, str):
+            raise RuntimeError(f"bad {f}: models.{key} (known keys: {', '.join(CONFIG_KEYS)}; values are strings)")
+        if value.strip():
+            os.environ.setdefault(CONFIG_KEYS[key], value.strip())
+
+
 load_env()
+load_config()
 
 
 def now():
@@ -44,18 +77,20 @@ def log(line):
         f.write(line + "\n")
 
 
-def submit(message):
-    """Store a queued task; returns its id."""
+def submit(message, parent_model=None, workdir=None):
+    """Store a queued task; returns its id. `parent_model` = the caller's own model id: execute() picks the backend from it (agents.policy_chain).
+    `workdir` = the folder the task runs in (the caller's cwd); without it execute() falls back to FLOW_WORKDIR, then ROOT."""
     tid = str(time.time_ns())
-    payload = json.dumps({"task_id": tid, "message": message, "status": "queued", "timestamp": now()}, ensure_ascii=False)
+    extra = {k: v for k, v in (("parent_model", parent_model), ("workdir", workdir)) if v}
+    payload = json.dumps({"task_id": tid, "message": message, "status": "queued", "timestamp": now(), **extra}, ensure_ascii=False)
     redis().call("SET", f"task:{tid}", payload, "EX", TTL)
     log(f"[{now()}] [TASK:{tid}] {message} -> stored")
     return tid
 
 
-def enqueue(message):
+def enqueue(message, parent_model=None, workdir=None):
     """Store a task and drop it in incoming_tasks/ for the listener to execute."""
-    tid = submit(message)
+    tid = submit(message, parent_model, workdir)
     INCOMING.mkdir(parents=True, exist_ok=True)
     tmp = INCOMING / f"{tid}.tmp"  # rename so the listener never reads a half-written file
     tmp.write_text(message, encoding="utf-8")
@@ -79,13 +114,54 @@ def _failed(gate_out):
         return ["unknown"]
 
 
+# A backticked path in the answer (`dir/file.py` or `dir/file.py:12`). ponytail: only paths with a "/" are checked;
+# a bare file name could live anywhere in the tree, add a search if agents cite bare names wrongly.
+CITE = re.compile(r"`([^`\s:]*/[^`\s:]*)(?::(\d+))?`")
+
+
+def missing_citations(text, workdir):
+    """Cited paths that do not exist under workdir, or whose cited line is past the end of the file."""
+    out = set()
+    for path, line in CITE.findall(text or ""):
+        if "://" in path or any(c in path for c in "*<>{}$|"):
+            continue  # a URL or a pattern, not a file
+        f = Path(workdir, os.path.expanduser(path))
+        if not f.exists():
+            out.add(path)
+        elif line and f.is_file() and int(line) > len(f.read_bytes().splitlines()):
+            out.add(f"{path}:{line}")
+    return sorted(out)
+
+
 def execute(tid, message):
-    """Run one task. FLOW_GATE=1: gate after each attempt, retry with the gate output (FLOW_RETRIES) inside one budget.
+    """Run one task; any crash marks it failed so it never stays "running"."""
+    try:
+        return _execute(tid, message)
+    except Exception as e:
+        try:
+            redis().call("HSET", f"taskstate:{tid}", "status", "failed", "error", f"{type(e).__name__}: {e}"[:500], "finished", now())
+        except (RedisError, OSError):
+            pass
+        raise
+
+
+def _execute(tid, message):
+    """FLOW_GATE=1: gate after each attempt, retry with the gate output (FLOW_RETRIES) inside one budget.
     API trouble (503, 429, timeouts) is retried with backoff and falls over to the next FLOW_BACKENDS entry."""
-    workdir = os.environ.get("FLOW_WORKDIR", str(ROOT))
     budget, gated = float(os.environ.get("FLOW_MAX_USD", "0.50")), os.environ.get("FLOW_GATE") == "1"
     retries, model = int(os.environ.get("FLOW_RETRIES", "2")), os.environ.get("FLOW_MODEL", "haiku")
-    chain, key, r_ = agents.chain_from_env(f"claude:{model}"), f"taskstate:{tid}", redis()
+    key, r_ = f"taskstate:{tid}", redis()
+    try:
+        task = json.loads(r_.call("GET", f"task:{tid}") or "{}")
+    except ValueError:
+        task = {}
+    parent = task.get("parent_model")
+    workdir = task.get("workdir") or os.environ.get("FLOW_WORKDIR", str(ROOT))
+    if not os.path.isdir(workdir):
+        raise OSError(f"workdir {workdir} does not exist")
+    chain = agents.chain_from_env(f"claude:{model}", parent)  # a task is hands-on work: role "code"
+    if parent:
+        model = chain[0]
 
     def hset(**kv):
         r_.call("HSET", key, *[x for k, v in kv.items() for x in (k, v)])
@@ -116,6 +192,15 @@ def execute(tid, message):
         prompt = f"{message}\n\nYour previous attempt failed these automated checks. Fix them:\n{gate_out[:1500]}"
 
     result = (res.text or "")[:4000]
+    if res.text:  # Redis keeps 4000 chars; the whole answer goes to a file
+        out = LOGS / f"{tid}.md"
+        LOGS.mkdir(parents=True, exist_ok=True)
+        out.write_text(res.text, encoding="utf-8")
+        rec["result_file"] = str(out)
+        missing = missing_citations(res.text, workdir)
+        if missing:  # the answer names files that are not there: flag it, the reader decides
+            rec["cited_missing"] = ", ".join(missing)[:500]
+    rec["workdir"] = workdir
     rec.update(status="done" if ok else "failed", duration_ms=int((time.time() - t0) * 1000), cost_usd=round(spent, 6), attempts=attempt, **tok)
     if res.backend:
         rec["backend"] = res.backend
@@ -170,17 +255,28 @@ def listener_running():
     return lock is None
 
 
+_WARNED = set()
+
+
 def _process(path, redis_):
     stamp = time.strftime("%Y%m%d_%H%M%S")
     dest = INCOMING / "failed"
     message = _read_task(path)
     if message:
+        tid = None
         try:
             tid = path.stem if path.stem.isdigit() and redis_.call("EXISTS", f"task:{path.stem}") else submit(message)
             ok, rec = execute(tid, message)
             dest = INCOMING / ("processed" if ok else "failed")
             (LOGS / f"{path.stem}_{stamp}.log").write_text(json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
             print(f"{'done' if ok else 'failed'} task {tid} ({rec['attempts']} attempt(s), ${rec['cost_usd']})", flush=True)
+        except (RedisError, OSError) as e:
+            if tid is None:  # Redis was down before the task was tried: keep it queued for the next poll instead of parking it as failed
+                if path.name not in _WARNED:
+                    _WARNED.add(path.name)
+                    print(f"redis unavailable, {path.name} stays queued: {type(e).__name__}: {e}", flush=True)
+                return
+            print(f"error on {path.name}: {type(e).__name__}: {e}", flush=True)
         except Exception as e:
             print(f"error on {path.name}: {type(e).__name__}: {e}", flush=True)
     dest.mkdir(parents=True, exist_ok=True)

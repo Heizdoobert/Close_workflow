@@ -14,6 +14,7 @@ root cause or the spec is true. The coverage table says which is which.
 """
 
 import re
+from pathlib import Path
 
 TEXT_MIN = 20
 SHAPE = ('"analysis":{"research":[{"file":"path that exists in the repo","finding":"what you learned there"}],"root_cause":"why the problem or need exists",'
@@ -101,9 +102,54 @@ def cap_diff(diff, limit):
     return "\n".join(out) + f"\n... (diff cut at {limit} bytes: read the rest with Read/Grep)"
 
 
-def review_prompt(goal, spec, changed, diff):
+def scout_prompt(goal, spec, changed):
+    return ("You are the scout of an automated engineering system. Read-only: do not edit anything. The merged result of a plan is in your current directory.\n"
+            "Reviewers who decide whether to ship will rely on what you gather, so they do not have to read the repository again. Gather facts, do not judge.\n"
+            f"Goal: {goal}\nSpec: {_cut(spec, 600)}\nChanged files: {', '.join(changed)}\n\n"
+            "Read every changed file and its tests. Collect up to 40 facts: for each public function or branch that changed, where it is called from, which test "
+            "exercises it (or that none does), how error paths and edge cases of the spec are handled, anything touching input validation, files, processes or secrets.\n"
+            'Reply with ONLY one JSON object: {"facts":[{"file":"path","line":0,"quote":"one line copied exactly from that file","note":"what this line shows"}]}\n'
+            "A fact whose quote is not found verbatim in the file is thrown away. To say something is missing, quote the line where it would be expected.")
+
+
+def map_prompt(goal):
+    return ("You are the scout of an automated engineering system. Read-only: do not edit anything. The repository is in your current directory.\n"
+            "The planner who must plan this goal will rely on what you gather, so they do not have to search the repository. Gather facts, do not judge or design.\n"
+            f"Goal: {goal}\n\n"
+            "Find the files, functions and tests this goal touches, who calls them, what they import, how the code is laid out, the conventions to follow and how tests are run. Up to 40 facts.\n"
+            'Reply with ONLY one JSON object: {"facts":[{"file":"path","line":0,"quote":"one line copied exactly from that file","note":"what this line shows"}]}\n'
+            "A fact whose quote is not found verbatim in the file is thrown away.")
+
+
+def parse_scout(obj, wt):
+    """Keep a fact only when its quote is really a line of the file it names (inside the worktree); the line number is corrected to where the quote is."""
+    root, facts, raw, cache = Path(wt).resolve(), [], [i for i in (obj.get("facts") if isinstance(obj.get("facts"), list) else []) if isinstance(i, dict)], {}
+    for i in raw:
+        f, quote = _s(i.get("file"), 300), _s(i.get("quote"), 200)
+        path = (root / f).resolve()
+        if not f or len(quote) < 3 or not path.is_relative_to(root) or not path.is_file():
+            continue
+        if f not in cache:
+            cache[f] = path.read_text(errors="ignore").splitlines()
+        hits = [n for n, l in enumerate(cache[f], 1) if quote in l]
+        if hits:
+            want = int(i["line"]) if str(i.get("line", "")).isdigit() else 0
+            facts.append({"file": f, "line": min(hits, key=lambda n: abs(n - want)), "quote": quote, "note": _s(i.get("note"), 200)})
+    return {"status": "ok", "facts": facts[:40], "dropped": len(raw) - len(facts)}
+
+
+def scout_text(facts, limit=6000):
+    """The block review and the SHIP personas get. Empty when there is no scout."""
+    if not facts:
+        return ""
+    return ("Facts gathered by a scout that read the merged result (each quote was checked against the file by the harness; the notes are the scout's own reading, not checked). "
+            "Decide from the diff and these facts. Open a file only when a fact you need is missing or you doubt a note.\n"
+            + _cut("\n".join(f"- {x['file']}:{x['line']} `{x['quote']}`: {x['note']}" for x in facts), limit) + "\n\n")
+
+
+def review_prompt(goal, spec, changed, diff, facts=""):
     return ("You are the review and simplification agent of an automated engineering system. Read-only: do not edit anything. The merged result of a plan is in your current directory.\n"
-            f"Goal: {goal}\nSpec: {_cut(spec, 600)}\nChanged files: {', '.join(changed)}\nDiff:\n{diff}\n\n"
+            f"Goal: {goal}\nSpec: {_cut(spec, 600)}\nChanged files: {', '.join(changed)}\nDiff:\n{diff}\n\n{facts}"
             'Reply with ONLY one JSON object: {"review":[{"file":"","line":0,"severity":"high|medium|low","problem":"","fix":""}],"simplify":[{"file":"","what":""}],'
             '"edge_cases":["edge cases you checked"]}\n'
             "review = wrong logic, unhandled edge cases, callers or behaviour broken, lost behaviour. simplify = dead or duplicated code, needless abstraction, things to delete. "
@@ -111,7 +157,12 @@ def review_prompt(goal, spec, changed, diff):
 
 
 def parse_review(obj, changed):
-    """Keep only findings about files that are in the diff (anything else is a guess); count the rest as dropped."""
+    """Keep only findings about files that are in the diff (anything else is a guess); count the rest as dropped.
+    An answer whose `review` is not a list of objects is not the review schema: not_run, never a silent empty 'ok'. An unknown severity counts as high (fail closed)."""
+    items = obj.get("review") if isinstance(obj, dict) else None
+    if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+        return {"status": "not_run", "error": "the answer is not the review schema"}
+
     def keep(items, fields):
         ok = [i for i in (items if isinstance(items, list) else []) if isinstance(i, dict)]
         good = [{f: _s(i.get(f), 250) for f in fields} for i in ok if _s(i.get("file"), 300) in changed][:10]
@@ -119,7 +170,7 @@ def parse_review(obj, changed):
     rev, d1 = keep(obj.get("review"), ("file", "line", "severity", "problem", "fix"))
     sim, d2 = keep(obj.get("simplify"), ("file", "what"))
     for r in rev:
-        r["severity"] = r["severity"].lower() if r["severity"].lower() in ("high", "medium", "low") else "medium"
+        r["severity"] = r["severity"].lower() if r["severity"].lower() in ("high", "medium", "low") else "high"
     return {"status": "ok", "review": rev, "simplify": sim, "edge_cases": [_s(x, 150) for x in (obj.get("edge_cases") or []) if isinstance(x, str)][:8], "dropped": d1 + d2}
 
 
@@ -185,7 +236,7 @@ PERSONAS = {
     "test-engineer": "Coverage analysis of the change: which happy paths, edge cases, error paths and concurrency cases have no test (Read the existing tests). `problem` = the gap, `fix` = the test to add. Severity: critical (core path untested), important, suggestion.",
 }
 SENSITIVE_PATH = re.compile(r"(?i)(auth|login|passw|session|token|secret|credential|payment|billing|checkout|invoice|migrat|schema|\.sql$|database|(^|/)db[/._]|models?[/.]|\.env|config|setting|docker|compose|\.ya?ml$|\.toml$|\.github/)")
-SENSITIVE_TEXT = re.compile(r"(?i)\b(password|passwd|secret|token|credential|select\s.+\sfrom|insert\s+into|delete\s+from|\.execute\()")
+SENSITIVE_TEXT = re.compile(r"(?i)\b(password|passwd|secret|token|credential|login_required|permission|authori[sz]|authenticat|csrf|select\s.+\sfrom|insert\s+into|delete\s+from|\.execute\()")
 INFRA_PATH = re.compile(r"(?i)(\.env|config|setting|docker|compose|migrat|schema|\.sql$|\.ya?ml$|\.toml$|\.github/|requirements|package\.json|pyproject)")
 UI_PATH = re.compile(r"(?i)\.(html?|css|scss|jsx|tsx|vue|svelte)$")
 DOC_PATH = re.compile(r"(?i)(\.(md|rst)$|(^|/)docs?/|changelog)")
@@ -195,45 +246,52 @@ SEV = ("critical", "high", "important", "medium", "low", "suggestion")
 def is_small(changed, lines, diff):
     """ship rule 5: the fan-out may be skipped only for <=2 files, <50 changed lines and nothing touching auth, payments, data access or config."""
     return len(changed) <= 2 and lines < 50 and not any(SENSITIVE_PATH.search(f) for f in changed) and not SENSITIVE_TEXT.search(
-        "\n".join(l for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++")))
+        "\n".join(l for l in diff.splitlines() if l[:1] in "+-" and not l.startswith(("+++", "---"))))  # removed lines too: dropping a guard is a change to it
 
 
-def persona_prompt(name, goal, spec, changed, diff):
+def persona_prompt(name, goal, spec, changed, diff, facts=""):
     return (f"You are the {name} persona of an automated engineering system's ship check. Read-only: do not edit anything, do not call other agents. The merged result is in your current directory.\n"
-            f"{PERSONAS[name]}\nGoal: {goal}\nSpec: {_cut(spec, 600)}\nChanged files: {', '.join(changed)}\nDiff:\n{diff}\n\n"
+            f"{PERSONAS[name]}\nGoal: {goal}\nSpec: {_cut(spec, 600)}\nChanged files: {', '.join(changed)}\nDiff:\n{diff}\n\n{facts}"
             'Reply with ONLY one JSON object: {"findings":[{"file":"","line":0,"severity":"","problem":"","fix":""}]'
             + (',"rollback_triggers":["observable signals that should make the team roll this change back"]' if name == "code-reviewer" else "")
             + '}. Report only what you can point to in the diff or in files it touches; an empty list when clean.')
 
 
 def parse_persona(name, obj, changed):
-    """Findings about files in the diff only (counted as dropped otherwise); severity normalised, unknown -> important."""
-    raw = [i for i in (obj.get("findings") if isinstance(obj.get("findings"), list) else []) if isinstance(i, dict)]
-    mine = [i for i in raw if _s(i.get("file"), 300) in changed]
+    """Findings about files in the diff only (counted as dropped otherwise). An answer that is not the findings schema is not_run, never a silent GO;
+    an unknown severity counts as critical (fail closed); the 12 kept are the most severe."""
+    items = obj.get("findings") if isinstance(obj, dict) else None
+    if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+        return {"status": "not_run", "error": "the answer is not the findings schema"}
+    mine = [i for i in items if _s(i.get("file"), 300).removeprefix("./") in changed]
     out = []
-    for i in mine[:12]:
+    for i in mine:
         sev = _s(i.get("severity"), 20).lower()
-        out.append({"file": _s(i.get("file"), 300), "line": _s(i.get("line"), 10), "severity": sev if sev in SEV else "important", "problem": _s(i.get("problem"), 250), "fix": _s(i.get("fix"), 250)})
+        out.append({"file": _s(i.get("file"), 300).removeprefix("./"), "line": _s(i.get("line"), 10), "severity": sev if sev in SEV else "critical", "problem": _s(i.get("problem"), 250), "fix": _s(i.get("fix"), 250)})
+    out.sort(key=lambda f: SEV.index(f["severity"]))
     trig = [_s(x, 150) for x in (obj.get("rollback_triggers") or []) if isinstance(x, str)][:5] if name == "code-reviewer" else []
-    return {"status": "ok", "findings": out, "dropped": len(raw) - len(mine), "rollback_triggers": trig}
+    return {"status": "ok", "findings": out[:12], "dropped": len(items) - len(mine), "rollback_triggers": trig}
 
 
 def rollback(pid, base, head, files, triggers):
     """Mandatory before any GO: when to roll back, the exact commands, and an honest recovery estimate."""
     risky = [f for f in files if INFRA_PATH.search(f)]
-    return {"triggers": (triggers or []) + ["test hoặc acceptance của plan fail sau khi merge", "lỗi mới trong log liên quan tới file đã đổi (Loki {job=\"flow\"})"],
+    return {"triggers": (triggers or []) + ["test hoặc acceptance của plan fail sau khi merge", "lỗi mới trong logs/flow_engine.log liên quan tới file đã đổi"],
             "procedure": [f"chưa merge: `git branch -D flow/{pid}` (nhánh của bạn chưa bị đụng)", f"đã merge bằng merge commit: `git revert -m 1 <merge-commit>`",
                           f"đã fast-forward: `git revert --no-edit {base[:10]}..{head or 'flow/' + pid}`"],
             "rto": "vài phút: chỉ cần lệnh git" if not risky else f"git không đủ: {', '.join(risky[:4])} là cấu hình, hạ tầng hoặc dữ liệu, phải hoàn tác tay thêm"}
 
 
-def decide(plan, st, personas, files, small, step_review):
+def decide(plan, st, personas, files, small, step_review, claims=None):
     """The merge phase, in code: blockers, recommended fixes, acknowledged risks. Any blocker (critical finding, failed integration, unfinished steps,
-    a persona that did not run) means NO-GO; GO always comes with a rollback plan."""
+    a persona that did not run) means NO-GO; GO always comes with a rollback plan. claims: the analysis-vs-report check, None when not run.
+    An LLM mismatch blocks only when verifiable, and an LLM pass that did not run is a blocker."""
     blockers, rec, risks = [], [], []
     steps = st["steps"]
     if any(e["status"] != "done" for e in steps.values()):
         blockers.append("harness: chưa đủ bước done (" + ", ".join(f"{k}={e['status']}" for k, e in steps.items() if e["status"] != "done") + ")")
+    if not files:
+        blockers.append("harness: diff gộp rỗng, không có thay đổi nào để ship")
     integ = st.get("integration")
     if not integ or not integ["ok"]:
         blockers.append("harness: kiểm tra tích hợp không đạt" if integ else "harness: không có kiểm tra tích hợp")
@@ -254,9 +312,11 @@ def decide(plan, st, personas, files, small, step_review):
             continue
         blockers += [f"{label}: {h}" for h in r["hard"][:6]] + ([f"{label}: còn {r['n_hard'] - 6} chặn nữa"] if r["n_hard"] > 6 else [])
         rec += [f"{label}: {h}" for h in r["soft"][:4]] + ([f"{label}: còn {r['n_soft'] - 4} mục nên xem nữa"] if r["n_soft"] > 4 else [])
+    if (step_review or {}).get("status") == "not_run":  # advisory, but a review that did not run must not read as a clean one
+        rec.append(f"review: không chạy ({step_review.get('error') or 'không rõ lý do'})")
     for r in (step_review or {}).get("review", []):
-        if r["severity"] == "high":
-            rec.append(f"review: `{r['file']}:{r['line']}` {r['problem']}")
+        if r["severity"] == "high":  # parse_review kept only files of the diff: a high finding that points at a line is a blocker
+            (blockers if str(r.get("line", "")).isdigit() and int(r["line"]) > 0 else rec).append(f"review: `{r['file']}:{r['line']}` {r['problem']}")
     drift = sorted({p for e in steps.values() for p in e.get("drift", [])})
     if drift:
         rec.append(f"file ngoài kế hoạch được merge: {', '.join(drift[:6])}")
@@ -270,6 +330,21 @@ def decide(plan, st, personas, files, small, step_review):
         risks.append(f"đổi giao diện ({', '.join(ui[:4])}): bàn phím, screen reader, contrast chưa được kiểm, cần kiểm tay")
     if small:
         risks.append("đổi nhỏ (<=2 file, <50 dòng, không đụng auth/thanh toán/dữ liệu/cấu hình): bỏ fan-out theo luật của /ship, chỉ dựa vào bằng chứng của harness")
+    if isinstance(claims, dict):
+        blockers += [b for b in claims.get("blockers") or [] if isinstance(b, str)]
+        llm = claims.get("llm") if isinstance(claims.get("llm"), dict) else {}
+        for f in llm.get("findings") or []:
+            if not isinstance(f, dict):
+                continue
+            item, evidence = str(f.get("item") or ""), str(f.get("evidence") or "")
+            if f.get("verdict") == "mismatch" and f.get("verifiable") is True:
+                blockers.append(("claims: [đối chiếu] " + item + " — " + evidence)[:300])
+            elif f.get("verdict") == "mismatch":
+                rec.append(("claims: [chưa kiểm được] " + item + " — " + evidence)[:300])
+            elif f.get("verdict") == "unsupported":
+                rec.append(("MỘT PHẦN: " + item + " (" + evidence + ")")[:300])
+        if llm.get("status") == "not_run":
+            blockers.append("claims: lượt đối chiếu LLM không chạy (" + str(llm.get("error") or "") + "), không thể GO khi chưa đối chiếu")
     return {"decision": "NO-GO" if blockers else "GO", "blockers": blockers, "recommended": rec, "risks": risks}
 
 

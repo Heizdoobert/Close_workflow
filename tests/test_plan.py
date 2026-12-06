@@ -79,6 +79,54 @@ def test_validate_rejects_bad_plans():
     assert plan.validate({"steps": [step("a"), step("b", ["a"])]})
 
 
+def test_validate_allow_outside_optin():
+    """allow_outside is an opt-in list of extra paths a step may touch; default (absent) is an empty list, and unsafe values are rejected like files."""
+    good = step("a", files=["a.py"], acc="test -f a.py")
+    good["allow_outside"] = ["notes.txt"]
+    out = plan.validate({"steps": [good]})
+    assert out["steps"][0]["allow_outside"] == ["notes.txt"]
+
+    default = plan.validate({"steps": [step("a", files=["a.py"], acc="test -f a.py")]})
+    assert default["steps"][0]["allow_outside"] == []  # absent key -> empty list, no behaviour change
+
+    for bad in ({"allow_outside": "notes.txt"},          # not a list
+                {"allow_outside": ["../x"]},             # path traversal
+                {"allow_outside": ["/etc/passwd"]},      # absolute
+                {"allow_outside": ["  "]}):              # blank
+        with pytest.raises(plan.PlanError):
+            plan.validate({"steps": [dict(step("a", files=["a.py"], acc="test -f a.py"), **{k: v for k, v in bad.items()})]})
+
+
+def test_max_rescues_env(monkeypatch):
+    monkeypatch.delenv("FLOW_MAX_RESCUES", raising=False)
+    assert plan.max_rescues() == 1  # default: one rescue
+    monkeypatch.setenv("FLOW_MAX_RESCUES", "3")
+    assert plan.max_rescues() == 3
+    monkeypatch.setenv("FLOW_MAX_RESCUES", "0")
+    assert plan.max_rescues() == 0  # 0 = fail on the first conflict
+    monkeypatch.setenv("FLOW_MAX_RESCUES", "-4")
+    assert plan.max_rescues() == 0  # negative clamps to 0, never negative
+
+
+def test_decide_rescue_budget(monkeypatch):
+    """decide_rescue returns True (retry) while budget remains and False (fail) once exhausted; it records a note each way."""
+    ctx = type("C", (), {"save": lambda self: None})()
+    monkeypatch.setenv("FLOW_MAX_RESCUES", "2")
+    ev = {}
+    assert plan.decide_rescue(ctx, "s1", ev, 0) is True and ev["rescues"] == ["merge conflict with an earlier step (1/2 rescue)"]
+    assert plan.decide_rescue(ctx, "s1", ev, 1) is True and ev["rescues"][1].endswith("2/2 rescue")
+    assert plan.decide_rescue(ctx, "s1", ev, 2) is False and ev["status"] == "failed" and "FLOW_MAX_RESCUES=2" in ev["error"]
+
+
+def test_decide_rescue_default_allows_one_then_fails(monkeypatch):
+    ctx = type("C", (), {"save": lambda self: None})()
+    monkeypatch.delenv("FLOW_MAX_RESCUES", raising=False)
+    ev = {}
+    assert plan.decide_rescue(ctx, "s1", ev, 0) is True          # the one (default) rescue
+    assert plan.decide_rescue(ctx, "s1", ev, 1) is False          # a second conflict fails by default
+    assert ev["status"] == "failed"
+
+
 def test_end_to_end_parallel_steps_merge_and_evidence(env):
     env.script([step("s1", files=["a.py"], acc="python3 -c 'import a'"), step("s2", files=["b.py"], acc="python3 -c 'import b'"),
                 step("s3", deps=["s1", "s2"], files=["c.py"], acc="python3 -c 'import a, b, c'")],
@@ -154,6 +202,28 @@ def test_gpt_oss_parent_runs_the_whole_plan_on_that_model_only(env, monkeypatch)
     assert not [c for c in calls if c[0] == "claude"]
     rep = (env.home / "plans" / pid / "report.md").read_text()
     assert OSS in rep and "same conversation" in rep
+
+
+def test_gemini_parent_only_plans_and_decides_every_hands_on_call_runs_on_gpt_oss(env, monkeypatch):
+    gem = "gemini-3.8-flash-high"
+    monkeypatch.setenv("FAKE_SCOUT", json.dumps({"facts": [{"file": "a.py", "line": 9, "quote": "value = 1", "note": "the constant"},
+                                                           {"file": "a.py", "line": 1, "quote": "value = 2", "note": "not in the file"},
+                                                           {"file": "../../etc/passwd", "line": 1, "quote": "root", "note": "outside the worktree"}]}))
+    env.script([step("s1", files=["a.py"], acc="test -f a.py"), {**step("s2", deps=["s1"], files=["notes.md"], acc="test -f notes.md"), "kind": "general"}],
+               {"s1": {"files": {"a.py": "value = 1\n"}}, "s2": {"files": {"notes.md": "n\n"}}})
+    pid = plan.create("g", parent_model=gem)
+    assert plan.approve(pid, wait_for=True) == "done"
+    # map of the repo (GPT-OSS), planner, both steps (GPT-OSS, even the one marked general), then the scout (GPT-OSS) and the review that decides on its facts, then the claims pass (the fake answers it with a non-claims reply, so it tries the next Gemini)
+    assert [c[1] for c in env.calls() if c[0] == "agy"] == [OSS, gem, OSS, OSS, OSS, gem, gem, "gemini-3.8-flash-low"]
+    assert [c for c in env.calls() if c[0] == "review"] == [["review", "scouted"]]
+    st = json.loads((env.home / "plans" / pid / "state.json").read_text())
+    assert st["scout"] == {"status": "ok", "facts": [{"file": "a.py", "line": 1, "quote": "value = 1", "note": "the constant"}], "dropped": 2}  # only the quote that is really in the file
+    assert [(c["role"], c["backend"]) for c in st["calls"]] == [("map", f"agy:{OSS}"), ("planner", f"agy:{gem}"), ("step:s1", f"agy:{OSS}"), ("step:s2", f"agy:{OSS}"), ("scout", f"agy:{OSS}"), ("review", f"agy:{gem}")]
+    assert "| scout | agy:gpt-oss-120b-medium | 1 | 7 |" in (env.home / "plans" / pid / "report.md").read_text()
+    for k, v in st["tokens"].items():  # the totals count the map and planner calls too: they agree with the ledger rows
+        assert v == sum(c.get(k, 0) for c in st["calls"]), k
+    assert st["tokens"]["input_tokens"] > 0
+    assert [s["kind"] for s in json.loads((env.home / "plans" / pid / "plan.json").read_text())["steps"]] == ["code", "general"]  # a missing or unknown kind means code
 
 
 def test_gpt_oss_dead_key_fails_the_plan_but_never_switches_model(env, monkeypatch):
@@ -349,7 +419,7 @@ def test_acceptance_timeout_kills_the_hung_grandchild_too(tmp_path, monkeypatch)
     monkeypatch.setenv("FLOW_ACCEPT_TIMEOUT", "1")
     pidfile = tmp_path / "gc.pid"
     r = plan.accept({"acceptance": f"sleep 60 & echo $! > {pidfile}; wait"}, str(tmp_path))
-    assert r["ok"] is False and r["rc"] is None and r["tail"] == "timeout"
+    assert r["ok"] is False and r["rc"] is None and r["tail"] == "timeout after 1 s"
     assert _wait_dead(int(pidfile.read_text())), "a grandchild of a timed-out acceptance command survived"
 
 
@@ -358,7 +428,7 @@ def test_acceptance_grandchild_holding_output_does_not_block(tmp_path, monkeypat
     pidfile = tmp_path / "gc.pid"
     t0 = time.time()
     r = plan.accept({"acceptance": f"sleep 60 & echo $! > {pidfile}; sleep 60"}, str(tmp_path))
-    assert r["tail"] == "timeout" and time.time() - t0 < 15
+    assert r["tail"] == "timeout after 1 s" and time.time() - t0 < 15
     assert _wait_dead(int(pidfile.read_text()))
 
 
@@ -445,7 +515,7 @@ def test_redact_masks_each_secret_shape_and_keeps_the_words_around_it():
         "Authorization: Bearer FAKEbearerTOKEN123": "Authorization: Bearer [REDACTED]",
         "api_key = FakeValue123": "api_key = [REDACTED]",
         '"password": "FakePass987"': '"password": "[REDACTED]"',
-        "-----BEGIN RSA PRIVATE KEY-----\nFAKEKEYMATERIAL\n-----END RSA PRIVATE KEY-----": "[REDACTED]",  # gitleaks:allow fake PEM fixture
+        "-----BEGIN RSA " "PRIVATE KEY-----\nFAKEKEYMATERIAL\n-----END RSA " "PRIVATE KEY-----": "[REDACTED]",  # split so a scanner does not see a whole PEM block
         "-----BEGIN PRIVATE KEY-----\nFAKEKEYMATERIAL": "[REDACTED]",  # truncated block still masked
         "tokens are fine, the task-runner too": "tokens are fine, the task-runner too",
     }
@@ -599,6 +669,13 @@ def test_acceptance_command_gets_no_credentials_from_the_environment(env, monkey
     assert plan.run(pid) == "done"
 
 
+def test_acceptance_command_keeps_the_git_config_pairs_of_the_runner(env, monkeypatch):
+    for k, v in (("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "core.fileMode"), ("GIT_CONFIG_VALUE_0", "false")):
+        monkeypatch.setenv(k, v)
+    pid = _approved_not_started(env, monkeypatch, acc='test "$(git config --get core.fileMode)" = false && test -f a.py')
+    assert plan.run(pid) == "done"
+
+
 def test_agent_timeout_kills_the_agents_children_too(tmp_path):
     from flow_engine import agents
     pidfile = tmp_path / "pid"
@@ -615,3 +692,35 @@ def test_gate_tool_that_hangs_becomes_a_failed_gate_not_a_crash():
     from flow_engine import gate
     r = gate._run(".", ["sleep", "30"], timeout=1)
     assert r.returncode == 124 and "timeout" in r.stderr
+
+
+def test_a_runner_that_cannot_start_fails_the_plan_instead_of_leaving_it_approved(env, monkeypatch):
+    pid = _approved_not_started(env, monkeypatch)
+    real = plan.git
+
+    def broken(cwd, *a, **k):
+        if a[:2] == ("worktree", "add"):
+            raise RuntimeError("cannot create the worktree")
+        return real(cwd, *a, **k)
+    monkeypatch.setattr(plan, "git", broken)
+    assert plan.run(pid) == "failed"
+    st = json.loads((env.home / "plans" / pid / "state.json").read_text())
+    assert st["status"] == "failed" and "runner could not start" in st["error"]  # not 'approved': recover() would respawn it forever
+
+
+def test_retry_after_clean_continues_on_the_kept_result_branch(env, monkeypatch):
+    monkeypatch.setenv("FLOW_RETRIES", "0")
+    two = [step("a", files=["a.py"], acc="grep -q GOOD a.py"), step("b", files=["b.py"], acc="test -f b.py")]
+    env.script(two, {"a": {"files": {"a.py": "BAD\n"}}, "b": {"files": {"b.py": "1\n"}}})
+    pid = plan.create("g")
+    assert plan.approve(pid, wait_for=True) == "partial"
+    assert any(f"{pid}: worktree wt/_plan" in line for line in plan.clean())  # the plan worktree goes, the branch flow/<pid> stays
+    env.script(two, {"a": {"files": {"a.py": "GOOD\n"}}, "b": {"files": {"b.py": "1\n"}}})
+    plan.retry(pid)
+    sf = env.home / "plans" / pid / "state.json"
+    for _ in range(200):
+        st = json.loads(sf.read_text())
+        if st["status"] in ("done", "failed", "partial"):
+            break
+        time.sleep(0.2)
+    assert st["status"] == "done", st

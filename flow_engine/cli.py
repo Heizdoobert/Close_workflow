@@ -1,4 +1,4 @@
-"""flow-task CLI.  flow-task "<message>"  | enqueue | status | listen | gate | doctor | exec"""
+"""flow-task CLI.  flow-task "<message>"  | enqueue | status | listen | gate | doctor | exec | route"""
 
 import json
 import os
@@ -6,24 +6,27 @@ import shutil
 import subprocess
 import sys
 
-from flow_engine import __version__, agents, bridge, engine, gate, interview, plan, sandbox, selftest
+from flow_engine import __version__, agents, bench, bridge, doctor_api, engine, gate, interview, orchestrator, plan, sandbox, selftest
 from flow_engine.resp import RedisError
 
 USAGE = ('usage: flow-task "<task message>"      store a task (with FLOW_EXEC=1 also run it)\n'
-         '       flow-task enqueue "<message>"   store + queue for the listener, prints the id\n'
+         '       flow-task enqueue "<message>" [--model <your model id>] [--confirm]   store + queue for the listener, prints the id\n'
          "       flow-task status <id> | listen | gate [dir] | doctor | exec <id> <message>\n"
          '       flow-task plan "<goal>" [--model <your model id>] [--brief FILE --confirmed]   draft a plan (nothing runs until approve)\n'
          '       flow-task selftest [--model ID] [--keep]   run the whole plan flow once in a throwaway repo (real agents, about 0.03 USD) and print OK/FAIL per check\n'
          '       flow-task interview "<goal>" [--model ID]   ask what you really want (one question at a time), then draft the plan from the confirmed brief\n'
          '       flow-task interview-step "<goal>" [--qa FILE] [--model ID]   one interview round as JSON, for agents without a terminal\n'
          "       flow-task where [<plan>]   where a plan stands and the next action (default: newest plan of this repo)\n"
-         "       flow-task show <plan> | approve <plan> [--wait] [--allow-dirty] | retry <plan> | reject <plan> | report <plan> | run <plan> | plans\n"
+         "       flow-task show <plan> | approve <plan> [--wait] [--allow-dirty] [--confirm] | retry <plan> | reject <plan> | report <plan> | run <plan> | plans\n"
          "       flow-task recover   resume plans whose runner died (no listener needed) and kill their orphan agent groups\n"
          "       flow-task clean [--older-than DAYS] [--result-branches]   remove finished plans' worktrees and flowstep/* branches (never a running plan)\n"
-         "       flow-task doctor also reports the sandbox (bwrap) and gitleaks lines: a missing one is a warning, not a failure")
+         '       flow-task bench run | compare | analyze | change   harness: run the bench tasks, diff runs, group failures, record a change\n'
+         "       flow-task doctor also reports the sandbox (bwrap) and gitleaks lines: a missing one is a warning, not a failure\n"
+         '       flow-task route "<task description>"   analyze and recommend model routing (prints shell exports)')
 
 
 VALUE_FLAGS = ("--model", "--brief", "--qa")
+BOOL_FLAGS = ("--confirmed", "--confirm", "--wait", "--allow-dirty")
 
 
 def _opt(rest, flag):
@@ -33,7 +36,7 @@ def _opt(rest, flag):
 
 def _goal(rest):
     """The words of a command that are not flags or flag values."""
-    return " ".join(r for i, r in enumerate(rest) if r not in VALUE_FLAGS and r != "--confirmed" and (i == 0 or rest[i - 1] not in VALUE_FLAGS))
+    return " ".join(r for i, r in enumerate(rest) if r not in VALUE_FLAGS and r not in BOOL_FLAGS and (i == 0 or rest[i - 1] not in VALUE_FLAGS))
 
 
 def doctor_checks():
@@ -73,7 +76,19 @@ def doctor():
     checks = doctor_checks()
     for name, ok, detail, req in checks:
         print(f"{'OK  ' if ok else ('FAIL' if req else 'warn')}  {name:<13} {detail}")
+    for line in doctor_api.report():
+        print(line)
+    env = os.environ.get
+    print(f"models task={env('FLOW_MODEL', 'haiku')} default={env('FLOW_DEFAULT_BACKEND', 'claude:haiku')} bench={env('FLOW_BENCH_BACKENDS', 'claude:haiku')}"
+          f" backends={env('FLOW_BACKENDS') or '-'} parent={env('FLOW_PARENT_MODEL') or '-'} (config.toml: {'yes' if (engine.ROOT / 'config.toml').is_file() else 'no'})")
+    print(f"models code={env('FLOW_CODE_MODEL') or agents.code_model()} general={env('FLOW_GENERAL_MODEL') or agents.general_model()} agy={env('FLOW_AGY_MODEL') or agents.agy_default_model()}"
+          f" policy={'off' if (env('FLOW_POLICY') or '').strip().lower() in ('off', '0', 'false') else 'on'} ask_user={env('FLOW_ASK_USER') or 'on (confirm required)'}")
     return 0 if all(ok for _, ok, _, req in checks if req) else 1
+
+
+def _caller_dir():
+    """The folder a task runs in: FLOW_WORKDIR, else where flow-task was called (never the engine's own copy)."""
+    return os.environ.get("FLOW_WORKDIR") or os.getcwd()
 
 
 def main(argv=None):
@@ -89,8 +104,20 @@ def main(argv=None):
         return 0
     cmd, rest = a[0], a[1:]
     try:
+        if cmd == "bench":
+            return bench.main(rest)
         if cmd == "doctor":
             return doctor()
+        if cmd == "route" and rest:
+            request = _goal(rest)
+            decisions, exports = orchestrator.route_and_export(request)
+            print(orchestrator.format_routing_decisions(decisions))
+            print()
+            print(orchestrator.print_shell_exports(exports))
+            return 0
+        if cmd == "route":
+            print("usage: flow-task route \"<task description>\"", file=sys.stderr)
+            return 1
         if cmd == "listen":
             return engine.listen()
         if cmd == "gate":
@@ -99,6 +126,7 @@ def main(argv=None):
             return 0 if res["ok"] else 1
         if cmd == "plan" and rest:
             model, goal, brief = _opt(rest, "--model"), _goal(rest), None
+            agents.require_model(model)
             if _opt(rest, "--brief"):
                 brief = json.loads(open(_opt(rest, "--brief"), encoding="utf-8").read())
                 brief["confirmed"] = "--confirmed" in rest  # only the user's yes may set this
@@ -122,6 +150,7 @@ def main(argv=None):
             print(plan.show(rest[0]))
             return 0
         if cmd == "approve" and rest:
+            agents.require_confirm("approve", rest)
             out = plan.approve(rest[0], "--wait" in rest, allow_dirty="--allow-dirty" in rest)
             for o in plan.load(rest[0])[2].get("overlap", []):
                 print(f"warning: plan {rest[0]} shares files with plan {o['plan']}: {', '.join(o['files'])} (merging both may conflict)", file=sys.stderr)
@@ -167,14 +196,18 @@ def main(argv=None):
             print(json.dumps(engine.status(rest[0]), ensure_ascii=False))
             return 0
         if cmd == "enqueue" and rest:
-            print(engine.enqueue(rest[0]))
+            agents.require_model(_opt(rest, "--model"))
+            agents.require_confirm("enqueue", rest)
+            print(engine.enqueue(_goal(rest), _opt(rest, "--model"), _caller_dir()))
             return 0
         if cmd == "exec" and len(rest) == 2:
+            agents.require_confirm("exec", rest)
             ok, rec = engine.execute(rest[0], rest[1])
             print(f"{'done' if ok else 'failed'} task {rest[0]} ({rec['attempts']} attempt(s), ${rec['cost_usd']})")
             return 0 if ok else 1
-        tid = engine.submit(a[0])  # anything else is the task message
-    except (plan.PlanError, interview.InterviewError) as e:
+        agents.require_confirm("submit", a)
+        tid = engine.submit(a[0], workdir=_caller_dir())  # anything else is the task message
+    except (plan.PlanError, interview.InterviewError, ValueError) as e:
         print(f"plan error: {e}", file=sys.stderr)
         return 1
     except (OSError, RedisError) as e:

@@ -120,9 +120,9 @@ def test_gate_skips_missing_tools_and_catches_syntax(tmp_path, monkeypatch):
 
 def test_cli_message_and_enqueue(fake_redis, capsys, monkeypatch):
     monkeypatch.delenv("FLOW_EXEC", raising=False)
-    assert cli.main(["task: hello"]) == 0
+    assert cli.main(["task: hello", "--confirm"]) == 0
     assert "Task stored in Redis with ID" in capsys.readouterr().out
-    assert cli.main(["enqueue", "later"]) == 0
+    assert cli.main(["enqueue", "later", "--confirm"]) == 0
     tid = capsys.readouterr().out.strip()
     assert cli.main(["status", tid]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "queued"
@@ -131,5 +131,105 @@ def test_cli_message_and_enqueue(fake_redis, capsys, monkeypatch):
 
 def test_cli_redis_down_is_a_clean_error(monkeypatch, capsys):
     monkeypatch.setenv("REDIS_PORT", "1")
-    assert cli.main(["x"]) == 1
+    assert cli.main(["x", "--confirm"]) == 1
     assert "Failed to reach Redis" in capsys.readouterr().err
+
+
+def test_recall_drops_insights_that_name_another_repo(monkeypatch, tmp_path):
+    from flow_engine import bridge
+    assert bridge.local("note about " + str(tmp_path) + "/a.py", tmp_path)
+    assert not bridge.local("[FILE] /mnt/second_drive/Light-Story/src/index.ts", tmp_path)
+    assert bridge.local("no paths here", tmp_path)
+
+
+def test_listener_keeps_a_task_queued_while_redis_is_down(fake_redis, monkeypatch):
+    from flow_engine.resp import RedisError
+    engine.INCOMING.mkdir()
+    path = engine.INCOMING / "a.txt"
+    path.write_text("a task", encoding="utf-8")
+
+    def down(message):
+        raise RedisError("connection refused")
+    monkeypatch.setattr(engine, "submit", down)
+    monkeypatch.setattr(engine, "execute", lambda *a: pytest.fail("a task that was never stored must not run"))
+    engine._process(path, engine.redis())
+    assert path.exists() and not list((engine.INCOMING / "failed").glob("*"))  # still queued, retried on the next poll
+
+
+def test_enqueued_task_follows_the_callers_model_policy(fake_redis, capsys, monkeypatch):
+    for k in ("FLOW_BACKENDS", "FLOW_PARENT_MODEL", "FLOW_REQUIRE_MODEL"):
+        monkeypatch.delenv(k, raising=False)
+    chains = []
+    monkeypatch.setattr(agents, "call", lambda chain, prompt, o, trace=None: (chains.append(chain), (agents.Result(True, "ok", backend=chain[0]), 0.0, {}))[1])
+    monkeypatch.setattr(bridge, "recall", lambda m: "")
+    monkeypatch.setattr(bridge, "learn", lambda *a: None)
+    assert cli.main(["enqueue", "do it", "--model", "gemini-3.8-flash-high", "--confirm"]) == 0
+    tid = capsys.readouterr().out.strip()
+    assert (engine.INCOMING / f"{tid}.txt").read_text(encoding="utf-8") == "do it"
+    engine.execute(tid, "do it")
+    engine.execute(engine.submit("no model given"), "no model given")
+    assert chains == [[f"agy:{agents.GPT_OSS}!"], ["claude:haiku"]]  # Gemini parent: the hands-on work is pinned to GPT-OSS
+    assert engine.status(tid)["model"] == f"agy:{agents.GPT_OSS}!"
+
+
+def test_require_model_refuses_a_caller_that_does_not_name_its_model(fake_redis, capsys, monkeypatch):
+    for k in ("FLOW_BACKENDS", "FLOW_PARENT_MODEL"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("FLOW_REQUIRE_MODEL", "1")
+    monkeypatch.setattr(cli.plan, "create", lambda *a: pytest.fail("a plan was drafted without a model"))
+    assert cli.main(["enqueue", "do it"]) == 1 and cli.main(["plan", "a goal"]) == 1
+    assert "--model" in capsys.readouterr().err and not list(engine.INCOMING.glob("*.txt"))
+    assert cli.main(["enqueue", "do it", "--model", "gemini-3.8-flash-high", "--confirm"]) == 0
+
+
+def _fake_agent(monkeypatch, text, seen=None):
+    seen = [] if seen is None else seen
+    for k in ("FLOW_BACKENDS", "FLOW_PARENT_MODEL", "FLOW_REQUIRE_MODEL", "FLOW_WORKDIR", "FLOW_GATE"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(bridge, "recall", lambda m: "")
+    monkeypatch.setattr(bridge, "learn", lambda *a: None)
+    monkeypatch.setattr(agents, "call", lambda chain, prompt, o, trace=None: (seen.append(o.workdir), (agents.Result(True, text, backend=chain[0]), 0.0, {}))[1])
+
+
+def test_enqueued_task_runs_in_the_callers_folder_not_the_engine(fake_redis, capsys, monkeypatch, tmp_path):
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    seen = []
+    _fake_agent(monkeypatch, "ok", seen)
+    monkeypatch.chdir(proj)
+    assert cli.main(["enqueue", "review this", "--confirm"]) == 0
+    tid = capsys.readouterr().out.strip()
+    engine.execute(tid, "review this")
+    assert seen == [str(proj)] and engine.status(tid)["workdir"] == str(proj)
+
+
+def test_a_crash_inside_execute_marks_the_task_failed(fake_redis, monkeypatch):
+    _fake_agent(monkeypatch, "ok")
+    monkeypatch.setattr(agents, "call", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    tid = engine.submit("x")
+    with pytest.raises(RuntimeError):
+        engine.execute(tid, "x")
+    st = engine.status(tid)
+    assert st["status"] == "failed" and "boom" in st["error"]
+
+
+def test_a_missing_workdir_fails_the_task_instead_of_running_elsewhere(fake_redis, monkeypatch, tmp_path):
+    _fake_agent(monkeypatch, "ok")
+    tid = engine.submit("x", workdir=str(tmp_path / "gone"))
+    with pytest.raises(OSError):
+        engine.execute(tid, "x")
+    assert engine.status(tid)["status"] == "failed"
+
+
+def test_full_answer_is_kept_and_wrong_citations_are_flagged(fake_redis, monkeypatch, tmp_path):
+    proj = tmp_path / "proj"
+    (proj / "src").mkdir(parents=True)
+    (proj / "src" / "a.py").write_text("x = 1\ny = 2\nz = 3\n", encoding="utf-8")
+    text = "See `src/a.py:2` and `src/a.py:99` and `nope/b.py`, not `https://x.io/a` or `*/glob`.\n" + "pad " * 2000
+    _fake_agent(monkeypatch, text)
+    tid = engine.submit("x", workdir=str(proj))
+    ok, rec = engine.execute(tid, "x")
+    assert ok and len(fake_redis.db[f"taskstate:{tid}"]["result"]) == 4000
+    assert open(rec["result_file"], encoding="utf-8").read() == text
+    assert rec["cited_missing"] == "nope/b.py, src/a.py:99"
+    assert engine.missing_citations("only `src/a.py:3` here", str(proj)) == []

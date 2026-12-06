@@ -12,12 +12,19 @@ SECRET_PATTERNS = [
     (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"), "[REDACTED]"),
     (re.compile(r"(?i)(\bbearer\s+)[A-Za-z0-9._~+/\-]{8,}=*"), r"\1[REDACTED]"),
     (re.compile(r"(?i)((?:api[_-]?key|access[_-]?key|secret[_-]?key|token|secret|password|passwd)[\"']?\s*[:=]\s*[\"']?)[^\s\"',;]{6,}"), r"\1[REDACTED]"),
+    # keyword-free credential shapes: a value that is itself a known secret (no `key=` next to it). Both have a
+    # distinctive fixed form, so they do not match a git SHA, UUID, file path or task id (see tests).
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9]{10,}\b"), "[REDACTED]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b"), "[REDACTED]"),
 ]
 # one name per SECRET_PATTERNS entry, shown in gate findings
-RULE_NAMES = ["private-key", "sk-key", "aws-key", "github-token", "bearer-token", "assigned-secret"]
+RULE_NAMES = ["private-key", "sk-key", "aws-key", "github-token", "bearer-token", "assigned-secret", "slack-token", "jwt"]
+SHAPE_RULES = {"private-key", "sk-key", "aws-key", "github-token", "slack-token", "jwt"}
 # file names that look like secrets; .env.example and friends are templates, not secrets
 SECRET_FILE_GLOBS = [".env", ".env.*", "*.pem", "*.key", "id_rsa", "id_ed25519", "credentials.json"]
 SECRET_FILE_SAFE = [".env.example", ".env.sample", ".env.template"]
+SECRET_ENV = re.compile(r"(?i)^(?!GIT_CONFIG_KEY_\d+$).*(KEY|TOKEN|SECRET|PASSW|CREDENTIAL|AUTH)")  # GIT_CONFIG_KEY_n is a config name: dropping it leaves GIT_CONFIG_COUNT pointing at nothing and every git call fails
+KEEP_AUTH = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN')
 
 
 def redact(text):
@@ -28,9 +35,39 @@ def redact(text):
     return text
 
 
+def redact_shapes(text):
+    """Mask only the secrets with a fixed shape (private key block, sk-, AKIA, gh tokens). For code a model must read: the assigned-secret rule would also rewrite `token = self.next_token()`."""
+    text = "" if text is None else str(text)
+    for (rx, repl), name in zip(SECRET_PATTERNS, RULE_NAMES):
+        if name in SHAPE_RULES:
+            text = rx.sub(repl, text)
+    return text
+
+
+def redact_obj(o):
+    """redact() applied to every string inside a JSON-able value. Never redact the serialised text instead: a mask that swallows a closing quote or brace leaves a file that no longer parses."""
+    if isinstance(o, dict):
+        return {redact_obj(k) if isinstance(k, str) else k: redact_obj(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [redact_obj(v) for v in o]
+    return redact(o) if isinstance(o, str) else o
+
+
+def detect_secrets(text):
+    """Rule names that match in a text (order of SECRET_PATTERNS). The single fail-closed primitive:
+    `scan_line` is its one-line view, `has_secret` its boolean. A non-empty result means 'treat as a secret'."""
+    line = "" if text is None else str(text)
+    return [name for (rx, _), name in zip(SECRET_PATTERNS, RULE_NAMES) if rx.search(line)]
+
+
 def scan_line(line):
     """Names of the secret rules that match one line of text. Never returns the matched text."""
-    return [name for (rx, _), name in zip(SECRET_PATTERNS, RULE_NAMES) if rx.search(line)]
+    return detect_secrets(line)
+
+
+def has_secret(text):
+    """True when any secret shape is present in the text. Gate and writers use this to fail closed instead of guess."""
+    return bool(detect_secrets(text))
 
 
 def secret_file_name(path):
@@ -39,3 +76,17 @@ def secret_file_name(path):
     if base in SECRET_FILE_SAFE:
         return False
     return any(fnmatch.fnmatchcase(base, g) for g in SECRET_FILE_GLOBS)
+
+
+def agent_env(extra=None):
+    """Environment for a sub-agent: no name that matches SECRET_ENV, except KEEP_AUTH and FLOW_AGENT_ENV_KEEP."""
+    keep = set(KEEP_AUTH) | {n.strip() for n in os.environ.get('FLOW_AGENT_ENV_KEEP', '').split(',') if n.strip()}
+    env = {k: v for k, v in os.environ.items() if k in keep or not SECRET_ENV.search(k)}
+    if extra:
+        env.update(extra)
+    return env
+
+
+def no_secret_env():
+    """Environment for test code and acceptance commands: every name that matches SECRET_ENV is dropped, with no exception."""
+    return {k: v for k, v in os.environ.items() if not SECRET_ENV.search(k)}

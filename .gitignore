@@ -17,3 +17,7 @@ __pycache__/
 last_session_result.json
 plans/
 vendor/
+config.toml
+harness/runs/
+harness/manifest/
+.agent/memory.db

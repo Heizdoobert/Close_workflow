@@ -13,6 +13,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -22,16 +23,15 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
-from flow_engine import agents, audit, bridge, engine, gate, interview, journal, method
+from flow_engine import agents, audit, bridge, claims, claims_llm, engine, gate, interview, journal, method, sandbox
 # SECRET_PATTERNS and redact live in secrets.py; they stay importable from here
-from flow_engine.secrets import SECRET_PATTERNS, redact
+from flow_engine.secrets import SECRET_PATTERNS, no_secret_env, redact, redact_obj, redact_shapes
 
 ID = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 IDENT = ["-c", "user.name=flow-engine", "-c", "user.email=flow@localhost"]
 JUNK = [":(glob)**/__pycache__/**", ":(glob)**/*.pyc", ":(glob).pytest_cache/**"]  # build junk a repo without a .gitignore would otherwise commit
 WIN_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 WIN_BAD_CHARS = re.compile(r'[<>:"|?*]')
-SECRET_ENV = re.compile(r"(?i)(KEY|TOKEN|SECRET|PASSW|CREDENTIAL|AUTH)")
 ACCEPT_TAIL_BYTES = 64 * 1024  # per stream; only the last part is kept for the report and the retry prompt
 class PlanError(Exception):
     pass
@@ -39,7 +39,7 @@ class PlanError(Exception):
 
 PLAN_PROMPT = """You are the planning agent of an automated engineering system. Explore the repository read-only, then reply with ONLY one JSON object, no prose, no code fences:
 {{{shape},"steps":[{{"id":"s1","title":"short imperative","reason":"why this step is needed for the goal","deps":[],"files":["relative/paths/this/step/creates/or/edits"],"acceptance":"ONE shell command that exits 0 only if this step is really done (e.g. python3 -m pytest -q tests/test_x.py; always `python3 -m pytest`, never a bare `pytest`), run from the repo root","prompt":"self-contained instructions for the engineer doing this step"}}]}}
-Rules: at most {max} steps. Steps that do not depend on each other run in parallel in separate git worktrees, so give them disjoint files. "deps" lists step ids that must finish first. The acceptance command must verify behaviour, not just that a file exists. Stay inside the repo.
+Rules: at most {max} steps. Steps that do not depend on each other run in parallel in separate git worktrees, so give them disjoint files. "deps" lists step ids that must finish first. The acceptance command must verify behaviour, not just that a file exists. Stay inside the repo. Every step is done by a cheap hands-on model (searching, reading, writing code and tests, wiring files together); you, the planner, do all the thinking. So each "prompt" must spell out every file, signature, algorithm step and edge case, as many small mechanical operations, never a design choice left open.
 {rules}
 {ctx}Goal: {goal}"""
 
@@ -53,7 +53,8 @@ Instructions: {prompt}
 Do not rename, move or delete a path, or remove a public function/class other code uses, unless it is in your files list (check callers with Grep first).
 Finish the work: no stubs (a function that only passes), no TODO or debug leftovers, no swallowed exceptions, no test without an assertion, no eval/shell=True/SQL built from strings.
 {deps}Acceptance check (it will be run for you afterwards): {acceptance}
-When finished, verify your own work, then reply in 2-4 sentences: what you changed and what the check showed. Do not commit. Do not touch anything outside this directory."""
+When finished, verify your own work, then reply in 2-4 sentences: what you changed and what the check showed. Do not commit. Do not touch anything outside this directory.
+End your reply with one line that is exactly 'CLAIM: PASS' if the acceptance check passes in this directory now, or 'CLAIM: FAIL' if it does not."""
 EARLIER = "Earlier attempts at this step (do not repeat what failed):"
 REFLECT = "First, open your reply with one line 'REFLECTION: <what failed>, <why>, <what I change>'. Then make the fix."
 SAME_TWICE = "The same failure happened twice: change your approach, do not repeat the last edit."
@@ -115,7 +116,7 @@ def extract_json(text):
     if i < 0 or j <= i:
         raise PlanError("reply contains no JSON object")
     try:
-        return json.loads(t[i:j + 1])
+        return json.loads(t[i:j + 1], strict=False)  # strict=False: models put raw newlines/tabs inside strings
     except ValueError as e:
         raise PlanError(f"invalid JSON: {e}")
 
@@ -151,6 +152,7 @@ def escaping_paths(wt, rels):
 
 
 TRIVIAL_SEGMENT = re.compile(r"(true|:|exit(\s+\d+)?|(echo|printf)(\s.*)?)")
+SWALLOWS = re.compile(r"(true|:|exit\s+0|(echo|printf)(\s.*)?)")  # always succeeds: after `||` or as the last `;` part it hides every failure before it
 
 
 def trivial_acceptance_reason(cmd):
@@ -161,6 +163,10 @@ def trivial_acceptance_reason(cmd):
         return "empty acceptance command"
     if all(TRIVIAL_SEGMENT.fullmatch(s) for s in segments):
         return f"trivial acceptance command {cmd.strip()!r} proves nothing"
+    parts = [p.strip() for p in re.split(r"(&&|\|\||;|\|)", cmd)]  # even index = segment, odd = the operator before the next one
+    ops = [(parts[i - 1], parts[i]) for i in range(2, len(parts), 2) if parts[i]]
+    if any(op == "||" and SWALLOWS.fullmatch(seg) for op, seg in ops) or (ops and ops[-1][0] == ";" and SWALLOWS.fullmatch(ops[-1][1])):
+        return f"acceptance command {cmd.strip()!r} ends in a step that always succeeds, so it cannot fail"
     return ""
 
 
@@ -182,12 +188,30 @@ def validate(plan, max_steps=None):
         for k in ("title", "reason", "prompt"):
             if not isinstance(s.get(k), str) or not s[k].strip():
                 raise PlanError(f"step {sid}: missing {k}")
+        for k in ("deps", "files"):  # a string would be split into characters, a number would crash: ask the planner again instead
+            if not isinstance(s.get(k) or [], list):
+                raise PlanError(f"step {sid}: {k} must be a list")
+        if not all(isinstance(f, str) for f in s.get("files") or []):
+            raise PlanError(f"step {sid}: files must be paths (strings)")
         s["deps"] = [str(d) for d in (s.get("deps") or [])]
-        s["files"] = [str(f) for f in (s.get("files") or [])]
+        s["files"] = list(s.get("files") or [])
         for f in s["files"]:
             why = unsafe_path_reason(f)
             if why:
                 raise PlanError(f"step {sid}: unsafe path {f!r} ({why})")
+        # allow_outside: opt-in paths this step may also touch without an outside-plan warning.
+        # Same safety bar as files (relative, no .., no Windows-reserved names) — a new key, so a default plan without it is unchanged.
+        ao = s.get("allow_outside")
+        if ao is not None and (not isinstance(ao, list) or not all(isinstance(f, str) for f in ao)):
+            raise PlanError(f"step {sid}: allow_outside must be a list of path strings")
+        for f in ao or []:
+            if not f or f != f.strip():
+                raise PlanError(f"step {sid}: allow_outside paths must be non-empty, unspaced strings")
+            why = unsafe_path_reason(f)
+            if why:
+                raise PlanError(f"step {sid}: unsafe allow_outside path {f!r} ({why})")
+        s["allow_outside"] = list(ao or [])
+        s["kind"] = "general" if s.get("kind") == "general" else "code"  # picks the model: code steps -> GPT-OSS first, the rest -> Gemini
         s["acceptance"] = str(s.get("acceptance") or "").strip()
         why = trivial_acceptance_reason(s["acceptance"])
         if why:
@@ -215,7 +239,7 @@ def render_md(pid, plan, state):
         out += [f"  {line}" for line in state["dirty_files"]] + [""]
     for s in plan["steps"]:
         out += [f"## [{s['id']}] {s['title']}", f"- why: {s['reason']}", f"- deps: {', '.join(s['deps']) or '-'}",
-                f"- files: {', '.join(s['files']) or '-'}", f"- acceptance: `{s['acceptance'] or 'none'}`", ""]
+                f"- files: {', '.join(s['files']) or '-'}", f"- kind: {s.get('kind', 'code')}", f"- acceptance: `{s['acceptance'] or 'none'}`", ""]
     out.append(f"Approve: flow-task approve {pid}   (edit plans/{pid}/plan.json first if you want changes)")
     return "\n".join(out)
 
@@ -236,6 +260,16 @@ def _mirror(pid, **kv):
         pass  # state.json is the truth; Redis is only for dashboards
 
 
+def _sum_tokens(calls):
+    """Per-counter total of the ledger rows. state["tokens"] starts from the planning calls (map, planner) so it agrees with state["calls"]."""
+    t = {}
+    for c in calls:
+        for k, v in c.items():
+            if isinstance(v, (int, float)):
+                t[k] = t.get(k, 0) + v
+    return t
+
+
 def create(goal, parent_model=None, brief=None):
     """Ask the planner agent for a plan, validate it, store it awaiting approval. Returns the plan id.
     `brief` = what the interview step (flow_engine/interview.py) cleared with the user; it must be complete and confirmed."""
@@ -252,12 +286,26 @@ def create(goal, parent_model=None, brief=None):
     pid = time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(2)
     d = plans_dir() / pid
     d.mkdir(parents=True)
-    chain = agents.chain_from_env("claude:haiku", parent_model)
+    chain = agents.chain_from_env(None, parent_model, "general")
     ctx = (interview.text(brief) if brief else "") + bridge.recall(goal)
-    prompt, trace, cost, plan = PLAN_PROMPT.format(max=os.environ.get("FLOW_MAX_STEPS", "8"), shape=method.SHAPE, rules=method.RULES, ctx=ctx, goal=goal), [], 0.0, None
-    for _ in range(2):  # one repair round when the reply is not a valid plan
-        res, c, _t = agents.call(chain, prompt, agents.Opts(wd, agents.READ_TOOLS, float(os.environ.get("FLOW_PLAN_USD", "0.30")), 300), trace)
+    trace, cost, calls = [], 0.0, []
+    code_chain = agents.chain_from_env(None, parent_model, "code")
+    if os.environ.get("FLOW_MAP", "1") == "1" and code_chain[:1] != chain[:1]:  # the hands search the repo, the head plans from their quoted facts
+        res, c, tok = agents.call(code_chain, method.map_prompt(goal), agents.Opts(wd, agents.READ_TOOLS, float(os.environ.get("FLOW_MAP_USD", "0.10")), 300), trace)
         cost += c
+        calls.append({"role": "map", "backend": res.backend, **tok})
+        if not res.ok:  # Gemini must get its hands from GPT-OSS: no GPT-OSS, no plan
+            raise PlanError(f"GPT-OSS map call failed: {redact(res.error)[:200]}")
+        try:
+            ctx += method.scout_text(method.parse_scout(extract_json(res.text), wd).get("facts"), 5000).replace("read the merged result", "searched the repository for this goal")
+        except PlanError:
+            pass  # unusable reply: the planner explores by itself
+    base, trace, cost, plan, why, calls = PLAN_PROMPT.format(max=os.environ.get("FLOW_MAX_STEPS", "8"), shape=method.SHAPE, rules=method.RULES, ctx=ctx, goal=goal), trace, cost, None, "", calls
+    for _ in range(max(1, int(os.environ.get("FLOW_PLAN_ROUNDS", "4")))):  # repair rounds when the reply is not a valid plan (weaker models need more than one)
+        prompt = base + (f"\n\nYour previous reply was rejected ({why}). Reply with ONLY the corrected JSON object." if why else "")
+        res, c, tok = agents.call(chain, prompt, agents.Opts(wd, agents.READ_TOOLS, float(os.environ.get("FLOW_PLAN_USD", "0.30")), 300), trace)
+        cost += c
+        calls.append({"role": "planner", "backend": res.backend, **tok})
         if not res.ok:
             raise PlanError(f"planner failed: {res.error}")
         try:
@@ -268,19 +316,21 @@ def create(goal, parent_model=None, brief=None):
             plan = cand
             break
         except PlanError as e:
-            prompt += f"\n\nYour previous reply was rejected ({e}). Reply with ONLY the corrected JSON object."
+            why = str(e)
     if plan is None:
-        raise PlanError("planner did not produce a valid plan")
+        raise PlanError(f"planner did not produce a valid plan: {why}")
     plan = {"goal": goal, "repo": wd, "base": git(wd, "rev-parse", "HEAD").stdout.strip(), **({"brief": brief} if brief else {}), "analysis": method.clean(plan["analysis"]), "steps": plan["steps"]}  # repo is fixed here: approving from another cwd must not retarget it
     if dirty:
         plan["dirty_files"] = dirty[:20]
     state = {"id": pid, "status": "awaiting_approval", "goal": goal, "created": engine.now(), "parent_model": parent_model or os.environ.get("FLOW_PARENT_MODEL", ""),
-             "plan_cost_usd": round(cost + (brief or {}).get("cost_usd", 0), 6), "plan_trace": trace, "steps": {s["id"]: {"status": "pending"} for s in plan["steps"]}}
+             "plan_cost_usd": round(cost + (brief or {}).get("cost_usd", 0), 6), "plan_trace": trace, "calls": calls, "tokens": _sum_tokens(calls), "steps": {s["id"]: {"status": "pending"} for s in plan["steps"]}}
     if dirty:
         state["dirty_files"] = dirty[:20]
     for e in trace:  # an agent error can echo an API key
         e["error"] = redact(e.get("error", ""))
     _atomic(d / "plan.json", json.dumps(plan, indent=2, ensure_ascii=False))
+    claims.write_analysis(d, plan.get("analysis"))  # the claims check compares the report with this file
+    state["analysis_sha"] = claims.file_sha(d / "analysis.md")  # a later edit of analysis.md is caught by check_analysis
     _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
     (d / "plan.md").write_text(render_md(pid, plan, state), encoding="utf-8")
     _mirror(pid, status="awaiting_approval", goal=goal[:200])
@@ -366,7 +416,7 @@ def retry(pid):
             ev.update(status="pending", previous=old)
     for k in ("integration", "error", "finished"):
         state.pop(k, None)
-    state.update(status="approved", retries=state.get("retries", 0) + 1)
+    state.update(status="approved", retries=state.get("retries", 0) + 1, resumes=0)
     _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
     _mirror(pid, status="approved")
     spawn(pid)
@@ -403,7 +453,11 @@ def _clean_plan(d, plan_, result_branches):
     for sid in sorted(step_ids):
         drop(["branch", "-D", f"flowstep/{pid}/{sid}"], f"branch flowstep/{pid}/{sid}")
     if result_branches:
-        drop(["branch", "-D", f"flow/{pid}"], f"branch flow/{pid}")
+        status = json.loads((d / "state.json").read_text(encoding="utf-8")).get("status") if (d / "state.json").is_file() else ""
+        if status == "done":
+            drop(["branch", "-D", f"flow/{pid}"], f"branch flow/{pid}")
+        else:  # failed/partial: the merged steps live only on this branch and `retry` continues on it
+            out.append(f"{pid}: kept branch flow/{pid} (plan is {status or 'unknown'}, not done)")
     try:
         wt_dir.rmdir()  # only when empty
     except OSError:
@@ -443,11 +497,34 @@ def clean(older_than_days=None, result_branches=False):
     return out
 
 
+TOKEN_SPENT = "plan token budget used up"
+BILLED_TOKENS = ("input_tokens", "cache_create", "output_tokens", "thinking")  # always billed; cache_read only with FLOW_BUDGET_CACHE_READ=1
+
+
+def _token_budget():
+    """FLOW_PLAN_MAX_TOKENS: billable tokens one plan may spend. 0 (the default) means no token budget."""
+    return int(os.environ.get("FLOW_PLAN_MAX_TOKENS") or 0)
+
+
+def billable(tokens):
+    """Tokens the budget counts: fresh input, cache writes, output and thinking. Cache reads are billed at a fraction, so they count only when FLOW_BUDGET_CACHE_READ=1."""
+    n = sum(tokens.get(k, 0) for k in BILLED_TOKENS)
+    return n + (tokens.get("cache_read", 0) if os.environ.get("FLOW_BUDGET_CACHE_READ") == "1" else 0)
+
+
+def _token_summary(st):
+    """The plan's token totals as plan.status and the report show them. budget and left are None when no token budget is set."""
+    t, budget = st.get("tokens", {}), _token_budget()
+    used = billable(t)
+    return {"billable": used, "cache_read": t.get("cache_read", 0), "budget": budget or None, "left": budget - used if budget else None}
+
+
 def status(pid):
     d, plan, state = load(pid)
     hb = state.get("heartbeat")
     return {"id": pid, "status": state["status"], "steps": {k: v["status"] for k, v in state["steps"].items()},
             "cost_usd": round(state.get("cost_usd", 0) + state.get("plan_cost_usd", 0), 6),
+            "tokens": _token_summary(state),
             "heartbeat_age_s": round(time.time() - hb) if hb and state["status"] == "running" else None,
             "report": str(d / "report.md") if (d / "report.md").is_file() else None}
 
@@ -458,22 +535,28 @@ class Ctx:
         self.repo, self.branch = plan.get("repo") or repo(), f"flow/{pid}"
         self.plan_wt = d / "wt" / "_plan"
         self.slock, self.glock, self.mlock = threading.Lock(), threading.Lock(), threading.Lock()
-        self.chain = agents.chain_from_env("claude:haiku", state.get("parent_model"))
+        self.chain = agents.chain_from_env(None, state.get("parent_model"), "general")  # planner-side work: non-code steps, review, SHIP
+        self.code_chain = agents.chain_from_env(None, state.get("parent_model"), "code")
+        self.explorer_chain = agents.chain_from_env(None, state.get("parent_model"), "explorer")  # scout: the hands read the repo for the head
         self.budget = float(os.environ.get("FLOW_PLAN_MAX_USD", "3.0"))
         self.step_usd = float(os.environ.get("FLOW_STEP_USD", "0.40"))  # per-step estimate: what a launch reserves from the budget
         self.reserved = {}  # sid -> USD still reserved for that running step (spent is taken off it as the step pays)
+        self.token_budget = _token_budget()  # 0 = off
 
     def save(self):
         for _ in range(5):
             try:  # steps mutate their dicts while the heartbeat thread serialises: retry the rare race
                 with self.slock:
-                    _atomic(self.d / "state.json", redact(json.dumps(self.state, indent=2, ensure_ascii=False)))
+                    _atomic(self.d / "state.json", json.dumps(redact_obj(self.state), indent=2, ensure_ascii=False))
                 return
             except RuntimeError:
                 time.sleep(0.05)
 
-    def add_cost(self, cost, tokens, sid=None):
+    def add_cost(self, cost, tokens, sid=None, role="", backend=""):
+        """role + backend put the call in state["calls"]: who spent which tokens on which model."""
         with self.slock:
+            if role:
+                self.state.setdefault("calls", []).append({"role": role, "backend": backend, **tokens})
             self.state["cost_usd"] = self.state.get("cost_usd", 0) + cost
             if sid in self.reserved:
                 self.reserved[sid] = max(0.0, self.reserved[sid] - cost)
@@ -489,6 +572,22 @@ class Ctx:
     def free(self):
         """USD neither spent nor reserved by a running step. Caller holds slock."""
         return self.budget - self.spent - sum(self.reserved.values())
+
+    def _left(self):
+        """Billable tokens the plan may still spend; None when no token budget is set. Caller holds slock."""
+        if not self.token_budget:
+            return None
+        return self.token_budget - billable(self.state.get("tokens", {}))
+
+    def tokens_left(self):
+        with self.slock:
+            return self._left()
+
+    def token_cap(self, parts=1):
+        """The per-call token cap for a prompt-only call: what is left, split over the calls that run in parallel. 0 = no token budget.
+        Never below 1 (a spent budget), so run_api refuses the call before any request."""
+        left = self.tokens_left()
+        return 0 if left is None else max(1, left // parts)
 
     @property
     def spent(self):
@@ -511,13 +610,19 @@ def accept(step, wt):
         return {"cmd": "", "ok": True, "skipped": True}
     # output goes to files, not pipes: a grandchild that outlives the kill cannot keep us waiting on an open pipe
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        env = {k: v for k, v in os.environ.items() if not SECRET_ENV.search(k)}  # the planner wrote this command: it gets no API keys
-        p = subprocess.Popen(cmd, shell=True, cwd=wt, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env, **_new_group())
-        try:
-            p.wait(timeout=int(os.environ.get("FLOW_ACCEPT_TIMEOUT", "300")))
-        except subprocess.TimeoutExpired:
-            _kill_group(p)
-            return {"cmd": cmd, "ok": False, "rc": None, "tail": "timeout"}
+        env = no_secret_env()  # the planner wrote this command: it gets no API keys
+        bash = None if os.name == "nt" else shutil.which("bash")  # pipefail: `pytest | tail` must fail when pytest does (sh/dash only reports the last stage)
+        argv = ["bash", "-o", "pipefail", "-c", cmd] if bash else cmd
+        if bash and os.environ.get("FLOW_GATE_SANDBOX") != "0" and sandbox.available() == "bwrap":
+            argv = sandbox.wrap(argv, wt, claude=False)  # agent code runs read-only outside the worktree, without claude's credentials
+        timeout = int(os.environ.get("FLOW_ACCEPT_TIMEOUT", "300"))
+        with agents.slot():
+            p = subprocess.Popen(argv, shell=not bash, cwd=wt, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env, **_new_group())
+            try:
+                p.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _kill_group(p)
+                return {"cmd": cmd, "ok": False, "rc": None, "tail": f"timeout after {timeout} s", "timeout": True}
         tail = redact((_tail(out) + _tail(err)).strip())[-600:]
     return {"cmd": cmd, "ok": p.returncode == 0, "rc": p.returncode, "tail": tail}
 
@@ -564,6 +669,12 @@ def _reflection(text):
     return redact(m.group(0).strip())[:300] if m else ""
 
 
+def _claim(text):
+    """The PASS/FAIL the agent claimed in its last 'CLAIM:' line, or None when it claimed nothing."""
+    found = re.findall(r"^[ \t]*CLAIM:[ \t]*(PASS|FAIL)[ \t]*$", text or "", re.M)
+    return found[-1] if found else None
+
+
 def _fail_hash(fb):
     """Identity of a failure: digits stripped, so a line number or a timestamp moving does not make a new failure."""
     return hashlib.sha256(re.sub(r"\d+", "", fb).encode()).hexdigest()[:12]
@@ -603,7 +714,25 @@ def _track_group(ctx, ev, pgid, started):
     ctx.save()
 
 
-def do_step(ctx, step, rescued=False):
+def max_rescues():
+    """How many merge-conflict re-runs a step may take. FLOW_MAX_RESCUES, default 1 (one rescue; a second conflict fails). 0 = fail on first conflict."""
+    return max(0, int(os.environ.get("FLOW_MAX_RESCUES", "1")))
+
+
+def decide_rescue(ctx, sid, ev, rescues_used):
+    """A merge conflict just happened with `rescues_used` re-run(s) already spent.
+    True = retry the step now, False = fail it (budget exhausted). Appends a rescue note and saves state either way."""
+    limit = max_rescues()
+    if rescues_used >= limit:
+        ev.setdefault("rescues", []).append("merge conflict again after re-running on the updated tree")
+        ev.update(status="failed", error=f"merge conflict still after {rescues_used} re-run(s) (FLOW_MAX_RESCUES={limit})")
+        ctx.save()
+        return False
+    ev.setdefault("rescues", []).append(f"merge conflict with an earlier step ({rescues_used + 1}/{limit} rescue)")
+    return True
+
+
+def do_step(ctx, step, rescues_used=0):
     sid = step["id"]
     wt, br = ctx.d / "wt" / sid, f"flowstep/{ctx.pid}/{sid}"  # not under flow/<pid>/: git refuses a ref that is also a directory
     ev = ctx.state["steps"][sid]
@@ -612,16 +741,20 @@ def do_step(ctx, step, rescued=False):
         _cleanup(ctx, sid)
         git(ctx.repo, "worktree", "add", "-q", "-b", br, str(wt), base_sha)
     ev.update(status="running", started=engine.now(), base=base_sha[:10], branch=br, attempts=[], api=ev.get("api", []))
-    for k in ("stuck", "drift", "reflection"):  # per run: a retry or a resume starts these over
+    for k in ("stuck", "drift", "reflection", "claimed"):  # per run: a retry or a resume starts these over
         ev.pop(k, None)
     ctx.save()
     t0 = time.time()
     done = {k: v for k, v in ctx.state["steps"].items() if v["status"] == "done"}
     dep_txt = "".join(f"Step [{d}] (already merged into your tree) reported: {done[d].get('summary', '')[:500]}\n" for d in step["deps"] if d in done)
-    note = "\nOther steps were merged since you were planned; build on the code that is in this directory now.\n" if rescued else ""
-    base_prompt = STEP_PROMPT.format(goal=ctx.plan["goal"], id=sid, title=step["title"], reason=step["reason"], files=", ".join(step["files"]) or "(not specified)",
+    note = "\nOther steps were merged since you were planned; build on the code that is in this directory now.\n" if rescues_used else ""
+    files_txt = ", ".join(step["files"]) or "(not specified)"
+    allow_outside = step.get("allow_outside") or []
+    if allow_outside:
+        files_txt += f" (also allowed: {', '.join(allow_outside)})"
+    base_prompt = STEP_PROMPT.format(goal=ctx.plan["goal"], id=sid, title=step["title"], reason=step["reason"], files=files_txt,
                                      prompt=step["prompt"], analysis=method.step_brief(ctx.plan), deps=dep_txt + note, acceptance=step["acceptance"] or "none")
-    base_prompt = bridge.recall(f"{step['title']} {step['prompt'][:200]}") + base_prompt
+    base_prompt = bridge.recall(f"{step['title']} {step['prompt'][:200]}", root=ctx.plan.get("repo")) + base_prompt
     # the worktree was just made fresh: an earlier run, retry or rescue of this step left its attempts in the journal, so the agent is told them
     prior = journal.read(ctx.pid, sid)
     streak, last_hash = _streak(prior)
@@ -635,12 +768,16 @@ def do_step(ctx, step, rescued=False):
         if cap <= 0:
             error = f"plan budget ${ctx.budget} exhausted"
             break
+        left = ctx.tokens_left()
+        if left is not None and left <= 0:
+            error = TOKEN_SPENT
+            break
         started = []  # agent process groups this call starts: dropped from state once the call returns
         o = agents.Opts(str(wt), agents.WRITE_TOOLS, cap, int(os.environ.get("FLOW_TIMEOUT", "600")), on_group=lambda g: _track_group(ctx, ev, g, started))
-        res, cost, tok = agents.call(ctx.chain, prompt, o, ev["api"])
+        res, cost, tok = agents.call(ctx.code_chain, prompt, o, ev["api"])
         with ctx.slock:
             ev["agent_pgids"] = [g for g in ev.get("agent_pgids", []) if g not in started]
-        ctx.add_cost(cost, tok, sid)
+        ctx.add_cost(cost, tok, sid, f"step:{sid}", res.backend)
         ev["backend"] = res.backend or ev.get("backend", "")
         if not res.ok:
             error = redact(res.error)
@@ -651,8 +788,9 @@ def do_step(ctx, step, rescued=False):
         reflection = _reflection(res.text)
         if reflection:
             ev["reflection"] = reflection
-        g = gate.run_gates(str(wt), allowed=step["files"])
-        acc = accept(step, str(wt))
+        acc = accept(step, str(wt))  # first: a test that writes a key-shaped file must be seen by the secrets gate that runs after it
+        ev["claimed"] = _claim(res.text)
+        g = gate.run_gates(str(wt), allowed=list(step["files"]) + list(step.get("allow_outside") or []))
         ev["attempts"].append({"n": n, "gates": _gate_line(g), "gates_ok": g["ok"], "acceptance": acc})
         ctx.save()
         if g["ok"] and acc["ok"]:
@@ -708,8 +846,8 @@ def do_step(ctx, step, rescued=False):
         ev.update(status="failed", error=f"changed path leads outside the step worktree (symlink): {bad_links[:5]}", worktree=str(wt))
         ctx.save()
         return False
-    declared = set(step["files"])
-    ev.update(files=files, commit=sha[:10], outside_plan=sorted(f["path"] for f in files if declared and f["path"] not in declared))
+    allowed = set(step["files"]) | set(step.get("allow_outside") or [])
+    ev.update(files=files, commit=sha[:10], outside_plan=sorted(f["path"] for f in files if allowed and f["path"] not in allowed))
     ev["drift"] = _drift(step, [f["path"] for f in files])  # warning only: the merge goes ahead
     if ev["drift"]:
         journal.append(ctx.pid, sid, {"n": len(ev["attempts"]), "status": "drift", "drift": ev["drift"]})
@@ -718,14 +856,10 @@ def do_step(ctx, step, rescued=False):
         if m.returncode:
             git(ctx.plan_wt, "merge", "--abort", check=False)
     if m.returncode:
-        ev.setdefault("rescues", []).append("merge conflict with an earlier step")
         _cleanup(ctx, sid)
-        if rescued:
-            ev.update(status="failed", error="merge conflict again after re-running on the updated tree")
-            ctx.save()
-            return False
-        ev["rescues"][-1] += ": re-running the step on the updated tree"
-        return do_step(ctx, step, rescued=True)
+        if decide_rescue(ctx, sid, ev, rescues_used):
+            return do_step(ctx, step, rescues_used=rescues_used + 1)
+        return False
     ev.update(status="done", merged=engine.now())
     _cleanup(ctx, sid)
     ctx.save()
@@ -757,19 +891,30 @@ def run(pid):
         return "already running"
     if state["status"] not in ("approved", "running"):
         raise PlanError(f"plan is {state['status']}")
-    _kill_orphans(d, state)  # under the lock: groups a dead runner left behind are not ours to keep
-    ctx = Ctx(pid, d, plan, state)
-    ctx.plan_wt.parent.mkdir(exist_ok=True)
-    if not ctx.plan_wt.exists():
-        git(ctx.repo, "worktree", "add", "-q", "-b", ctx.branch, str(ctx.plan_wt), plan["base"])
-    for sid, ev in state["steps"].items():  # resume: a step caught mid-run by a crash starts over
-        if ev["status"] in ("running", "queued"):  # queued = picked, killed before its first save: _launchable only takes pending
-            _cleanup(ctx, sid)
-            ev.update(status="pending")
-            ev.setdefault("rescues", []).append("runner died mid-step: restarted")
-    state.update(status="running", started=state.get("started") or engine.now(), heartbeat=time.time())
-    ctx.save()
-    _mirror(pid, status="running")
+    try:
+        _kill_orphans(d, state)  # under the lock: groups a dead runner left behind are not ours to keep
+        ctx = Ctx(pid, d, plan, state)
+        ctx.plan_wt.parent.mkdir(exist_ok=True)
+        if not ctx.plan_wt.exists():
+            git(ctx.repo, "worktree", "prune", check=False)
+            if git(ctx.repo, "rev-parse", "--verify", "-q", f"refs/heads/{ctx.branch}", check=False).returncode == 0:
+                git(ctx.repo, "worktree", "add", "-q", str(ctx.plan_wt), ctx.branch)  # `clean` keeps flow/<pid>: a retry continues on it
+            else:
+                git(ctx.repo, "worktree", "add", "-q", "-b", ctx.branch, str(ctx.plan_wt), plan["base"])
+        for sid, ev in state["steps"].items():  # resume: a step caught mid-run by a crash starts over
+            if ev["status"] in ("running", "queued"):  # queued = picked, killed before its first save: _launchable only takes pending
+                _cleanup(ctx, sid)
+                ev.update(status="pending")
+                ev.setdefault("rescues", []).append("runner died mid-step: restarted")
+        state.update(status="running", started=state.get("started") or engine.now(), heartbeat=time.time())
+        ctx.save()
+        _mirror(pid, status="running")
+    except Exception as e:  # nothing ran yet: a plan left as approved would be respawned forever by recover() and the listener
+        state.update(status="failed", error=redact(f"runner could not start: {type(e).__name__}: {e}")[:300], finished=engine.now())
+        _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
+        _mirror(pid, status="failed")
+        lock.close()
+        return "failed"
     stop = threading.Event()
 
     def beat():
@@ -791,6 +936,10 @@ def run(pid):
                     if len(futures) >= par:
                         break
                     with ctx.slock:  # reserve the per-step estimate before launch, so parallel steps cannot together overshoot the budget
+                        left = ctx._left()
+                        if left is not None and left <= 0:
+                            state["steps"][s["id"]].update(status="failed", error=TOKEN_SPENT)
+                            continue
                         if ctx.free() < ctx.step_usd:
                             if futures:
                                 break  # running steps release their reservation when they finish
@@ -819,11 +968,13 @@ def run(pid):
         sts = [v["status"] for v in state["steps"].values()]
         state["integration"] = integrate(ctx) if "done" in sts else None  # nothing merged = nothing to integrate
         if "done" in sts:  # advisory passes: one failing never loses the plan result. Order: security, review (+simplify), code-verify, ship
-            for key, fn in (("security", lambda: plan_audit(ctx, "security")), ("review", lambda: review_pass(ctx)), ("verify", lambda: plan_audit(ctx, "verify")), ("ship", lambda: ship_pass(ctx))):
+            for key, fn in (("security", lambda: plan_audit(ctx, "security")), ("scout", lambda: scout_pass(ctx)), ("review", lambda: review_pass(ctx)), ("verify", lambda: plan_audit(ctx, "verify")),
+                            ("claims", lambda: run_claims(ctx)), ("ship", lambda: ship_pass(ctx))):
                 try:
                     state[key] = fn()
                 except Exception as e:
                     state[key] = {"status": "not_run", "decision": "error", "error": f"{type(e).__name__}: {e}"[:200]}
+                ctx.save()  # each result is on disk before the next pass can fail or the runner dies
         state["status"] = "done" if all(x == "done" for x in sts) and state["integration"]["ok"] else ("partial" if "done" in sts else "failed")
     except Exception as e:
         state.update(status="failed", error=f"{type(e).__name__}: {e}"[:300])
@@ -860,6 +1011,56 @@ def plan_audit(ctx, kind):
     return {"status": "ok", "hard": r["hard"][:15], "soft": r["soft"][:15], "n_hard": len(r["hard"]), "n_soft": len(r["soft"])}
 
 
+def _tokens_out(ctx):
+    """True when a token budget is on and nothing is left of it."""
+    left = ctx.tokens_left()
+    return left is not None and left <= 0
+
+
+def scout_pass(ctx):
+    """The hands for the head: when code steps run on a cheaper model than the deciding one (Gemini parent: GPT-OSS), that model reads the merged result once
+    and gathers quoted facts; review and the SHIP personas decide on those instead of each re-reading the repository. Every quote is checked against the file in
+    code (method.parse_scout); the notes stay the scout's own reading. Off with FLOW_SCOUT=0, and when both chains start on the same model (nothing to save)."""
+    if os.environ.get("FLOW_SCOUT", "1") != "1" or ctx.explorer_chain[:1] == ctx.chain[:1]:
+        return {"status": "off"}
+    with ctx.slock:
+        cap = min(float(os.environ.get("FLOW_SCOUT_USD", "0.10")), ctx.free())
+    if cap < 0.02:
+        return {"status": "not_run", "error": "plan budget used up"}
+    if _tokens_out(ctx):
+        return {"status": "not_run", "error": TOKEN_SPENT}
+    wt, base = str(ctx.plan_wt), ctx.plan["base"]
+    changed = git(wt, "diff", "--name-only", f"{base}..HEAD").stdout.splitlines()
+    res, cost, tok = agents.call(ctx.explorer_chain, method.scout_prompt(ctx.plan["goal"], (ctx.plan.get("analysis") or {}).get("spec", ""), changed), agents.Opts(wt, agents.READ_TOOLS, cap, 300), [])
+    ctx.add_cost(cost, tok, role="scout", backend=res.backend)
+    if not res.ok:
+        return {"status": "not_run", "error": redact(res.error)[:200]}
+    try:
+        return method.parse_scout(extract_json(res.text), wt)
+    except PlanError as e:
+        return {"status": "not_run", "error": f"scout reply unusable: {e}"[:200]}
+
+
+def _json_call(ctx, chain, prompt, opts, role):
+    """One agent call that must answer with a JSON object. An unparsable reply (a model that spent its budget thinking, or answered in prose) gets one retry;
+    the error keeps the tail of the last reply, so the failure can be read afterwards."""
+    err = ""
+    for attempt in (0, 1):
+        res, cost, tok = agents.call(chain, prompt + ("\n\nYour previous reply was not a JSON object. Reply with the JSON object only, no prose, no code fence." if attempt else ""), opts, [])
+        ctx.add_cost(cost, tok, role=role, backend=res.backend)
+        if not res.ok:
+            raise PlanError(redact(res.error)[:200])
+        try:
+            return extract_json(res.text)
+        except PlanError as e:
+            err = f"{e}; reply tail: {redact(res.text)[-300:]!r}"
+    raise PlanError(err)
+
+
+def _facts(ctx):
+    return redact(method.scout_text((ctx.state.get("scout") or {}).get("facts") or []))
+
+
 def review_pass(ctx):
     """Steps 10-11: one read-only agent call over the merged diff. Advisory: a failure or a finding never changes the plan status."""
     if os.environ.get("FLOW_REVIEW", "1") != "1":
@@ -868,17 +1069,77 @@ def review_pass(ctx):
         cap = min(float(os.environ.get("FLOW_REVIEW_USD", "0.15")), ctx.free())
     if cap < 0.02:
         return {"status": "not_run", "error": "plan budget used up"}
+    if _tokens_out(ctx):
+        return {"status": "not_run", "error": TOKEN_SPENT}
     wt, base = str(ctx.plan_wt), ctx.plan["base"]
     changed = git(wt, "diff", "--name-only", f"{base}..HEAD").stdout.splitlines()
-    diff = method.cap_diff(git(wt, "diff", f"{base}..HEAD").stdout, int(os.environ.get("FLOW_REVIEW_BYTES", "30000")))
-    res, cost, tok = agents.call(ctx.chain, method.review_prompt(ctx.plan["goal"], (ctx.plan.get("analysis") or {}).get("spec", ""), changed, diff), agents.Opts(wt, agents.READ_TOOLS, cap, 300), [])
-    ctx.add_cost(cost, tok)
-    if not res.ok:
-        return {"status": "not_run", "error": redact(res.error)[:200]}
+    diff = method.cap_diff(redact_shapes(git(wt, "diff", f"{base}..HEAD").stdout), int(os.environ.get("FLOW_REVIEW_BYTES", "30000")))
     try:
-        return method.parse_review(extract_json(res.text), set(changed))
+        data = _json_call(ctx, ctx.chain, method.review_prompt(ctx.plan["goal"], (ctx.plan.get("analysis") or {}).get("spec", ""), changed, diff, _facts(ctx)),
+                          agents.Opts(wt, agents.READ_TOOLS, cap, 300, prompt_only=True, token_cap=ctx.token_cap()), "review")
+        return method.parse_review(data, set(changed))
     except PlanError as e:
-        return {"status": "not_run", "error": f"review reply unusable: {e}"[:200]}
+        return {"status": "not_run", "error": f"review reply unusable: {e}"[:500]}
+
+
+def _claims_text(ctx):
+    """What the agents claim, as the report will show it: each step's summary and the integration verdict. report.md is written after the claims check."""
+    lines = [f"[{sid}] {ev.get('status')}: {ev.get('summary') or ev.get('error') or '(không chạy)'}" for sid, ev in ctx.state["steps"].items()]
+    return redact("\n".join(lines + [f"integration: {'OK' if (ctx.state.get('integration') or {}).get('ok') else 'FAIL'}"]))
+
+
+def _accept_at(ctx, step, sha):
+    """Rerun the step's acceptance in a clean checkout of the step's own commit, not in the integrated tree: a later step's files cannot flip the verdict."""
+    if not sha:
+        return {"cmd": step["acceptance"], "ok": False, "rc": None, "tail": "no commit to check"}
+    tmp = ctx.d / "claims-wt" / step["id"]
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    with ctx.glock:
+        git(ctx.repo, "worktree", "remove", "--force", str(tmp), check=False)
+        git(ctx.repo, "worktree", "add", "-q", "--detach", str(tmp), sha)
+    try:
+        return accept(step, str(tmp))
+    finally:
+        with ctx.glock:
+            git(ctx.repo, "worktree", "remove", "--force", str(tmp), check=False)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def run_claims(ctx):
+    """Claims check (chống nói dối), once after integration and before SHIP. Machine rows rerun each finished step's acceptance at the step's commit and compare
+    it with the PASS/FAIL the step claimed; research files must be real and analysis.md must match what create wrote; one read-only LLM pass compares the claims
+    with analysis.md. Advisory: SHIP reads the blockers."""
+    if os.environ.get("FLOW_CLAIMS", "1") != "1":
+        return {"status": "off"}
+    analysis = ctx.plan.get("analysis")
+    if not analysis or not (ctx.d / "analysis.md").exists():
+        return {"status": "skipped", "reason": "plan không có analysis (plan cũ)"}
+    wt = str(ctx.plan_wt)
+    claimed = {sid: ev.get("claimed") for sid, ev in ctx.state["steps"].items()}
+    mc = claims.machine_check(ctx.plan, ctx.state, lambda step, _wt: _accept_at(ctx, step, ctx.state["steps"][step["id"]].get("commit")), wt, claimed)
+    mc["blockers"] += ["claims: " + p for p in claims.check_research(analysis, wt)] + claims.check_analysis(ctx.d, ctx.state, analysis)
+    mc["ok"] = not mc["blockers"]
+    if not (ctx.state.get("integration") or {}).get("ok"):
+        return {"status": "partial", "machine": mc, "blockers": mc["blockers"]}
+    with ctx.slock:
+        cap = min(float(os.environ.get("FLOW_CLAIMS_USD", "0.2")), ctx.free())
+    if cap < 0.02:
+        llm = {"status": "not_run", "error": "plan budget used up"}
+    else:
+        llm = claims_llm.review(ctx.chain, claims.analysis_text(analysis), _claims_text(ctx), mc["rows"], cap,
+                                lambda chain, p, c: agents.call(chain, p, agents.Opts(wt, agents.READ_TOOLS, c, 300), []), wt=wt)
+        ctx.add_cost(llm.get("cost", 0), llm.get("tokens") or {})
+    return {"status": "ok", "machine": mc, "llm": llm, "blockers": mc["blockers"]}
+
+
+def _claims_for_decide(st):
+    """What SHIP reads from the claims check. None when the check was off or skipped, so SHIP decides as it did before."""
+    c = st.get("claims")
+    if not c or c.get("status") in ("off", "skipped"):
+        return None
+    if c.get("status") == "not_run":  # the check itself crashed: SHIP must say so, not pass as clean
+        return {"blockers": [], "llm": {"status": "not_run", "error": c.get("error", "")}}
+    return {"blockers": c.get("blockers") or [], "llm": c.get("llm") or {}}
 
 
 def ship_pass(ctx):
@@ -887,8 +1148,8 @@ def ship_pass(ctx):
     if os.environ.get("FLOW_SHIP", "1") != "1":
         return {"decision": "off"}
     wt, base, st = str(ctx.plan_wt), ctx.plan["base"], ctx.state
-    changed = git(wt, "diff", "--name-only", f"{base}..HEAD").stdout.splitlines()
-    nums = [l.split("\t")[:2] for l in git(wt, "diff", "--numstat", f"{base}..HEAD").stdout.splitlines()]
+    changed = git(wt, "diff", "--name-only", "--no-renames", f"{base}..HEAD").stdout.splitlines()  # a rename lists both the old and the new path
+    nums = [l.split("\t")[:2] for l in git(wt, "diff", "--numstat", "--no-renames", f"{base}..HEAD").stdout.splitlines()]
     lines = sum(int(a) + int(b) for a, b in nums if a.isdigit() and b.isdigit())
     full = git(wt, "diff", f"{base}..HEAD").stdout
     small = method.is_small(changed, lines, full)
@@ -896,25 +1157,25 @@ def ship_pass(ctx):
     healthy = all(e["status"] == "done" for e in st["steps"].values()) and bool((st.get("integration") or {}).get("ok"))
     personas = {}
     if healthy and not small:
-        diff = method.cap_diff(full, int(os.environ.get("FLOW_SHIP_BYTES", "20000")))
+        diff = method.cap_diff(redact_shapes(full), int(os.environ.get("FLOW_SHIP_BYTES", "20000")))
         with ctx.slock:
             cap = min(float(os.environ.get("FLOW_SHIP_USD", "0.08")), ctx.free() / 3)
-        spec = (ctx.plan.get("analysis") or {}).get("spec", "")
+        spec, facts = (ctx.plan.get("analysis") or {}).get("spec", ""), _facts(ctx)
 
         def one(name):
             if cap < 0.02:
                 return {"status": "not_run", "error": "plan budget used up"}
-            try:
-                res, cost, tok = agents.call(ctx.chain, method.persona_prompt(name, ctx.plan["goal"], spec, changed, diff), agents.Opts(wt, agents.READ_TOOLS, cap, 300), [])
-                ctx.add_cost(cost, tok)
-                if not res.ok:
-                    return {"status": "not_run", "error": redact(res.error)[:200]}
-                return method.parse_persona(name, extract_json(res.text), set(changed))
+            if _tokens_out(ctx):
+                return {"status": "not_run", "error": TOKEN_SPENT}
+            try:  # the three personas run at once: each gets a third of what is left, so they cannot together overshoot it
+                data = _json_call(ctx, ctx.chain, method.persona_prompt(name, ctx.plan["goal"], spec, changed, diff, facts),
+                                  agents.Opts(wt, agents.READ_TOOLS, cap, 300, prompt_only=True, token_cap=ctx.token_cap(parts=len(method.PERSONAS))), f"ship:{name}")
+                return method.parse_persona(name, data, set(changed))
             except Exception as e:  # one persona failing must not hide the others
-                return {"status": "not_run", "error": f"{type(e).__name__}: {e}"[:200]}
+                return {"status": "not_run", "error": f"{type(e).__name__}: {e}"[:500]}
         with ThreadPoolExecutor(len(method.PERSONAS)) as pool:
             personas = dict(zip(method.PERSONAS, pool.map(one, method.PERSONAS)))
-    verdict = method.decide(ctx.plan, st, personas, changed, small, st.get("review"))
+    verdict = method.decide(ctx.plan, st, personas, changed, small, st.get("review"), claims=_claims_for_decide(st))
     trig = (personas.get("code-reviewer") or {}).get("rollback_triggers", [])
     return {**verdict, "small": small, "personas": personas, "rollback": method.rollback(ctx.pid, base, head, changed, trig)}
 
@@ -947,6 +1208,14 @@ def _resume_if_dead(d, st, stale):
         return None  # a live runner holds the lock
     try:
         killed = _kill_orphans(d, st)
+        n = int(st.get("resumes", 0)) + 1
+        if n > int(os.environ.get("FLOW_MAX_RESUMES", "10")):  # a runner that keeps dying is a bug to read, not something to respawn forever
+            st.update(status="failed", error=f"runner died {n - 1} times: giving up (flow-task retry {st['id']} to try again)", finished=engine.now())
+            _atomic(d / "state.json", json.dumps(st, indent=2, ensure_ascii=False))
+            _mirror(st["id"], status="failed")
+            return f"gave up on {st['id']} after {n - 1} resumes"
+        st["resumes"] = n
+        _atomic(d / "state.json", json.dumps(st, indent=2, ensure_ascii=False))
     finally:
         lk.close()
     spawn(st["id"])
@@ -1034,11 +1303,46 @@ def report(pid):
         L += [f"- edge case đã xét: {'; '.join(rv['edge_cases'])}"] if rv["edge_cases"] else []
         L += [f"- bỏ {rv['dropped']} phát hiện không trỏ vào file trong diff"] if rv.get("dropped") else []
     L += method.audit_md("Code verify (chống code ẩu trên toàn bộ diff)", st.get("verify"))
+    cl = st.get("claims") or {}
+    if cl and cl.get("status") != "off":
+        L += ["", "## Kiểm tra đối chiếu (báo cáo agent so với analysis và chạy lại acceptance)"]
+        if cl.get("status") in ("ok", "partial"):
+            mc, llm = cl.get("machine") or {}, cl.get("llm") or {}
+            L += [f"- bước {r['step']}: khai {r['claimed'] or 'không khai'}, chạy lại {'PASS' if r['actual'] else 'FAIL'}" for r in mc.get("rows", [])]
+            L += [f"- chặn: {b}" for b in cl.get("blockers") or []] or ["- chặn: không có"]
+            L += [f"- [{f['verdict']}] {f['item']} — {f['evidence']}" for f in llm.get("findings", [])]
+            L += [f"- lượt LLM đối chiếu: {llm.get('status', 'không chạy (plan chưa tích hợp)')}" + (f" ({llm['error']})" if llm.get("error") else "")]
+        else:
+            L += [f"- {cl.get('status')}: {cl.get('reason') or cl.get('error') or ''}"]
     L += [""] + method.ship_md(st.get("ship") or {})
+    agg = {}
+    for c in st.get("calls", []):  # who spent which tokens on which model
+        a = agg.setdefault((c["role"].split(":")[0], c["backend"]), [0, 0, 0, 0, 0])
+        for i, v in enumerate((1, c.get("input_tokens", 0), c.get("cache_read", 0), c.get("output_tokens", 0), c.get("thinking", 0))):
+            a[i] += v
+    if agg:
+        L += ["", "## Token theo vai trò", "", "| Vai trò | Backend | Lượt | Input | Cache đọc | Output | Suy nghĩ |", "|---|---|---|---|---|---|---|"]
+        L += [f"| {r} | {b} | {a[0]} | {a[1]} | {a[2]} | {a[3]} | {a[4]} |" for (r, b), a in agg.items()]
+    L += _token_md(st)
     L += ["", "## Cách review", f"- `git diff {plan['base'][:10]}..flow/{pid}` xem toàn bộ thay đổi", f"- `git merge flow/{pid}` khi đồng ý; `git worktree remove plans/{pid}/wt/_plan` để dọn"]
     (d / "report.md").write_text(redact("\n".join(L) + "\n"), encoding="utf-8")
-    _atomic(d / "report.json", redact(json.dumps({"plan": plan, "state": st}, indent=2, ensure_ascii=False)))
+    _atomic(d / "report.json", json.dumps(redact_obj({"plan": plan, "state": st}), indent=2, ensure_ascii=False))
     return d / "report.md"
+
+
+def _token_md(st):
+    """## Token tổng: the total the budget counts, the cache reads, and the billable split per backend."""
+    s = _token_summary(st)
+    per = {}
+    for c in st.get("calls", []):
+        b = c.get("backend") or "(không rõ)"
+        per[b] = per.get(b, 0) + billable(c)
+    L = ["", "## Token tổng", "", f"- billable (input + ghi cache + output + suy nghĩ{' + đọc cache' if os.environ.get('FLOW_BUDGET_CACHE_READ') == '1' else ''}): {s['billable']}",
+         f"- đọc cache: {s['cache_read']}"]
+    L += [f"- backend `{b}`: {n}" for b, n in per.items()]
+    if s["budget"]:
+        L += [f"- ngân sách: {s['budget']} token, còn {s['left']}, đã dùng {100 * s['billable'] / s['budget']:.1f}%"]  # no 'token:' here: redact() would mask the number
+    return L
 
 
 def _next_action(pid, st, d):

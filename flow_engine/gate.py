@@ -13,9 +13,9 @@ import subprocess
 import sys
 import tempfile
 
-from flow_engine import audit, bridge
+from flow_engine import audit, bridge, sandbox
 from flow_engine.audit import is_test_file  # noqa: F401  (re-exported: the constraints gate and the tests use gate.is_test_file)
-from flow_engine.secrets import scan_line, secret_file_name
+from flow_engine.secrets import no_secret_env, redact, scan_line, secret_file_name
 
 
 def _run(root, cmd, **kw):
@@ -24,17 +24,29 @@ def _run(root, cmd, **kw):
     except OSError as e:  # tool missing
         return subprocess.CompletedProcess(cmd, 127, "", str(e))
     except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(cmd, 124, "", f"timeout after {kw.get('timeout')}s")
+        return subprocess.CompletedProcess(cmd, 124, "", f"timeout after {kw.get('timeout')} s")
+
+
+class GateError(RuntimeError):
+    """A gate could not look at the change (git failed): that is a failed gate, never a silent pass."""
+
+
+def _git(root, args, **kw):
+    r = _run(root, ["git", *args], **kw)
+    if r.returncode:
+        raise GateError(f"git {args[0]} failed ({r.returncode}): {r.stderr.strip()[:120]}")
+    return r
 
 
 def _changed(root, *exts):
-    out = _run(root, ["git", "diff", "--name-only", "HEAD"]).stdout.split()
+    out = _git(root, ["diff", "--name-only", "HEAD"]).stdout.split()
     out += _run(root, ["git", "ls-files", "-o", "--exclude-standard"]).stdout.split()
     return [f for f in out if f.endswith(exts) and os.path.isfile(os.path.join(root, f))]
 
 
 # Markers are written with a character class (e.g. "[o]") so this line's own diff does not match the gate it defines.
-WEAK = re.compile(r"^\+.*(@ts-ign[o]re|eslint-disabl[e]|type:\s*ignore|pytest\.mark\.(skip|xfail)|\bxit\(|\bit\.skip|no[q]a|no[s]ec\b)", re.M)
+WEAK = re.compile(r"^\+.*(@ts-ign[o]re|eslint-disabl[e]|type:\s*ignore|pytest\.mark\.(skip|xfail)|\bxit\(|\bit\.skip|no[q]a|no[s]ec\b|gitleaks:allo[w])", re.M)
+REEXPORT = re.compile(r"no[q]a:\s*F401\b")
 DROPPED = re.compile(r"^-\s*(def test_|it\(|test\()")
 ASSERT = re.compile(r"^\s*assert\b")
 
@@ -45,14 +57,15 @@ def _per_file(diff):
     for l in diff.splitlines():
         if l.startswith("diff --git "):
             cur, in_hunk = l.rsplit(" b/", 1)[-1], False
-            stats.setdefault(cur, {"asserts": 0, "weak": 0})
+            stats.setdefault(cur, {"asserts": 0, "weak": 0, "lines": []})
         elif l.startswith("@@"):
             in_hunk = True
         elif in_hunk and cur and l[:1] in ("+", "-"):
             if is_test_file(cur) and ASSERT.match(l[1:]):
                 stats[cur]["asserts"] += 1 if l[0] == "+" else -1
-            if l[0] == "+" and WEAK.match(l):
+            if l[0] == "+" and WEAK.match(l) and not (os.path.basename(cur) == "__init__.py" and REEXPORT.search(l)):  # `import x  # noqa: F401` is how a package re-exports
                 stats[cur]["weak"] += 1
+                stats[cur]["lines"].append(l[1:].strip()[:80])
     return stats
 
 
@@ -60,9 +73,9 @@ def _snapshot_diff(root, *flags):
     """Diff of the whole working tree against HEAD through a throwaway index: untracked files count as added and a plain move is a rename, not a delete."""
     with tempfile.TemporaryDirectory() as d:
         env = {**os.environ, "GIT_INDEX_FILE": os.path.join(d, "index")}
-        _run(root, ["git", "read-tree", "HEAD"], env=env)
-        _run(root, ["git", "add", "-A"], env=env)
-        return _run(root, ["git", "diff", "--cached", "-M", *flags, "HEAD"], env=env).stdout
+        _git(root, ["read-tree", "HEAD"], env=env)
+        _git(root, ["add", "-A"], env=env)
+        return _git(root, ["diff", "--cached", "-M", *flags, "HEAD"], env=env).stdout
 
 
 def constraints(root="."):
@@ -76,27 +89,33 @@ def constraints(root="."):
     stats = _per_file(diff)
     net = sum(s["asserts"] for f, s in stats.items() if is_test_file(f))
     files = sorted({f for f, s in stats.items() if s["weak"] or (is_test_file(f) and s["asserts"] < 0)} | set(deleted))
-    ok = not hits and not dropped and not deleted and net >= 0
-    return {"ok": ok, "weakened": len(hits), "removed_tests": len(dropped), "assert_net": net,
-            "deleted_tests": deleted, "files": files}
+    hits = sum(s["weak"] for s in stats.values())
+    scanner = [f for f in _changed_names(root) if os.path.basename(f).startswith(".gitleaks")]  # .gitleaks.toml / .gitleaksignore can hide a key
+    files = sorted(set(files) | set(scanner))
+    ok = not hits and not dropped and not deleted and net >= 0 and not scanner
+    findings = [f"{f} adds a suppression marker: {l}" for f, s in stats.items() for l in s["lines"]] + [f"removed test line: {l[1:60]}" for l in dropped] + [f"{d} was deleted" for d in deleted] + [f"{f} changes the secret scanner config" for f in scanner]
+    if net < 0:
+        findings.append(f"net {net} assert lines in test files: put the assertions back")
+    return {"ok": ok, "weakened": hits, "removed_tests": len(dropped), "assert_net": net,
+            "deleted_tests": deleted, "files": files, "findings": [redact(x) for x in findings[:10]]}
 
 
 def _changed_names(root, ref="HEAD"):
     """Every file the diff against `ref` touches, plus untracked files (NUL-separated, so odd names survive)."""
-    out = _run(root, ["git", "diff", "--name-only", "-z", ref]).stdout.split("\0")
+    out = _git(root, ["diff", "--name-only", "-z", ref]).stdout.split("\0")
     out += _run(root, ["git", "ls-files", "-o", "--exclude-standard", "-z"]).stdout.split("\0")
     return sorted({f for f in out if f})
 
 
 def _deleted(root, ref="HEAD"):
     """Paths the diff against `ref` deletes or renames away."""
-    return {l.split("\t")[1] for l in _run(root, ["git", "diff", "--name-status", "-M", ref]).stdout.splitlines() if l[:1] in ("D", "R") and "\t" in l}
+    return {l.split("\t")[1] for l in _git(root, ["diff", "--name-status", "-M", ref]).stdout.splitlines() if l[:1] in ("D", "R") and "\t" in l}
 
 
 def _added_lines(root, ref="HEAD"):
     """(file, line number, text) for each added line of the diff against `ref`, plus every text line of each untracked file. Binary files are skipped."""
     lines, cur, new_no, in_hunk = [], None, 0, False
-    for l in _run(root, ["git", "diff", ref, "-U0"]).stdout.splitlines():
+    for l in _git(root, ["diff", ref, "-U0"]).stdout.splitlines():
         if l.startswith("diff --git "):
             cur, in_hunk = l.rsplit(" b/", 1)[-1], False
         elif l.startswith("@@"):
@@ -134,12 +153,12 @@ def blast_radius(root, allowed):
     root = os.path.abspath(root)
     allowed = set(allowed)
     gone = []
-    for line in _run(root, ["git", "diff", "--name-status", "-M", "HEAD"]).stdout.splitlines():
+    for line in _git(root, ["diff", "--name-status", "-M", "HEAD"]).stdout.splitlines():
         kind, *paths = line.split("\t")
         if kind[:1] in ("D", "R") and paths[0] not in allowed and "__pycache__" not in paths[0] and not paths[0].endswith(".pyc"):
             gone.append(paths[0])
     readded = {m.group(1) for _f, _n, text in _added_lines(root) if (m := DEF.match(text))}
-    removed = {m.group(1) for l in _run(root, ["git", "diff", "HEAD", "-U0", "-M", "--", "*.py"]).stdout.splitlines() if l.startswith("-") and (m := DEF.match(l[1:]))} - readded
+    removed = {m.group(1) for l in _git(root, ["diff", "HEAD", "-U0", "-M", "--", "*.py"]).stdout.splitlines() if l.startswith("-") and (m := DEF.match(l[1:]))} - readded
     orphaned = []
     for name in sorted(removed):
         users = _run(root, ["git", "grep", "-l", "-w", "-F", "--untracked", "-e", name, "--", "*.py"]).stdout.split()
@@ -151,13 +170,22 @@ def blast_radius(root, allowed):
 
 def run_gates(root=".", allowed=None):
     """allowed = the files a plan step declared; given, the blast_radius, security (hardening) and code_verify gates run too."""
-    root = os.path.abspath(root)
+    try:
+        return _run_gates(os.path.abspath(root), allowed)
+    except GateError as e:  # git could not show the change: nothing was checked, so nothing passes
+        return {"ok": False, "gates": {"git": {"ok": False, "findings": [str(e)]}}}
+
+
+def _run_gates(root, allowed):
     gates = {}
 
     if shutil.which("gitleaks"):
         with tempfile.TemporaryDirectory() as td:
             rep = os.path.join(td, "r.json")
-            r = _run(root, ["gitleaks", "dir", ".", "--no-banner", "--redact", "-r", rep, "-f", "json"], timeout=120)
+            cfg = os.path.join(td, "gitleaks.toml")
+            with open(cfg, "w", encoding="utf-8") as fh:
+                fh.write("[extend]\nuseDefault = true\n")  # pinned: a .gitleaks.toml in the tree cannot allowlist its own keys
+            r = _run(root, ["gitleaks", "detect", "--source", ".", "--no-banner", "--redact", "--ignore-gitleaks-allow", "-c", cfg, "-r", rep, "-f", "json"], timeout=120)
             found = json.load(open(rep)) if os.path.exists(rep) and os.path.getsize(rep) else []
             gates["secrets"] = {"ok": r.returncode == 0, "engine": "gitleaks", "findings": [f"{f['File']}:{f['StartLine']} {f['RuleID']}" for f in found][:10]}
     else:
@@ -169,9 +197,17 @@ def run_gates(root=".", allowed=None):
     gates["syntax"] = {"ok": not bad, "files": bad}
 
     if _run(root, ["git", "ls-files", "test_*.py", "*_test.py", "tests/*"]).stdout.strip():
-        r = _run(root, [sys.executable, "-m", "pytest", "-q", "-x", "--no-header"], timeout=600)
+        from flow_engine import agents  # inside the function: agents imports sandbox and secrets, so a top-level import would cycle
+        timeout = int(os.environ.get("FLOW_GATE_TESTS_TIMEOUT", "1200"))
+        cmd = [sys.executable, "-m", "pytest", "-q", "-x", "--no-header"]
+        if shutil.which("bwrap") is not None and sandbox.available() == "bwrap" and os.environ.get("FLOW_GATE_SANDBOX") != "0":
+            cmd = sandbox.wrap(cmd, root, claude=False)
+        with agents.slot():
+            r = _run(root, cmd, timeout=timeout, env=no_secret_env())
         if "No module named pytest" in r.stderr + r.stdout:
             gates["tests"] = {"ok": True, "skipped": "pytest not installed"}
+        elif r.returncode == 124 and r.stderr.startswith("timeout after"):
+            gates["tests"] = {"ok": False, "timeout": True, "findings": [r.stderr.strip()]}
         else:
             gates["tests"] = {"ok": r.returncode == 0, "tail": r.stdout.strip().splitlines()[-1:]}
     else:

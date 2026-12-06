@@ -1,10 +1,15 @@
 """Link to the Agent_system package (`agent-system` CLI): recall before a task, learn after it. Always optional."""
+from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import threading
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 
@@ -27,34 +32,238 @@ def run_agent(*args, cwd=None, timeout=60):
         return subprocess.CompletedProcess(args, 1, "", str(e))
 
 
-def recall(message, max_bytes=1200):
-    """Prior insights relevant to the task, as a short prompt prefix ('' when nothing useful)."""
+ABS_PATH = re.compile(r"(?<![\w.])/(?:mnt|home|Users|opt|srv|var)/[^\s,;:)\]]+")
+
+
+def local(item, root):
+    """False when an insight cites an absolute path outside the repo being worked on: an agent given a foreign path reads and writes there (Light-Story audit, 2026-11-11)."""
+    root = os.path.realpath(root or os.environ.get("FLOW_WORKDIR") or os.getcwd())
+    return all(os.path.realpath(p) == root or os.path.realpath(p).startswith(root + os.sep) for p in ABS_PATH.findall(item))
+
+
+# ---------------------------------------------------------------------------
+# MCP Streamable HTTP client (stdlib-only, optional).
+# Every path fails soft to the CLI fallback above; a misconfigured gateway can
+# never crash the caller.
+# ---------------------------------------------------------------------------
+
+_MCP_DEFAULT_URL = "http://127.0.0.1:8001/agent-system/mcp"
+_MCP_PROTOCOL = "2025-03-26"
+_MCP_LOCK = threading.Lock()
+_MCP_SESSION = {"id": None, "nonce": 0, "ready": False, "url": ""}
+
+
+def _mcp_url() -> str:
+    """Env read per call (dynamic config, test override). Empty string means MCP off."""
+    val = os.environ.get("FLOW_MCP_URL")
+    return _MCP_DEFAULT_URL if val is None else (val or "")
+
+
+def _mcp_key() -> str:
+    return os.environ.get("FLOW_MCP_API_KEY") or os.environ.get("SUPERGATEWAY_API_KEY") or ""
+
+
+def _mcp_headers(with_session: bool) -> dict:
+    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+    key = _mcp_key()
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    if with_session and _MCP_SESSION.get("id"):
+        headers["Mcp-Session-Id"] = _MCP_SESSION["id"]
+    return headers
+
+
+def _mcp_post(payload: dict, with_session: bool, timeout: float):
+    """POST one JSON-RPC message. Returns (status, headers-dict, body-bytes); raises on transport errors."""
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(_mcp_url(), data=data, headers=_mcp_headers(with_session), method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.status, dict(resp.headers), resp.read()
+
+
+def _mcp_parse(headers: dict, body: bytes):
+    """Last valid JSON payload of an SSE stream, a JSON document, or None for an empty 2xx body."""
+    ctype = ""
+    for k, v in (headers or {}).items():
+        if k.lower() == "content-type":
+            ctype = (v or "").lower()
+    text = body.decode("utf-8", errors="replace") if body else ""
+    stripped = text.lstrip()
+    if "text/event-stream" in ctype or stripped.startswith("event:") or stripped.startswith("data:"):
+        last = None
+        for line in text.splitlines():
+            line = line.strip()
+            if not line.startswith("data:"):
+                continue
+            chunk = line[len("data:"):].strip()
+            if not chunk or chunk == "[DONE]":
+                continue
+            try:
+                last = json.loads(chunk)
+            except ValueError:
+                continue
+        if last is None:
+            raise ValueError("SSE stream carried no valid JSON payload")
+        return last
+    if not text.strip():
+        return None
+    return json.loads(text)
+
+
+def _mcp_handshake() -> None:
+    """initialize + notifications/initialized (200/202 empty body accepted). Caller holds _MCP_LOCK with ready False."""
+    _MCP_SESSION["nonce"] += 1
+    req_id = _MCP_SESSION["nonce"]
+    _status, headers, _body = _mcp_post(
+        {"jsonrpc": "2.0", "id": req_id, "method": "initialize",
+         "params": {"protocolVersion": _MCP_PROTOCOL,
+                    "clientInfo": {"name": "flow-engine-bridge", "version": "0.5.0"},
+                    "capabilities": {}}},
+        with_session=False, timeout=30)
+    for k, v in (headers or {}).items():
+        if k.lower() == "mcp-session-id":
+            _MCP_SESSION["id"] = v
+    _status, _headers, _body = _mcp_post({"jsonrpc": "2.0", "method": "notifications/initialized"},
+                                         with_session=True, timeout=30)
+    _MCP_SESSION["url"] = _mcp_url()
+    _MCP_SESSION["ready"] = True
+
+
+def _mcp_call(tool: str, arguments: dict, timeout: float = 60):
+    """tools/call with lazy handshake and session-expiry (400/404) re-handshake + retry. Returns (ok, result, reason); never raises."""
+    url = _mcp_url()
+    if not url:
+        return False, "", "MCP off: FLOW_MCP_URL empty"
+    if not _mcp_key():
+        return False, "", "MCP off: no FLOW_MCP_API_KEY / SUPERGATEWAY_API_KEY"
+    try:
+        with _MCP_LOCK:
+            if not _MCP_SESSION["ready"] or _MCP_SESSION["url"] != url:
+                _MCP_SESSION["id"], _MCP_SESSION["ready"] = None, False
+                _mcp_handshake()
+            _MCP_SESSION["nonce"] += 1
+            req_id = _MCP_SESSION["nonce"]
+            payload = {"jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+                       "params": {"name": tool, "arguments": arguments}}
+            try:
+                _status, headers, body = _mcp_post(payload, with_session=True, timeout=timeout)
+            except urllib.error.HTTPError as e:
+                if e.code not in (400, 404) or not _MCP_SESSION.get("id"):
+                    raise
+                _MCP_SESSION["id"], _MCP_SESSION["ready"] = None, False
+                _mcp_handshake()
+                _status, headers, body = _mcp_post(payload, with_session=True, timeout=timeout)
+            result = _mcp_parse(headers, body)
+    except Exception as e:  # network, auth, timeout, parse: the caller falls back to the CLI
+        return False, "", str(e)
+    if isinstance(result, dict) and result.get("error"):
+        return False, "", "MCP error: %s" % result["error"]
+    inner = result.get("result") if isinstance(result, dict) else None
+    if isinstance(inner, dict) and inner.get("isError"):
+        return False, "", "MCP tool reported an error"
+    return True, result, ""
+
+
+def _mcp_text_payload(result) -> str:
+    """The text payload of a tools/call result ('' when none, or the tool reported an error)."""
+    if not isinstance(result, dict):
+        return ""
+    r = result.get("result", result)
+    if isinstance(r, dict):
+        if r.get("isError"):
+            return ""
+        content = r.get("content")
+    else:
+        content = r
+    parts = []
+    if isinstance(content, list):
+        for c in content:
+            if isinstance(c, dict) and isinstance(c.get("text"), str):
+                parts.append(c["text"])
+            elif isinstance(c, str):
+                parts.append(c)
+    elif isinstance(content, str):
+        parts.append(content)
+    return "\n".join(parts).strip()
+
+
+def _mcp_items(result):
+    """Insight texts out of a search-style result ([] when the tool found nothing)."""
+    text = _mcp_text_payload(result)
+    if not text:
+        return []
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return [text]
+    if isinstance(data, list):
+        out = []
+        for r in data:
+            if isinstance(r, dict) and isinstance(r.get("content"), str):
+                out.append(r["content"])
+            elif isinstance(r, str):
+                out.append(r)
+        return out
+    if isinstance(data, dict) and isinstance(data.get("content"), str):
+        return [data["content"]]
+    return [text]
+
+
+def _mcp_recipe(result) -> str:
+    text = _mcp_text_payload(result)
+    if not text:
+        return ""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return text
+    if isinstance(data, dict) and isinstance(data.get("recipe"), str):
+        return data["recipe"]
+    return text
+
+
+def recall(message, max_bytes=1200, root=None):
+    """Prior insights relevant to the task, as a short prompt prefix ('' when nothing useful). MCP-first, CLI fallback. Insights naming paths outside `root` (default FLOW_WORKDIR or cwd) are dropped."""
     if os.environ.get("FLOW_RECALL", "1") != "1":
         return ""
-    p = run_agent("memory", "search", "--query", message[:300], "--top-k", "3", timeout=30)
-    try:
-        items = [r["content"][:200] for r in json.loads(p.stdout)]
-    except Exception:
-        return ""
+    items = None
+    ok, result, _reason = _mcp_call("agent_memory_search", {"query": message[:300], "top_k": 3}, timeout=30)
+    if ok:
+        items = _mcp_items(result)
+    if items is None:
+        p = run_agent("memory", "search", "--query", message[:300], "--top-k", "3", timeout=30)
+        try:
+            items = [r["content"][:200] for r in json.loads(p.stdout)]
+        except Exception:
+            return ""
+    items = [i[:200] for i in items if local(i, root)]
     text = "Known from earlier tasks (use only if relevant):\n" + "\n".join(f"- {i}" for i in items)
     return text.encode()[:max_bytes].decode(errors="ignore") + "\n\n" if items else ""
 
 
 def learn(task_id, message, result):
-    """Index a finished task so the next recall can find it."""
+    """Index a finished task so the next recall can find it. MCP-first, CLI fallback."""
     if os.environ.get("FLOW_LEARN", "1") != "1" or not result:
         return
-    run_agent("memory", "index", "--id", f"flow-{task_id}", "--category", "core_knowledge",
-              "--content", f"task: {message[:150]} -> {result[:300]}", timeout=60)
+    text = f"task: {message[:150]} -> {result[:300]}"
+    ok, _r, _reason = _mcp_call("agent_memory_index", {"task_id": f"flow-{task_id}", "text": text}, timeout=60)
+    if not ok:
+        run_agent("memory", "index", "--id", f"flow-{task_id}", "--category", "core_knowledge", "--content", text, timeout=60)
 
 
 def record_recipe(names, text):
-    run_agent("memory", "recipe-record", "--key", f"flow-gate:{names}", "--recipe", text, timeout=60)
+    ok, _r, _reason = _mcp_call("agent_memory_recipe_record", {"key": f"flow-gate:{names}", "recipe": text}, timeout=60)
+    if not ok:
+        run_agent("memory", "recipe-record", "--key", f"flow-gate:{names}", "--recipe", text, timeout=60)
 
 
 def get_recipe(names):
-    """Stored fix for an earlier failure with the same gate names ('' when none)."""
-    p = run_agent("memory", "recipe-get", "--key", f"flow-gate:{names}", timeout=30)
+    """Stored fix for an earlier failure with the same gate names ('' when none). MCP-first, CLI fallback."""
+    key = f"flow-gate:{names}"
+    ok, result, _reason = _mcp_call("agent_memory_recipe_get", {"key": key}, timeout=30)
+    if ok:
+        return _mcp_recipe(result)[:500]
+    p = run_agent("memory", "recipe-get", "--key", key, timeout=30)
     try:
         return json.loads(p.stdout)["recipe"][:500] if p.returncode == 0 else ""
     except (ValueError, KeyError, TypeError):  # "No recipe found ..." is plain text

@@ -1,6 +1,6 @@
 """Sub-agent backends (claude, agy, opencode) behind one call with retry, backoff and fallback.
 
-A backend spec is "claude:haiku", "claude:sonnet", "agy[:model-id]" or "opencode[:provider/model]".
+A backend spec is "claude:haiku", "claude:sonnet", "agy[:model-id]", "opencode[:provider/model]" or "api:<provider>/<model>" (HTTP, see api.py).
 Suffix "!" pins the model: persistent retries, resume of the same conversation, and NEVER a fallback to another model.
 Suffix "+" prefers the model with persistent retries, then (only if it truly cannot be called) the next spec runs.
 Transient failures (503/529/429/timeouts/connection resets) are retried with exponential backoff;
@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from flow_engine import sandbox
+from flow_engine import sandbox, secrets
 
 # matched against error text only, never against a successful answer
 TRANSIENT = re.compile(
@@ -39,6 +39,26 @@ BASH_ALLOW = os.environ.get("FLOW_BASH_ALLOW", "Bash(python3:*) Bash(python:*) B
 PERMANENT = re.compile(r"\b(401|403)\b|api key|unauthori[sz]ed|forbidden|expired|invalid (model|argument)|(model|command) .{0,40}not found|unknown model|unsupported model|billing|"
                        r"OCI runtime|no such file or directory|exec failed|permission denied|docker daemon|not found in \$PATH", re.I)
 GPT_OSS = "gpt-oss-120b-medium"  # the model id `agy models` lists for GPT-OSS 120B
+# Flexible model selection: each default below is only a backward-compatible fallback.
+# Override at runtime without a code change: FLOW_CODE_MODEL, FLOW_GENERAL_MODEL, FLOW_AGY_MODEL.
+_DEFAULT_CODE_MODEL = "gpt-oss-120b-medium"      # hands-on work when the caller is a Gemini Flash parent -> FLOW_CODE_MODEL
+_DEFAULT_GENERAL_MODEL = "gemini-3.8-flash-low"  # planner/review/SHIP fallback when the caller is a Gemini Flash parent -> FLOW_GENERAL_MODEL
+_DEFAULT_AGY_MODEL = "gpt-oss-120b-medium"       # agy backend default when no model is given -> FLOW_AGY_MODEL
+
+
+def code_model() -> str:
+    """Model for hands-on sub-agent work (env-overridable, default GPT-OSS 120B)."""
+    return os.environ.get("FLOW_CODE_MODEL") or _DEFAULT_CODE_MODEL
+
+
+def general_model() -> str:
+    """Fallback model for planner/review/SHIP sub-agent work (env-overridable, default gemini-3.8-flash-low)."""
+    return os.environ.get("FLOW_GENERAL_MODEL") or _DEFAULT_GENERAL_MODEL
+
+
+def agy_default_model() -> str:
+    """agy backend's model when none is specified (env-overridable, default GPT-OSS 120B)."""
+    return os.environ.get("FLOW_AGY_MODEL") or _DEFAULT_AGY_MODEL
 
 # USD per million tokens (input, output) for the agy models in use. These are estimates: check them against the provider's price list.
 # Keys are regexes matched against the model id; the longest matching key wins.
@@ -58,6 +78,8 @@ class Result:
     backend: str = ""
     session: str = ""  # agy conversation id, lets a retry continue instead of restart
     over_budget: bool = False  # the call's cost exceeded its budget: never retried, never handed to another backend
+    retry_after: float = 0.0  # seconds the server asked us to wait (HTTP Retry-After); call() waits at least this long, still under its ceiling
+    budget: bool = False  # the plan's token budget refused this call: no later backend may take it over, a CLI call cannot be capped
 
 
 @dataclass
@@ -68,6 +90,10 @@ class Opts:
     timeout: int = 600
     resume: str = ""
     on_group: object = None  # called with the agent's process group id right after it starts (plan.py records it for recover)
+    prompt_only: bool = False  # True: the prompt holds everything the call needs, no repo access. Only the api backend reads it (it has no tools)
+    token_cap: int = 0  # api only: most tokens this call may spend (estimated input + max_tokens). 0 = no cap. CLI backends cannot be capped mid-call, so one running call can overshoot a plan's token budget
+    events: object = None  # a list: claude runs with stream-json and appends each tool call as {step, turn, tool, file}. None: the json path, no events
+    step: int = 0  # stamped on each recorded tool event
 
 
 def claude_bin():
@@ -148,6 +174,17 @@ def _slot():
             _release_file_slot(f)
     finally:
         sem.release()
+
+
+@contextmanager
+def slot():
+    """Hold one FLOW_MAX_AGENTS slot, the same one an agent call takes.
+
+    Used by the tests gate and plan.accept, so they share FLOW_MAX_AGENTS with agents
+    instead of running several full suites at once.
+    """
+    with _slot():
+        yield
 
 
 def new_group():
@@ -233,6 +270,8 @@ def kill_group(p):
 
 def _run(cmd, o, stdin=None, env=None):
     with _slot():  # only the subprocess itself holds a slot: backoff sleeps happen outside
+        if env is None:
+            env = secrets.agent_env()
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
                              cwd=o.workdir, env=env, preexec_fn=_die_with_runner if sys.platform.startswith("linux") else None, **new_group())
         if o.on_group:
@@ -245,6 +284,15 @@ def _run(cmd, o, stdin=None, env=None):
         return subprocess.CompletedProcess(cmd, p.returncode, out, err)
 
 
+def _tool_result_text(content):
+    """A tool_result content is a string or a list of {type: 'text', text} blocks."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(b["text"] for b in content if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
+    return ""
+
+
 def run_claude(model, prompt, o):
     exe = claude_bin()
     if not exe:
@@ -254,6 +302,9 @@ def run_claude(model, prompt, o):
            "--setting-sources", "project", "--strict-mcp-config", "--disable-slash-commands", "--tools", o.tools]
     if "Edit" in o.tools or "Write" in o.tools or "Bash" in o.tools:
         cmd += ["--permission-mode", "acceptEdits", "--allowedTools", BASH_ALLOW]
+    if isinstance(o.events, list):
+        i = cmd.index("--output-format")
+        cmd[i + 1:i + 2] = ["stream-json", "--verbose"]
     if sandbox.available() == "bwrap":
         cmd = sandbox.wrap(cmd, o.workdir)
     else:
@@ -264,12 +315,66 @@ def run_claude(model, prompt, o):
         return _fail(f"timeout after {o.timeout}s", f"claude:{model}", True)
     except OSError as e:
         return _fail(str(e), f"claude:{model}", False)
-    try:
-        out = json.loads(p.stdout)
-        r = [e for e in out if e.get("type") == "result"][-1] if isinstance(out, list) else out
-    except Exception:
-        return _fail(p.stderr or p.stdout or f"exit {p.returncode}", f"claude:{model}")
-    u = r.get("usage", {})
+    if isinstance(o.events, list):
+        r = None
+        turn = 0
+        by_id = {}  # tool_use id -> its trace event, so a later tool_result can attach its error
+        for line in p.stdout.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if obj.get("type") == "assistant":
+                turn += 1
+                msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+                blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
+                for block in blocks:
+                    if not isinstance(block, dict) or block.get("type") != "tool_use":
+                        continue
+                    inp = block.get("input") if isinstance(block.get("input"), dict) else {}
+                    ev = {"step": o.step, "turn": turn, "tool": block.get("name", ""), "file": inp.get("file_path") or inp.get("path") or ""}
+                    if block.get("name") == "Bash":
+                        cmd = inp.get("command")
+                        ev["cmd"] = secrets.redact(cmd)[:120] if isinstance(cmd, str) else ""  # redact first: a cut token would escape the pattern
+                    o.events.append(ev)
+                    if isinstance(block.get("id"), str):
+                        by_id[block["id"]] = ev
+            elif obj.get("type") == "user":
+                msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+                blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
+                for block in blocks:
+                    if not isinstance(block, dict) or block.get("type") != "tool_result" or block.get("is_error") is not True:
+                        continue
+                    tid = block.get("tool_use_id")
+                    if not isinstance(tid, str) or tid not in by_id:
+                        continue
+                    ev = by_id[tid]
+                    text = _tool_result_text(block.get("content"))
+                    ev["error"] = secrets.redact(text)[:120]  # redact first, as for cmd
+                    if "No such tool available" in text:
+                        ev["denied"] = True
+            elif obj.get("type") == "result":
+                r = obj
+        if r is None:
+            return _fail(p.stderr or p.stdout or f"exit {p.returncode}", f"claude:{model}")
+        if isinstance(r.get("permission_denials"), list):
+            for d in r["permission_denials"]:
+                if isinstance(d, dict) and isinstance(d.get("tool_use_id"), str) and d["tool_use_id"] in by_id:
+                    by_id[d["tool_use_id"]]["denied"] = True
+    else:
+        try:
+            out = json.loads(p.stdout)
+            r = [e for e in out if e.get("type") == "result"][-1] if isinstance(out, list) else out
+        except Exception:
+            return _fail(p.stderr or p.stdout or f"exit {p.returncode}", f"claude:{model}")
+        if not isinstance(r, dict):
+            return _fail(p.stderr or p.stdout or f"exit {p.returncode}", f"claude:{model}")
+    u = r.get("usage") if isinstance(r.get("usage"), dict) else {}
     tokens = dict(input_tokens=u.get("input_tokens", 0), cache_read=u.get("cache_read_input_tokens", 0),
                   cache_create=u.get("cache_creation_input_tokens", 0), output_tokens=u.get("output_tokens", 0))
     if p.returncode != 0 or r.get("is_error"):
@@ -295,7 +400,7 @@ def agy_cost(model, tokens):
 
 def run_agy(model, prompt, o):
     exe = os.environ.get("FLOW_AGY") or shutil.which("agy")
-    model = model or GPT_OSS
+    model = model or agy_default_model()
     name = f"agy:{model}"
     if not exe:
         return _fail("agy CLI not found", name, False)
@@ -316,7 +421,8 @@ def run_agy(model, prompt, o):
     except Exception:
         return _fail(p.stderr or p.stdout or f"exit {p.returncode}", name)
     u = r.get("usage", {})
-    tokens = dict(input_tokens=u.get("input_tokens", 0), cache_read=u.get("cache_read_tokens", 0), cache_create=0, output_tokens=u.get("output_tokens", 0))
+    tokens = dict(input_tokens=u.get("input_tokens", 0), cache_read=u.get("cache_read_tokens", 0), cache_create=0, output_tokens=u.get("output_tokens", 0),
+                  thinking=u.get("thinking_tokens", 0))
     sid = r.get("conversation_id", "") or o.resume
     cost = agy_cost(model, tokens)  # agy reports tokens, not dollars: the cost is estimated from the price table
     if r.get("status") != "SUCCESS":
@@ -335,7 +441,7 @@ def run_opencode(model, prompt, o):
         return _fail("opencode CLI not found", "opencode", False)
     cmd = [exe, "run", prompt, "--format", "json", "--dir", o.workdir] + (["-m", model] if model else [])
     try:
-        p = _run(cmd, o, env={**os.environ, "NO_SANDBOX": "1"})  # NO_SANDBOX: host binary, not the Docker wrapper
+        p = _run(cmd, o, env=secrets.agent_env({"NO_SANDBOX": "1"}))  # NO_SANDBOX: host binary, not the Docker wrapper
     except subprocess.TimeoutExpired:
         return _fail(f"timeout after {o.timeout}s", "opencode", True)
     except OSError as e:
@@ -366,29 +472,74 @@ def run_opencode(model, prompt, o):
     return Result(True, "".join(texts).strip(), cost, tok, backend="opencode")
 
 
-BACKENDS = {"claude": run_claude, "agy": run_agy, "opencode": run_opencode}
+def run_api(model, prompt, o):
+    from flow_engine import api  # lazy: api.py imports Result from this module
+    return api.run_api(model, prompt, o)
 
 
-def policy_chain(parent_model):
+BACKENDS = {"claude": run_claude, "agy": run_agy, "opencode": run_opencode, "api": run_api}
+
+
+def policy_chain(parent_model, role="code"):
     """Sub-agent model policy from the model of the agent that handed us the work (its own id, e.g. from `agy models`).
     GPT-OSS 120B parent  -> inherit it, pinned: no other model, ever.
-    Gemini Flash parent  -> prefer GPT-OSS 120B with persistent retries; only if it truly cannot be called, the lighter models."""
+    Gemini Flash parent  -> role "code" (map, steps, scout: all hands-on work): GPT-OSS 120B pinned, persistent retries, never Gemini: if it cannot be called the work fails.
+                            role "general" (planner, review, SHIP): Gemini itself, then the lighter one."""
     m = (parent_model or "").lower()
+    if os.environ.get("FLOW_POLICY", "").strip().lower() in ("off", "0", "false"):
+        return []  # policy disabled: never rewrite the caller's model choice
     if re.search(r"gpt-?oss.*120b", m):
         return [f"agy:{parent_model}!"]
     if "gemini" in m and "flash" in m:
-        return [f"agy:{GPT_OSS}+", f"agy:{parent_model}", "agy:gemini-3.8-flash-low"]
+        return [f"agy:{code_model()}!"] if role in ("code", "explorer") else [f"agy:{parent_model}", f"agy:{general_model()}"]
     return []
 
 
-def chain_from_env(default="claude:haiku", parent_model=None):
+def require_confirm(action: str, rest) -> None:
+    """Mandatory human gate before flow-task acts: refuse unless the user confirmed.
+
+    `rest` is the raw argv after the command word. Confirmed by any of: `--confirm`,
+    or env FLOW_ASK_USER=0 (automation escape, e.g. the listener), or a yes typed here.
+    Without a terminal and without a confirmation it raises ValueError (clean CLI error)
+    instead of silently spending tokens. `action` names what was about to run (enqueue/approve).
+    """
+    if os.environ.get("FLOW_ASK_USER", "1") not in ("0", "off", "false") and "--confirm" not in rest:
+        isatty = getattr(sys.stdin, "isatty", None)
+        if not (isatty is not None and isatty() and getattr(sys.stdout, "isatty", lambda: False)()):
+            raise ValueError(
+                f"flow-task {action} is refused: a human has not confirmed this run.\n"
+                f"  confirm now:        flow-task {action} ... --confirm\n"
+                f"  or ask the user and re-run; automation may set FLOW_ASK_USER=0"
+            )
+        print(f"flow-task {action}: which model should run this, and do you approve? (y/n) ")
+        answer = sys.stdin.readline().strip().lower()
+        if answer not in ("y", "yes"):
+            raise ValueError(f"flow-task {action} cancelled by the user (no approval given)")
+
+
+def require_model(parent_model):
+    """FLOW_REQUIRE_MODEL=1: a caller that does not say which model it is gets an error, instead of work that silently runs on the default backend."""
+    if os.environ.get("FLOW_REQUIRE_MODEL") == "1" and not (parent_model or os.environ.get("FLOW_PARENT_MODEL") or os.environ.get("FLOW_BACKENDS")):
+        raise ValueError("FLOW_REQUIRE_MODEL=1: pass --model <your own model id> (e.g. gemini-3.8-flash-high)")
+
+
+def chain_from_env(default=None, parent_model=None, role="code"):
+    """default None = FLOW_DEFAULT_BACKEND (config.toml models.default, a comma-separated chain), else claude:haiku.
+    Per-role overrides win first: FLOW_CODE_BACKENDS (hands: map, steps), FLOW_EXPLORER_BACKENDS (scout)."""
+    role_env = {"code": "FLOW_CODE_BACKENDS", "explorer": "FLOW_EXPLORER_BACKENDS"}.get(role)
+    if role_env and os.environ.get(role_env):
+        return [s2.strip() for s2 in os.environ[role_env].split(",") if s2.strip()]
     if os.environ.get("FLOW_BACKENDS"):  # an explicit chain always wins
         return [s.strip() for s in os.environ["FLOW_BACKENDS"].split(",") if s.strip()]
-    chain = policy_chain(parent_model or os.environ.get("FLOW_PARENT_MODEL"))
+    chain = policy_chain(parent_model or os.environ.get("FLOW_PARENT_MODEL"), role)
     out = []
-    for s in chain or [default]:
+    for s in chain or [x.strip() for x in (default or os.environ.get("FLOW_DEFAULT_BACKEND") or "claude:haiku").split(",") if x.strip()]:
         if s not in out:
             out.append(s)
+    api_rung = os.environ.get(f"FLOW_POLICY_API_{role.upper()}")  # optional last rung per role; unset = no change
+    pinned = any(s.endswith("!") for s in out)  # call() ends at a pinned spec and never falls back: a rung behind it could not run
+    if api_rung and api_rung.strip() not in out and not pinned:
+        out.append(api_rung.strip())
     return out
 
 
@@ -430,13 +581,17 @@ def call(chain, prompt, o, trace=None, sleep=time.sleep):
             # pinned/preferred: any error that a retry could cure is retried; others only when transient
             retryable = (res.transient or (pinned or prefer)) and not permanent
             if retryable and attempt < limit:
-                delay = min(ceiling, base * 2 ** attempt) * (0.5 + random.random() / 2)
+                backoff = min(ceiling, base * 2 ** attempt) * (0.5 + random.random() / 2)
+                delay = min(ceiling, max(backoff, res.retry_after))
                 if res.session:  # agy: continue the same conversation instead of starting over
                     oo = replace(o, resume=res.session)
                     prompt_now = "Your previous turn was interrupted by an error. Continue exactly where you stopped and finish the task."
                 trace.append({**ev, "action": f"retry in {delay:.1f}s" + (" (same conversation)" if res.session else "")})
                 sleep(delay)
                 continue
+            if res.budget:
+                trace.append({**ev, "action": "token budget used up: no fallback to a backend that cannot be capped"})
+                return last, spent, tokens
             if pinned:
                 trace.append({**ev, "action": "pinned model: no fallback to another model" + (" (permanent error)" if permanent else " (retries exhausted)")})
                 return last, spent, tokens

@@ -1,11 +1,14 @@
 """P1 #4: approve refuses a repo with uncommitted files unless --allow-dirty, and an accepted dirty list is part of the approval.
 Uses the fake agents from test_plan."""
 import json
+import sys
 
 import pytest
 
 from flow_engine import cli, plan
 from test_plan import env, step, sh  # noqa: F401  (env is the shared fake-agent fixture)
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fake binaries and `test -f` are POSIX")
 
 
 def _state(e, pid):
@@ -58,9 +61,9 @@ def test_a_plan_approved_with_dirty_files_refuses_to_run_after_the_list_changes(
 
 def test_cli_approve_refuses_then_allow_dirty_flag_approves(env, capsys):
     pid = _dirty_plan(env)
-    assert cli.main(["approve", pid]) == 1
+    assert cli.main(["approve", pid, "--confirm"]) == 1
     assert "--allow-dirty" in capsys.readouterr().err
-    assert cli.main(["approve", pid, "--wait", "--allow-dirty"]) == 0
+    assert cli.main(["approve", pid, "--wait", "--allow-dirty", "--confirm"]) == 0
     assert _state(env, pid)["dirty_approved"] == ["?? scratch.txt"]
 
 

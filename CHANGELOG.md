@@ -9,12 +9,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- H0: gates and acceptance run without secrets and in bwrap (claude=False); tests gate timeout from FLOW_GATE_TESTS_TIMEOUT, timeouts reported as `timeout after N s`; accept and tests share FLOW_MAX_AGENTS slots; `bench run` refuses a foreign flow_engine; the three test files are tests/test_h0_*.py.
+- `config.toml` (`[models]`: `task`, `default`, `bench`, `backends`, `parent`) picks the models without env vars; see `config.toml.example`. `FLOW_DEFAULT_BACKEND` is the default chain for plans and the interview. `flow-task doctor` prints the models in effect.
+- **Human confirmation gate (default ON)** — `flow-task enqueue/approve/exec/submit` now refuse to act until the user confirms: pass `--confirm`, answer `y` at the TTY prompt, or (automation only) set `FLOW_ASK_USER=0`. The MCP tools `flow_task_submit` and `flow_plan_approve` require `confirmed=true`.
+- **Flexible model selection (no code change to swap models)** — `code_model` / `general_model` / `agy_model` in `config.toml [models]` or env `FLOW_CODE_MODEL` / `FLOW_GENERAL_MODEL` / `FLOW_AGY_MODEL` (defaults unchanged: gpt-oss-120b-medium, gemini-3.8-flash-low, gpt-oss-120b-medium); `FLOW_POLICY=off` disables the parent-model rewrite; `flow-task doctor` shows the models in effect.
+  - Tests: `tests/test_confirm_gate.py` (gate refuse/confirm/typed-answer/env-override) and `tests/test_config_models.py` (config.toml wiring + env-wins + bad-key rejection).
 - `LICENSE` (MIT), `SECURITY.md`, `CHANGELOG.md` and `CONTRIBUTING.md`.
 - `tests/test_repo_files.py` checks that these files exist and carry their required content.
+- `flow-task bench run`, `compare`, `analyze` and `change`: stream-json tool events in `run_claude`, a manifest with 4 fields, and rollback on regression.
+- `flow-task bench`: Bash tool events carry `cmd` (the first 120 characters of the command).
 
 ### Changed
 
+- `flow-task bench` trace events carry `error` and `denied` from the tool results, so a refused call is no longer mistaken for a real one.
+- `flow-task bench run` records `turns` and `denied` per task; `change` takes `--predict none` and `--risk`; `compare` prints cost and turn totals, splits expected and unexpected regressions and warns when a newer run is incomplete.
+- `flow-task bench analyze` groups failing tasks by turn, labels refused calls and names a saturated bench when no task fails.
+
+- Claims layer (anti-lying) before SHIP: step PASS/FAIL claims rerun at the step commit, `analysis.md` hash checked, one LLM cross-check; an unrun check is NO-GO (`FLOW_CLAIMS`, `FLOW_CLAIMS_USD`).
 - `pyproject.toml` declares the MIT license.
+
+### Security
+
+- Sandbox: commit and tag signing is off inside bwrap (a copy of the global git config with signing off is bound over it), so sandboxed agents cannot sign as the user and `git commit` no longer fails on the hidden signing key.
+- Bench needs the bwrap sandbox (`FLOW_BENCH_UNSANDBOXED=1` opts out) and runs `accept.sh` with a scrubbed environment.
+- Bench: corrupt results, trace or manifest files and symlinked component paths now give `bench error` instead of a traceback or an outside-repo read.
+- Sub-agents (claude, agy, opencode) no longer inherit environment variables whose names match SECRET_ENV (FLOW_AGENT_ENV_KEEP keeps a name). For claude sub-agents under bwrap, ~/.ssh, ~/.netrc, the opencode auth file and similar secret paths and the engine .env are hidden; agy, opencode and runs without bwrap can still read them.
+
+### Removed
+
+- Loki, Promtail and Grafana (`docker-compose-logging.yml`, `loki/`, `promtail/`, `grafana/`, `install.py --no-central-log`). Logs stay in `logs/flow_engine.log` as JSON lines.
+- `legacy/` and its layout test. Git history keeps the files.
+- CI matrix cut from 7 legs to 3 (ubuntu 3.12, windows 3.12, ubuntu-22.04 3.9); macOS and 3.10 legs dropped. Dependabot no longer watches pip (no runtime dependencies).
 
 ## [0.5.0]
 
