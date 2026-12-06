@@ -79,6 +79,54 @@ def test_validate_rejects_bad_plans():
     assert plan.validate({"steps": [step("a"), step("b", ["a"])]})
 
 
+def test_validate_allow_outside_optin():
+    """allow_outside is an opt-in list of extra paths a step may touch; default (absent) is an empty list, and unsafe values are rejected like files."""
+    good = step("a", files=["a.py"], acc="test -f a.py")
+    good["allow_outside"] = ["notes.txt"]
+    out = plan.validate({"steps": [good]})
+    assert out["steps"][0]["allow_outside"] == ["notes.txt"]
+
+    default = plan.validate({"steps": [step("a", files=["a.py"], acc="test -f a.py")]})
+    assert default["steps"][0]["allow_outside"] == []  # absent key -> empty list, no behaviour change
+
+    for bad in ({"allow_outside": "notes.txt"},          # not a list
+                {"allow_outside": ["../x"]},             # path traversal
+                {"allow_outside": ["/etc/passwd"]},      # absolute
+                {"allow_outside": ["  "]}):              # blank
+        with pytest.raises(plan.PlanError):
+            plan.validate({"steps": [dict(step("a", files=["a.py"], acc="test -f a.py"), **{k: v for k, v in bad.items()})]})
+
+
+def test_max_rescues_env(monkeypatch):
+    monkeypatch.delenv("FLOW_MAX_RESCUES", raising=False)
+    assert plan.max_rescues() == 1  # default: one rescue
+    monkeypatch.setenv("FLOW_MAX_RESCUES", "3")
+    assert plan.max_rescues() == 3
+    monkeypatch.setenv("FLOW_MAX_RESCUES", "0")
+    assert plan.max_rescues() == 0  # 0 = fail on the first conflict
+    monkeypatch.setenv("FLOW_MAX_RESCUES", "-4")
+    assert plan.max_rescues() == 0  # negative clamps to 0, never negative
+
+
+def test_decide_rescue_budget(monkeypatch):
+    """decide_rescue returns True (retry) while budget remains and False (fail) once exhausted; it records a note each way."""
+    ctx = type("C", (), {"save": lambda self: None})()
+    monkeypatch.setenv("FLOW_MAX_RESCUES", "2")
+    ev = {}
+    assert plan.decide_rescue(ctx, "s1", ev, 0) is True and ev["rescues"] == ["merge conflict with an earlier step (1/2 rescue)"]
+    assert plan.decide_rescue(ctx, "s1", ev, 1) is True and ev["rescues"][1].endswith("2/2 rescue")
+    assert plan.decide_rescue(ctx, "s1", ev, 2) is False and ev["status"] == "failed" and "FLOW_MAX_RESCUES=2" in ev["error"]
+
+
+def test_decide_rescue_default_allows_one_then_fails(monkeypatch):
+    ctx = type("C", (), {"save": lambda self: None})()
+    monkeypatch.delenv("FLOW_MAX_RESCUES", raising=False)
+    ev = {}
+    assert plan.decide_rescue(ctx, "s1", ev, 0) is True          # the one (default) rescue
+    assert plan.decide_rescue(ctx, "s1", ev, 1) is False          # a second conflict fails by default
+    assert ev["status"] == "failed"
+
+
 def test_end_to_end_parallel_steps_merge_and_evidence(env):
     env.script([step("s1", files=["a.py"], acc="python3 -c 'import a'"), step("s2", files=["b.py"], acc="python3 -c 'import b'"),
                 step("s3", deps=["s1", "s2"], files=["c.py"], acc="python3 -c 'import a, b, c'")],

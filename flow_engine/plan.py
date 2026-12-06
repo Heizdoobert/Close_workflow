@@ -199,6 +199,18 @@ def validate(plan, max_steps=None):
             why = unsafe_path_reason(f)
             if why:
                 raise PlanError(f"step {sid}: unsafe path {f!r} ({why})")
+        # allow_outside: opt-in paths this step may also touch without an outside-plan warning.
+        # Same safety bar as files (relative, no .., no Windows-reserved names) — a new key, so a default plan without it is unchanged.
+        ao = s.get("allow_outside")
+        if ao is not None and (not isinstance(ao, list) or not all(isinstance(f, str) for f in ao)):
+            raise PlanError(f"step {sid}: allow_outside must be a list of path strings")
+        for f in ao or []:
+            if not f or f != f.strip():
+                raise PlanError(f"step {sid}: allow_outside paths must be non-empty, unspaced strings")
+            why = unsafe_path_reason(f)
+            if why:
+                raise PlanError(f"step {sid}: unsafe allow_outside path {f!r} ({why})")
+        s["allow_outside"] = list(ao or [])
         s["kind"] = "general" if s.get("kind") == "general" else "code"  # picks the model: code steps -> GPT-OSS first, the rest -> Gemini
         s["acceptance"] = str(s.get("acceptance") or "").strip()
         why = trivial_acceptance_reason(s["acceptance"])
@@ -702,7 +714,25 @@ def _track_group(ctx, ev, pgid, started):
     ctx.save()
 
 
-def do_step(ctx, step, rescued=False):
+def max_rescues():
+    """How many merge-conflict re-runs a step may take. FLOW_MAX_RESCUES, default 1 (one rescue; a second conflict fails). 0 = fail on first conflict."""
+    return max(0, int(os.environ.get("FLOW_MAX_RESCUES", "1")))
+
+
+def decide_rescue(ctx, sid, ev, rescues_used):
+    """A merge conflict just happened with `rescues_used` re-run(s) already spent.
+    True = retry the step now, False = fail it (budget exhausted). Appends a rescue note and saves state either way."""
+    limit = max_rescues()
+    if rescues_used >= limit:
+        ev.setdefault("rescues", []).append("merge conflict again after re-running on the updated tree")
+        ev.update(status="failed", error=f"merge conflict still after {rescues_used} re-run(s) (FLOW_MAX_RESCUES={limit})")
+        ctx.save()
+        return False
+    ev.setdefault("rescues", []).append(f"merge conflict with an earlier step ({rescues_used + 1}/{limit} rescue)")
+    return True
+
+
+def do_step(ctx, step, rescues_used=0):
     sid = step["id"]
     wt, br = ctx.d / "wt" / sid, f"flowstep/{ctx.pid}/{sid}"  # not under flow/<pid>/: git refuses a ref that is also a directory
     ev = ctx.state["steps"][sid]
@@ -717,8 +747,12 @@ def do_step(ctx, step, rescued=False):
     t0 = time.time()
     done = {k: v for k, v in ctx.state["steps"].items() if v["status"] == "done"}
     dep_txt = "".join(f"Step [{d}] (already merged into your tree) reported: {done[d].get('summary', '')[:500]}\n" for d in step["deps"] if d in done)
-    note = "\nOther steps were merged since you were planned; build on the code that is in this directory now.\n" if rescued else ""
-    base_prompt = STEP_PROMPT.format(goal=ctx.plan["goal"], id=sid, title=step["title"], reason=step["reason"], files=", ".join(step["files"]) or "(not specified)",
+    note = "\nOther steps were merged since you were planned; build on the code that is in this directory now.\n" if rescues_used else ""
+    files_txt = ", ".join(step["files"]) or "(not specified)"
+    allow_outside = step.get("allow_outside") or []
+    if allow_outside:
+        files_txt += f" (also allowed: {', '.join(allow_outside)})"
+    base_prompt = STEP_PROMPT.format(goal=ctx.plan["goal"], id=sid, title=step["title"], reason=step["reason"], files=files_txt,
                                      prompt=step["prompt"], analysis=method.step_brief(ctx.plan), deps=dep_txt + note, acceptance=step["acceptance"] or "none")
     base_prompt = bridge.recall(f"{step['title']} {step['prompt'][:200]}", root=ctx.plan.get("repo")) + base_prompt
     # the worktree was just made fresh: an earlier run, retry or rescue of this step left its attempts in the journal, so the agent is told them
@@ -756,7 +790,7 @@ def do_step(ctx, step, rescued=False):
             ev["reflection"] = reflection
         acc = accept(step, str(wt))  # first: a test that writes a key-shaped file must be seen by the secrets gate that runs after it
         ev["claimed"] = _claim(res.text)
-        g = gate.run_gates(str(wt), allowed=step["files"])
+        g = gate.run_gates(str(wt), allowed=list(step["files"]) + list(step.get("allow_outside") or []))
         ev["attempts"].append({"n": n, "gates": _gate_line(g), "gates_ok": g["ok"], "acceptance": acc})
         ctx.save()
         if g["ok"] and acc["ok"]:
@@ -812,8 +846,8 @@ def do_step(ctx, step, rescued=False):
         ev.update(status="failed", error=f"changed path leads outside the step worktree (symlink): {bad_links[:5]}", worktree=str(wt))
         ctx.save()
         return False
-    declared = set(step["files"])
-    ev.update(files=files, commit=sha[:10], outside_plan=sorted(f["path"] for f in files if declared and f["path"] not in declared))
+    allowed = set(step["files"]) | set(step.get("allow_outside") or [])
+    ev.update(files=files, commit=sha[:10], outside_plan=sorted(f["path"] for f in files if allowed and f["path"] not in allowed))
     ev["drift"] = _drift(step, [f["path"] for f in files])  # warning only: the merge goes ahead
     if ev["drift"]:
         journal.append(ctx.pid, sid, {"n": len(ev["attempts"]), "status": "drift", "drift": ev["drift"]})
@@ -822,14 +856,10 @@ def do_step(ctx, step, rescued=False):
         if m.returncode:
             git(ctx.plan_wt, "merge", "--abort", check=False)
     if m.returncode:
-        ev.setdefault("rescues", []).append("merge conflict with an earlier step")
         _cleanup(ctx, sid)
-        if rescued:
-            ev.update(status="failed", error="merge conflict again after re-running on the updated tree")
-            ctx.save()
-            return False
-        ev["rescues"][-1] += ": re-running the step on the updated tree"
-        return do_step(ctx, step, rescued=True)
+        if decide_rescue(ctx, sid, ev, rescues_used):
+            return do_step(ctx, step, rescues_used=rescues_used + 1)
+        return False
     ev.update(status="done", merged=engine.now())
     _cleanup(ctx, sid)
     ctx.save()

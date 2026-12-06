@@ -106,6 +106,26 @@ def test_a_file_outside_the_plan_is_drift_but_its_test_file_is_not(env):
     assert "drift: extra.txt" in (env.home / "plans" / pid / "report.md").read_text(encoding="utf-8")
 
 
+def test_allow_outside_path_is_not_flagged_outside_plan(env):
+    """Opt-in: a path listed in the step's allow_outside is expected, so touching it is not an outside-plan warning."""
+    s = step("s1", files=["a.py"], acc="test -f a.py")
+    s["allow_outside"] = ["extra.txt"]
+    env.script([s], {"s1": {"files": {"a.py": "1\n", "extra.txt": "x\n", "tests/test_a.py": "def test_x():\n    assert 1\n"}}})
+    pid = plan.create("g")
+    assert plan.approve(pid, wait_for=True) == "done"
+    st = _state(env, pid)["steps"]["s1"]
+    assert st["outside_plan"] == []  # extra.txt is allowed -> not outside the plan
+    assert st["drift"] == ["extra.txt"]  # it is still new work the plan did not list (honest), just not a violation
+
+
+def test_untouched_by_default_plan_has_empty_allow_outside(env):
+    """A plan written without the key still runs and has no allow_outside behaviour (backward compatible)."""
+    env.script([step("s1", files=["a.py"], acc="test -f a.py")], {"s1": {"files": {"a.py": "1\n"}}})
+    pid = plan.create("g")
+    assert plan.approve(pid, wait_for=True) == "done"
+    assert _state(env, pid)["steps"]["s1"].get("outside_plan", []) == []
+
+
 def test_where_from_another_folder_names_the_next_action_and_writes_status_md(env, monkeypatch, tmp_path, capsys):
     env.script([step("s1", files=["a.py"], acc="test -f a.py")], {"s1": {"files": {"a.py": "1\n"}}})
     elsewhere = tmp_path / "elsewhere"

@@ -103,6 +103,54 @@ def test_secret_redaction_still_reachable_from_plan_module():
     assert "[REDACTED]" in plan.redact("token=" + "abcdefghijklmnop")
 
 
+def test_rules_and_patterns_stay_aligned():
+    """Every pattern has exactly one rule name (findings and redact_shapes zip them positionally)."""
+    assert len(secrets.RULE_NAMES) == len(secrets.SECRET_PATTERNS)
+    assert set(secrets.SHAPE_RULES) <= set(secrets.RULE_NAMES)
+    # the two keyword-free credential shapes added for fail-closed coverage
+    assert "slack-token" in secrets.SHAPE_RULES and "jwt" in secrets.SHAPE_RULES
+
+
+def test_planted_credential_shapes_are_detected_and_redacted():
+    """(i) planted secrets must be flagged (fail closed) and redacted, including the keyword-free shapes."""
+    cases = {
+        "slack-token": "".join(["xoxb-", "abcdef0123456789"]),
+        # a 2-segment JWT (header.payload.signature); built from parts (even the eyJ prefix split) so this source never holds a JWT-shaped literal
+        "jwt": "".join(["ey", "J", "abcdefghij", ".", "defg", "hijk"]),
+        "sk-key": CANARY_SK,
+        "aws-key": CANARY_AWS,
+        "github-token": "".join(["ghp_", "aB3cD4eF5gH6iJ7kL8mNoP"]),
+    }
+    for rule, secret in cases.items():
+        assert secrets.has_secret(secret), rule
+        assert rule in secrets.detect_secrets(secret), rule
+        assert secret not in secrets.redact(secret) and "[REDACTED]" in secrets.redact(secret), rule
+
+
+def test_benign_strings_are_never_flagged_nor_altered():
+    """(ii) a git SHA, UUID, file path, task/plan id is NOT a secret: not detected, and redact leaves it byte-for-byte."""
+    benign = [
+        "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",            # 40-char git SHA
+        "550e8400-e29b-41d4-a716-446655440000",               # UUID
+        "D:/01_Projects/Close_workflow/flow_engine/plan.py",   # windows path
+        "/home/huy/repo/tests/test_plan.py",                  # unix path
+        "flow-20261206-103015-8f3a",                          # task id
+        "20261117-105632-3bf9",                               # plan id
+    ]
+    for s in benign:
+        assert secrets.detect_secrets(s) == [], s
+        assert secrets.has_secret(s) is False, s
+        assert secrets.redact(s) == s, s
+
+
+def test_fail_closed_predicate_is_the_single_source():
+    """detect_secrets/has_secret/scan_line agree: the gate and writers all fail on the same set."""
+    s = "".join(["xoxp-", "1234567890abcdef"])
+    assert secrets.scan_line("x = " + s) == secrets.detect_secrets(s)
+    assert secrets.has_secret("plain text") is False
+    assert secrets.has_secret(s) is True
+
+
 def test_redacting_state_never_breaks_the_json():
     """A scout quote such as `f"Unexpected token: {tok}"` matches the assigned-secret rule; masking the serialised text ate a closing quote and left state.json unparsable (live bench, 2026-11-12)."""
     import json
