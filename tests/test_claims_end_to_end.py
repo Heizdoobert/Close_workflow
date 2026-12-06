@@ -15,7 +15,11 @@ ANALYSIS = {"research": [{"file": "README.md", "finding": "the repo only holds a
             "fix": "small modules, each checked by its own acceptance command", "blast_radius": {"affected": ["README.md"], "risks": "none"},
             "spec": "each step writes its file"}
 OK = {"status": "ok", "hard": [], "soft": [], "n_hard": 0, "n_soft": 0}
-GOOD_ONLY = "python3 -c \"import sys; sys.exit(0 if open('a.txt').read().strip() == 'good' else 1)\""
+# sys.executable (not bare `python3`): the real interpreter on any OS. On Windows the
+# `python3` on PATH is the broken Microsoft Store alias (rc 9009), which would make a
+# passing acceptance command fail and turn a verifiable=False finding into a blocker.
+# On Linux sys.executable is /usr/bin/python3 (or the venv python), so it stays green.
+GOOD_ONLY = f"{sys.executable.replace(chr(92), '/')} -c \"import sys; sys.exit(0 if open('a.txt').read().strip() == 'good' else 1)\""
 
 
 def _git(repo, *a):

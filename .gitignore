@@ -20,3 +20,4 @@ vendor/
 config.toml
 harness/runs/
 harness/manifest/
+.agent/memory.db
