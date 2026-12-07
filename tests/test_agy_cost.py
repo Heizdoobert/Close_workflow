@@ -30,6 +30,9 @@ def fake_agy(tmp_path, monkeypatch):
     return tmp_path
 
 
+HYD = "gemini-4-hydrogen-xhigh"
+
+
 def set_tokens(monkeypatch, tokens_in, tokens_out):
     monkeypatch.setenv("FAKE_AGY_IN", str(tokens_in))
     monkeypatch.setenv("FAKE_AGY_OUT", str(tokens_out))
@@ -42,9 +45,9 @@ def agy_calls(d):
 
 def test_known_model_cost_is_nonzero_and_uses_its_rate(fake_agy, monkeypatch):
     set_tokens(monkeypatch, 1_000_000, 1_000_000)
-    res = agents.run_agy(agents.GPT_OSS, "hello", agents.Opts(str(fake_agy), budget=5.0))
+    res = agents.run_agy(HYD, "hello", agents.Opts(str(fake_agy), budget=5.0))
     assert res.ok and res.cost > 0
-    assert res.cost == pytest.approx(0.15 + 0.60)  # 1M input at 0.15 + 1M output at 0.60
+    assert res.cost == pytest.approx(0.30 + 2.50)  # 1M input at 0.30 + 1M output at 2.50
 
 
 def test_unknown_model_uses_fallback_rate(fake_agy, monkeypatch):
@@ -57,18 +60,18 @@ def test_unknown_model_uses_fallback_rate(fake_agy, monkeypatch):
 
 def test_gemini_flash_matches_its_family_rate():
     assert agents.agy_rate("gemini-3.8-flash-low") == (0.30, 2.50)
-    assert agents.agy_rate("GPT-OSS 120B (Medium)") == (0.15, 0.60)
+    assert agents.agy_rate("gemini-4-hydrogen-xhigh") == (0.30, 2.50)
 
 
 def test_cache_tokens_are_billed_at_the_input_rate():
-    cost = agents.agy_cost(agents.GPT_OSS, dict(input_tokens=100, cache_read=200, cache_create=300, output_tokens=0))
-    assert cost == pytest.approx(600 * 0.15 / 1_000_000)
+    cost = agents.agy_cost(HYD, dict(input_tokens=100, cache_read=200, cache_create=300, output_tokens=0))
+    assert cost == pytest.approx(600 * 0.30 / 1_000_000)
 
 
 def test_over_budget_call_fails_without_retry_or_fallback(fake_agy, monkeypatch):
-    set_tokens(monkeypatch, 2_000_000, 0)  # 0.30 USD estimated on the 0.15 rate
+    set_tokens(monkeypatch, 2_000_000, 0)  # 0.60 USD estimated on the 0.30 rate
     trace = []
-    chain = [f"agy:{agents.GPT_OSS}!", "claude:haiku"]  # pinned: a transient error would be retried persistently
+    chain = [f"agy:{HYD}!", "claude:haiku"]  # pinned: a transient error would be retried persistently
     res, spent, _ = agents.call(chain, "hello", agents.Opts(str(fake_agy), budget=0.10), trace, sleep=lambda s: None)
     assert not res.ok and res.over_budget and not res.transient
     assert "budget exceeded" in res.error
@@ -80,6 +83,6 @@ def test_over_budget_call_fails_without_retry_or_fallback(fake_agy, monkeypatch)
 
 def test_under_budget_call_succeeds(fake_agy, monkeypatch):
     set_tokens(monkeypatch, 1000, 100)
-    res, spent, _ = agents.call([f"agy:{agents.GPT_OSS}"], "hello", agents.Opts(str(fake_agy), budget=0.01), [])
+    res, spent, _ = agents.call([f"agy:{HYD}"], "hello", agents.Opts(str(fake_agy), budget=0.01), [])
     assert res.ok and not res.over_budget
     assert 0 < spent < 0.01

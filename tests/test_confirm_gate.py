@@ -72,7 +72,7 @@ def test_cli_approve_refused_without_confirm(monkeypatch, capsys):
 
 
 def test_code_model_is_env_overridable(monkeypatch):
-    assert agents.policy_chain("gemini-3.8-flash-high") == ["agy:gpt-oss-120b-medium!"]  # the default
+    assert agents.policy_chain("gemini-3.8-flash-high") == ["agy:gemini-4-hydrogen-xhigh!"]  # the default
     monkeypatch.setenv("FLOW_CODE_MODEL", "qwen3.8:27B-256K")
     assert agents.policy_chain("gemini-3.8-flash-high") == ["agy:qwen3.8:27B-256K!"]
 
@@ -91,6 +91,6 @@ def test_policy_off_never_rewrites_the_callers_model(monkeypatch):
 
 
 def test_agy_default_model_is_env_overridable(monkeypatch):
-    assert agents.agy_default_model() == "gpt-oss-120b-medium"
+    assert agents.agy_default_model() == "gemini-4-hydrogen-xhigh"
     monkeypatch.setenv("FLOW_AGY_MODEL", "qwen3.8:27B-256K")
     assert agents.agy_default_model() == "qwen3.8:27B-256K"

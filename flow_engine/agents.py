@@ -38,16 +38,16 @@ BASH_ALLOW = os.environ.get("FLOW_BASH_ALLOW", "Bash(python3:*) Bash(python:*) B
 # errors no retry can fix: fail loudly instead of looping forever
 PERMANENT = re.compile(r"\b(401|403)\b|api key|unauthori[sz]ed|forbidden|expired|invalid (model|argument)|(model|command) .{0,40}not found|unknown model|unsupported model|billing|"
                        r"OCI runtime|no such file or directory|exec failed|permission denied|docker daemon|not found in \$PATH", re.I)
-GPT_OSS = "gpt-oss-120b-medium"  # the model id `agy models` lists for GPT-OSS 120B
 # Flexible model selection: each default below is only a backward-compatible fallback.
 # Override at runtime without a code change: FLOW_CODE_MODEL, FLOW_GENERAL_MODEL, FLOW_AGY_MODEL.
-_DEFAULT_CODE_MODEL = "gpt-oss-120b-medium"      # hands-on work when the caller is a Gemini Flash parent -> FLOW_CODE_MODEL
+# 2026-12-07: GPT-OSS 120B removed from the agy backend; code default is now Gemini Hydrogen XHigh.
+_DEFAULT_CODE_MODEL = "gemini-4-hydrogen-xhigh"     # hands-on work when the caller is a Gemini Flash parent -> FLOW_CODE_MODEL
 _DEFAULT_GENERAL_MODEL = "gemini-3.8-flash-low"  # planner/review/SHIP fallback when the caller is a Gemini Flash parent -> FLOW_GENERAL_MODEL
-_DEFAULT_AGY_MODEL = "gpt-oss-120b-medium"       # agy backend default when no model is given -> FLOW_AGY_MODEL
+_DEFAULT_AGY_MODEL = "gemini-4-hydrogen-xhigh"      # agy backend default when no model is given -> FLOW_AGY_MODEL
 
 
 def code_model() -> str:
-    """Model for hands-on sub-agent work (env-overridable, default GPT-OSS 120B)."""
+    """Model for hands-on sub-agent work (env-overridable, default Gemini Hydrogen XHigh)."""
     return os.environ.get("FLOW_CODE_MODEL") or _DEFAULT_CODE_MODEL
 
 
@@ -57,12 +57,12 @@ def general_model() -> str:
 
 
 def agy_default_model() -> str:
-    """agy backend's model when none is specified (env-overridable, default GPT-OSS 120B)."""
+    """agy backend's model when none is specified (env-overridable, default Gemini Hydrogen XHigh)."""
     return os.environ.get("FLOW_AGY_MODEL") or _DEFAULT_AGY_MODEL
 
 # USD per million tokens (input, output) for the agy models in use. These are estimates: check them against the provider's price list.
 # Keys are regexes matched against the model id; the longest matching key wins.
-AGY_PRICES = {r"gpt-?oss.*120b": (0.15, 0.60), r"gemini.*flash": (0.30, 2.50)}
+AGY_PRICES = {r"gemini.*hydrogen": (0.30, 2.50), r"gemini.*flash": (0.30, 2.50)}
 # a model not in the table is billed at this rate, deliberately high so an unknown model cannot overspend silently
 AGY_FALLBACK_RATE = (5.0, 25.0)
 
@@ -486,13 +486,13 @@ BACKENDS = {"claude": run_claude, "agy": run_agy, "opencode": run_opencode, "api
 
 def policy_chain(parent_model, role="code"):
     """Sub-agent model policy from the model of the agent that handed us the work (its own id, e.g. from `agy models`).
-    GPT-OSS 120B parent  -> inherit it, pinned: no other model, ever.
-    Gemini Flash parent  -> role "code" (map, steps, scout: all hands-on work): GPT-OSS 120B pinned, persistent retries, never Gemini: if it cannot be called the work fails.
+    Gemini Hydrogen XHigh parent  -> inherit it, pinned: no other model, ever.
+    Gemini Flash parent  -> role "code" (map, steps, scout: all hands-on work): Gemini Hydrogen XHigh pinned, persistent retries, never the flash planner: if it cannot be called the work fails.
                             role "general" (planner, review, SHIP): Gemini itself, then the lighter one."""
     m = (parent_model or "").lower()
     if os.environ.get("FLOW_POLICY", "").strip().lower() in ("off", "0", "false"):
         return []  # policy disabled: never rewrite the caller's model choice
-    if re.search(r"gpt-?oss.*120b", m):
+    if re.search(r"gemini-4-hydrogen-xhigh", m):
         return [f"agy:{parent_model}!"]
     if "gemini" in m and "flash" in m:
         return [f"agy:{code_model()}!"] if role in ("code", "explorer") else [f"agy:{parent_model}", f"agy:{general_model()}"]

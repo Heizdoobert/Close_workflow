@@ -40,7 +40,7 @@ def test_models_reach_the_chains(root):
 def test_parent_policy_still_wins_over_default(root):
     write(root, '[models]\ndefault = "claude:sonnet"\n')
     engine.load_config()
-    assert agents.chain_from_env(None, "gpt-oss-120b-medium") == ["agy:gpt-oss-120b-medium!"]
+    assert agents.chain_from_env(None, "gemini-4-hydrogen-xhigh") == ["agy:gemini-4-hydrogen-xhigh!"]
 
 
 def test_env_wins_over_file(root, monkeypatch):
