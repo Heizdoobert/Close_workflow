@@ -20,6 +20,7 @@ flow-task doctor
 flow-task enqueue "summarize README.md"      # or: echo "task:[...]" > incoming_tasks/t.txt
 flow-task status <id>                        # status, cost, tokens, result
 ```
+New here? Start with [examples/quickstart.md](examples/quickstart.md) — install to first plan in five minutes.
 Task ids and state: Redis `task:<id>` (queued payload, 30-day TTL) and `taskstate:<id>` (status running/done/failed, cost, tokens, attempts, result). Failed files go to `incoming_tasks/failed/`.
 
 ## Logs
