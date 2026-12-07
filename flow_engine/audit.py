@@ -37,6 +37,9 @@ SLOP_HARD = [(r, re.compile(x)) for r, x in [
     ("debugger left in", r"\bbreakp[o]int\(\)|\bpdb\.set_tra[c]e|^\s*import\s+i?pdb\b|^\s*debugg[e]r;"),
     ("bare except swallows every error", r"^\s*except\s*:"),
 ]]
+# SRS BR-2 (acceptance integrity): a step that edits a test file it did not declare is a hard finding —
+# the agent must not be able to weaken the bar it is judged by. Declared test files are exempt.
+TEST_MODIFIED = re.compile(r"(?:^|/)tests?/|_test\.py$|^test_[^/]*\.py$")
 SLOP_SOFT = [(r, re.compile(x)) for r, x in [
     ("unfinished marker", r"\b(TOD[O]|FIXM[E]|XX[X]|HAC[K])\b"),
     ("console output left in", r"console\.(log|debug)\("),
@@ -166,10 +169,14 @@ def claims(root, added):
 def verify(root, added, declared, deleted):
     """Step 13: what sloppy code leaves behind in the lines a change adds. `declared` = files the plan said would exist; `deleted` = files the diff removes on purpose."""
     hard, soft, by_file = claims(root, added), [], {}
+    declared_set = set(declared or [])
     for f, n, text in added:
         if not TEXT_SKIP.search(f):
             by_file.setdefault(f, {})[n] = text
     for f, lines in by_file.items():
+        # SRS BR-2: a test file the step did not declare was modified — the agent edited the bar it is judged by
+        if TEST_MODIFIED.search(f) and f not in declared_set:
+            hard.append(f"{f}:1 test file modified by a step that did not declare it (SRS BR-2 acceptance integrity)")
         for n, text in lines.items():
             hard += [f"{f}:{n} {rule}" for rule, rx in SLOP_HARD if rx.search(text)]
             soft += [f"{f}:{n} {rule}" for rule, rx in SLOP_SOFT if rx.search(text)]
