@@ -233,6 +233,8 @@ def validate(plan, max_steps=None):
 
 def render_md(pid, plan, state):
     out = [f"# Plan {pid}", f"Goal: {plan['goal']}", f"Status: {state['status']}  | base {plan['base'][:8]}  | model: {state.get('parent_model') or 'default'}", ""]
+    if plan.get("candidate"):
+        out.append(f"Candidate commit: {plan['candidate']}")
     out += interview.md(plan.get("brief")) + method.md(plan.get("analysis"))
     if state.get("dirty_files"):
         out += ["WARNING: the repo has uncommitted changes. Steps start from the base commit, so these are NOT part of the plan:"]
@@ -271,9 +273,11 @@ def _sum_tokens(calls):
     return t
 
 
-def create(goal, parent_model=None, brief=None):
+def create(goal, parent_model=None, brief=None, *, candidate=None):
     """Ask the planner agent for a plan, validate it, store it awaiting approval. Returns the plan id.
     `brief` = what the interview step (flow_engine/interview.py) cleared with the user; it must be complete and confirmed."""
+    if candidate is not None and not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", candidate):
+        raise PlanError("--candidate needs a full commit SHA")
     if brief is not None:
         bad = interview.brief_problems(brief)
         if bad:
@@ -326,6 +330,8 @@ def create(goal, parent_model=None, brief=None):
     if plan is None:
         raise PlanError(f"planner did not produce a valid plan: {why}")
     plan = {"goal": goal, "repo": wd, "base": git(wd, "rev-parse", "HEAD").stdout.strip(), **({"brief": brief} if brief else {}), "analysis": method.clean(plan["analysis"]), "steps": plan["steps"]}  # repo is fixed here: approving from another cwd must not retarget it
+    if candidate is not None:
+        plan["candidate"] = candidate
     if dirty:
         plan["dirty_files"] = dirty[:20]
     state = {"id": pid, "status": "awaiting_approval", "goal": goal, "created": engine.now(), "parent_model": parent_model or os.environ.get("FLOW_PARENT_MODEL", ""),
@@ -413,6 +419,8 @@ def _freeze_approval(pid, allow_dirty, candidate):
     if state["status"] not in ("awaiting_approval",):
         raise PlanError(f"plan is {state['status']}, not awaiting approval")
     validate(plan)
+    if candidate is None:
+        candidate = plan.get("candidate")
     dirty = git(plan["repo"], "status", "--porcelain", check=False).stdout.splitlines()[:20]
     if dirty and candidate is not None:
         return False

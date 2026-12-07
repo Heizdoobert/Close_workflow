@@ -2,7 +2,7 @@ import sys
 
 import pytest
 
-from flow_engine import patch_approval, plan
+from flow_engine import cli, patch_approval, plan
 from test_plan import env, sh, step
 
 
@@ -31,6 +31,22 @@ def test_candidate_diff(env, files, lines, eligible):
     commit = candidate(env, files, "line\n" * lines)
     proposal = {"repo": str(env.repo), "base": env.main_head, "steps": [step("s", files=files)]}
     assert bool(patch_approval.inspect(proposal, commit)) == eligible
+
+
+def test_drafting_candidate_waits_for_separate_cli_approval(env, monkeypatch, capsys):
+    commit = candidate(env, ["note.md"])
+    env.script([step("s", files=["note.md"])], {})
+    started = []
+    monkeypatch.setattr(plan, "spawn", started.append)
+
+    assert cli.main(["plan", "add note", "--candidate", commit, "--confirm"]) == 0
+    pid, = [p.name for p in plan.plans_dir().iterdir()]
+    assert started == []
+    assert plan.load(pid)[2]["status"] == "awaiting_approval"
+    assert commit in capsys.readouterr().out
+    assert cli.main(["approve", pid, "--confirm"]) == 0
+    assert started == [pid]
+    assert plan.load(pid)[2]["approved_patch"]["commit"] == commit
 
 
 def test_candidate_run_uses_only_frozen_commit(env):

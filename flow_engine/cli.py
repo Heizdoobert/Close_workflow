@@ -137,9 +137,7 @@ def main(argv=None):
             candidate = _opt(rest, "--candidate")
             if "--candidate" in rest and not candidate:
                 raise plan.PlanError("--candidate needs a full commit SHA")
-            pid = plan.create(goal, model, brief)
-            if candidate:
-                print(plan.approve(pid, candidate=candidate))
+            pid = plan.create(goal, model, brief, candidate=candidate)
             print(plan.show(pid))
             return 0
         if cmd == "selftest" and all(r.startswith("--") or rest[i - 1] == "--model" for i, r in enumerate(rest)):
