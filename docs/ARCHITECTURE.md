@@ -1,93 +1,55 @@
-# ARCHITECTURE — FLOW_SKILL / Close_workflow
-## Open-source Closed-Loop Task Engine
+# Close_workflow — Kiến trúc thực thi
 
-**Version:** 1.0-draft · **Date:** 2026-12-07 · **Basis:** SRS.md (đã duyệt qua discovery 6 phần)
+Phiên bản 2.0 · 2026-12-07 · Mục tiêu thiết kế theo [SRS](SRS.md). Bản lịch sử nằm tại `f9a8c27:docs/ARCHITECTURE.md`.
 
----
+## Hiện trạng và phần cần xây
 
-## 1. Tổng quan hệ thống
+| Ranh giới | Hiện có | Đích triển khai |
+|---|---|---|
+| Nhận việc | Python CLI, tệp incoming, Redis RESP2, listener có khóa đơn instance | Giữ entry point, lưu bền task trước khi trả ID, khôi phục queue từ task chưa kết thúc |
+| Plan | plan.json, state.json, hash duyệt, worktree Git, acceptance, journal và recover | Nối task với chuỗi phiên bản plan, duyệt đúng head và tiếp tục theo task ID |
+| Model | Adapter Claude, AGY, OpenCode và HTTP. AGY thu JSON cuối lượt. API hiện phục vụ vai trò chỉ cần prompt | Adapter Ollama có vòng tool do engine điều khiển, kiểm tra local-only và lịch dùng chung một slot |
+| Bàn giao | Gate, báo cáo, log JSON và số liệu chi phí | Đối chiếu SHA, PR, CI, deploy policy; checkpoint cho hiệu ứng remote và sổ giữ chỗ ngân sách |
+| Lưu trữ | Redis có TTL, plan trên đĩa, bộ nhớ ngoài qua Agent_system | Chỉ mục SQLite bền của engine, snapshot có manifest và khôi phục kiểm chứng được |
 
-Closed-loop task engine: task vào (Redis queue hoặc file `incoming_tasks/`), worker AI rẻ chạy, state vào Redis, log JSON vào `logs/`, memory vào Agent_system (SQLite). поверх: agentic plan flow 16 bước với gates, sandbox, budget, bench harness.
+## Kiến trúc mục tiêu
 
 ```mermaid
 flowchart LR
-    U[User / CLI flow-task] -->|enqueue| R[(Redis<br/>task:* taskstate:*)]
-    U -->|plan create| P[plans/pid/plan.json]
-    F[incoming_tasks/*.txt] -->|listener poll| R
-    R --> L[listener / runner]
-    L --> W[worker backends<br/>claude / agy / opencode / api]
-    W -->|gates| G[gate.py: acceptance, constraints,<br/>secrets, blast_radius]
-    G -->|pass| M[merge flow/pid branch]
-    G -->|fail| J[journal + reflection recipe]
-    M --> S[SHIP personas → GO/NO-GO]
-    L --> LOG[logs/flow_engine.log JSONL]
-    L --> MEM[(Agent_system SQLite memory)]
-    S --> RPT[plans/pid/report.md]
+    U[Chủ hoặc script] --> CLI[flow-task]
+    CLI --> IDX[(SQLite task và head)]
+    CLI --> Q[Redis và incoming]
+    Q --> L[Listener]
+    L --> P[Plan và kiểm tra phê duyệt]
+    P --> W[Worker trong repo được giao]
+    W --> O[Ollama local-only]
+    W --> C[Claude hoặc AGY theo chính sách]
+    W --> G[Nghiệm thu và kiểm tra diff]
+    G --> H[Git local hoặc GitHub PR và CI]
+    H --> R[Báo cáo bàn giao]
+    P --> F[Plan và journal trên đĩa]
+    R --> IDX
+    W --> M[Agent_system tùy cấu hình]
 ```
 
-## 2. Tech stack (hiện trạng, giữ nguyên hướng)
-- **Python stdlib core** (requires-python >=3.9), setuptools, pytest (~60 test files, 797 pass).
-- **Redis** qua RESP2 socket tự viết (`flow_engine/resp.py`) — không dependency redis-py.
-- **SQLite** = Agent_system memory (fastembed vectors + BM25, hybrid RRF).
-- **bwrap** sandbox (Linux), **gitleaks** secrets gate (+ regex fallback fail-closed).
-- **GitHub Actions** CI: ubuntu+windows, py3.9/3.12, gitleaks job.
-- Backends: claude CLI, agy, opencode (key hết hạn 401 — giữ ngoài chain), api HTTP (anthropic/openai/gateway).
+## Đường thực thi và ranh giới quyền
 
-## 3. Module map (flow_engine/)
+1. CLI nhận yêu cầu và repo, chuẩn hóa đường dẫn, tạo task ID bền rồi phát tín hiệu cho listener. Tệp được gửi trực tiếp qua script cũ cũng phải qua bước nhận dạng và lưu bền. Khi Redis hoặc tiến trình gián đoạn, listener đối chiếu tác vụ đang chờ và khử trùng theo ID.
+2. Planner chạy ở chế độ khảo sát. CLI hiển thị mục tiêu, tệp xóa nếu có, điều kiện nghiệm thu, giới hạn chi phí và plan ID/hash. Chỉ worker nhận đủ quyền khi phiên bản đã duyệt vẫn là head. Worker có thể tự điều chỉnh cách làm rồi ghi vào journal.
+3. Runner cô lập quyền ghi vào worktree và thư mục tạm được cấp. Đường dẫn vượt repo hoặc phụ thuộc vào repo khác chuyển thành lỗi có thể hành động. Với cấu hình Linux yêu cầu sandbox, thiếu cơ chế cô lập phải được phát hiện trước bước ghi. Secret chỉ được cấp tại adapter cần nó.
+4. Engine điều phối tool Ollama qua tên tool, đối số và kết quả. Tính dấu vết nội bộ sau khi loại secret, đối chiếu với tiến triển thực trước cách xử lý tại BR-1. Backend chỉ trả kết quả cuối được giới hạn theo lượt và timeout; không công bố khả năng ngắt giữa lượt cho adapter đó. [Ollama tool calling](https://docs.ollama.com/capabilities/tool-calling)
+5. Git adapter ghi ý định trước thao tác remote, dùng nhánh ổn định theo task/plan và đối chiếu repo, nhánh, SHA, base cùng PR trước khi thử lại. Khi trạng thái còn mơ hồ, giữ checkpoint để điều tra. Khi đổi SHA, kiểm tra lại CI. Sự kiện review độc lập với hoàn thành bàn giao. [AWS về retry an toàn](https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-APIs/) · [GitHub về kiểm tra bắt buộc](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)
 
-| Module | Vai trò | Trạng thái theo SRS |
-|---|---|---|
-| `engine.py` | tasks, runner, listener, Redis state | giữ, mở rộng namespace per-user + expired |
-| `plan.py` (1475 dòng) | plan flow: create/approve/run/integrate/report | refactor được (SRS: làm mới toàn bộ) |
-| `agents.py` | backends + retry/backoff/fallback + budget_exhausted callback | giữ hành vi, mở rộng retry classification cấu hình được |
-| `gate.py` | 0-token gates trên diff | giữ + thêm gate test-files-modified (BR-2) |
-| `method.py` | 16-step method, prompts, SHIP decide | giữ; SHIP blocking khi security critical (BR/SRS §3.4) |
-| `interview.py` | step 1, confidence ≥95 | giữ + timeout N ngày → expired (BR-7) |
-| `audit.py` | security + code_verify gates | giữ |
-| `secrets.py` | SECRET_PATTERNS, redact, no_secret_env | giữ fail-closed, KHÔNG thêm allowlist (BR-3) |
-| `sandbox.py` | bwrap wrap | giữ |
-| `bench.py` | harness A-D | giữ |
-| `bridge.py` | Agent_system recall/learn | giữ |
-| `triage.py` | failed → requeue/dead_letter (MAX_RETRIES=2) | giữ; dead-letter review queue = web UI sau (BR-1) |
-| `cleanup.py` | archive plans/logs > N ngày vào tar.gz | **SỬA theo BR-6:** cho phép rm qua cấu hình (mặc định giữ hành vi cũ) |
-| `orchestrator.py` | WIP | refactor theo chuẩn open-source |
-| `api.py`/`apiclient.py`/`apiprice.py` | HTTP backend, breaker, budget | giữ; hard budget cho API mode (BR-4) |
-| `claims.py`/`claims_llm.py` | citation claims check | giữ |
-| `journal.py` | reflection journal JSONL | giữ |
-| `selftest.py` | smoke test thật | giữ |
+## Năm quyết định vận hành
 
-## 4. Multi-user (flat model — SRS §2)
-- **Không roles, không auth bản đầu.** Namespace Redis per-user: `task:<user>:<id>`, `taskstate:<user>:<id>`; không có user → key cũ (backward compat).
-- **Approval per-user:** chỉ owner của plan approve được (HARD GATE giữ nguyên, thêm check user).
-- **BYO key:** engine không giữ key user; mỗi process/caller mang credential riêng. Secret env không leak vào acceptance (`no_secret_env`) và sandbox (SECRET_ENV/SECRET_DIRS).
-- **Rate limit per-user** (NFR mới): chống spam trên shared instance — cơ chế đề xuất: Redis token bucket per user namespace (chi tiết ở DATABASE_DESIGN §4).
-- **Audit log** (NFR mới): append-only JSONL `logs/audit.log` — {ts, user, action, target, result}, redact secrets.
+| Quyết định | Cách áp dụng và xác minh |
+|---|---|
+| Linux đầu cuối, Windows ở lớp CLI | Linux kiểm tra listener, Git worktree, sandbox, local inference và phục hồi. CI giữ matrix Python/OS theo repo, kiểm tra lệnh, mã thoát và JSON trên Windows. Đây là phạm vi hỗ trợ dự án chọn. [GitHub Actions matrix](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/run-job-variations) |
+| Một slot suy luận local toàn instance, thứ tự FIFO | Slot nằm ở engine để áp dụng xuyên model và qua retry. Đặt mức song song mỗi model trên Ollama bằng một. Công việc đang chờ người không chiếm slot. Trước khi thay đổi phải đo peak RAM/VRAM, thời gian chờ, lỗi hết bộ nhớ và tỷ lệ nghiệm thu. [Ollama FAQ](https://docs.ollama.com/faq) |
+| Tự phục hồi và backup ngoài máy | Linux dùng systemd với Restart=on-failure và giới hạn restart. Sau crash, đối chiếu checkpoint trước tác vụ có hiệu ứng ngoài. Cho phép xuất snapshot sang đích do chủ chọn, mã hóa và giữ một bản offline. Kiểm tra phục hồi vào thư mục trống trước khi cam kết chịu mất ổ đĩa. [systemd](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html) · [CISA về kiểm thử bản sao](https://www.cisa.gov/sites/default/files/2023-10/StopRansomware-Guide-508C-v3_1.pdf) |
+| Một chủ, dịch vụ nội bộ trên loopback | CLI qua SSH khi điều khiển từ xa. Redis yêu cầu mật khẩu. Ollama bind loopback, tắt cloud ở server bằng OLLAMA_NO_CLOUD=1 hoặc cấu hình tương đương. Doctor xác minh cấu hình, model cục bộ và inference thử. AGY chạy thành công không xác minh Ollama. [Ollama FAQ](https://docs.ollama.com/faq) |
+| Nghiệm thu bằng hành vi | Chạy các kịch bản trong SRS trên repo thử, lưu task ID, SHA, kết quả, backend thật, số PR và chi phí. Dùng CI với backend giả cho tính lặp lại và ít nhất một lần chạy thật cho đường local. Phục hồi và bàn giao phải kiểm chứng được từ CLI. [Hợp đồng nghiệm thu](SRS.md) |
 
-## 5. State machines (chi tiết — SRS §3)
-Xem mermaid trong SRS.md §3.1–3.3. Điểm kỹ thuật thêm:
-- **expired task:** cần scanner (listener loop hoặc `flow-task triage`) phát hiện key queued quá TTL → ghi `taskstate:<user>:<id>` status=expired thay vì để Redis expire mất tiêu.
-- **cancel plan:** kill process group (đã có `agent_pgids` + PR_SET_PDEATHSIG trên Linux), giữ branch `flow/<pid>`.
-- **reopen plan:** done → approved, reset resumes, chạy lại integration + SHIP; plan_hash freeze lại.
-- **step stuck:** cùng lỗi 3 lần liên tiếp → stuck; tự động retry trong budget, vượt budget → dừng hỏi người.
+## Theo dõi và phát hành
 
-## 6. Security architecture (giữ + mở rộng)
-1. **Sandbox:** bwrap cho claude (read-only `/`, chỉ worktree writable); agy/opencode không wrap (residual đã ghi trong AGENTIC_GAPS.md #2 PARTIAL).
-2. **Secrets:** fail-closed regex + gitleaks; redact shapes trước khi gửi review/SHIP; không echo secret.
-3. **Env isolation:** acceptance chạy với env đã lọc `*KEY*/*TOKEN*/*SECRET*/*PASSW*/*AUTH*`; SECRET_ENV ẩn trong sandbox.
-4. **MỚI:** audit log đầy đủ + rate limit per-user (SRS §6.2).
-5. **Approval integrity:** plan_hash freeze; sửa plan.json sau approve → từ chối chạy.
-
-## 7. Deployment
-- Docker Compose (Redis, password từ `.env`) + `install.py`/`install.sh`/`install.ps1` cross-OS.
-- CI: GitHub Actions (test matrix ubuntu/windows × py3.9/3.12, installer smoke, gitleaks).
-- Scale ngang: nhiều listener cùng poll 1 Redis (Redis là shared queue sẵn); không cần thành phần mới ở bản đầu.
-
-## 8. License
-- **Apache-2.0** (đổi từ MIT theo SRS §6.4 — quyết định cuối cùng thuộc user). Cần cập nhật: `LICENSE`, `pyproject.toml`, README badge, CONTRIBUTING (DCO/CLA nếu cần).
-
-## 9. Việc cần làm để đạt "hoàn chỉnh" (theo SRS §7)
-1. ~~Dọn rác: `pixon_review/` (gitignore — NDA), `a.py b.py c.py debug_test*.py`, `.env.bak-*`.~~ **DONE 2026-12-07** (xóa hẳn theo xác nhận user).
-2. ~~LICENSE Apache-2.0 + pyproject + README/CONTRIBUTING.~~ **DONE 2026-12-07** (LICENSE verbatim Apache-2.0, pyproject, test_repo_files, CHANGELOG).
-3. Examples: quickstart chạy được (`flow-task doctor`, `selftest`, 1 task thật).
-4. 5 test failure pre-existing (claims_end_to_end ×2, decide_rescue_budget, allow_outside) — xử lý riêng, không thuộc audit.
-5. Docs: SRS.md (xong), ARCHITECTURE.md (file này), DATABASE_DESIGN.md.
+CLI polling là giao diện quan sát chính. Mỗi task cần hiển thị bước hiện tại, nguyên nhân chờ, backend, chi phí và hành động tiếp theo. Theo dõi số task đạt nghiệm thu không cần can thiệp sau duyệt, chi phí mỗi task thành công, thời gian xếp hàng và thời gian đến bàn giao. Dùng các kết quả làm baseline trên máy đích. Bản triển khai đầu tiên phải kiểm tra tương thích của script cũ và khả năng khôi phục snapshot trước khi chuyển sang chỉ mục mới. [Thiết kế dữ liệu](DATABASE_DESIGN.md)

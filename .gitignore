@@ -21,3 +21,4 @@ config.toml
 harness/runs/
 harness/manifest/
 .agent/memory.db
+/intake.sqlite3*
