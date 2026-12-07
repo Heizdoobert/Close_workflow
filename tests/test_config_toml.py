@@ -24,7 +24,7 @@ def write(root, text):
 def test_no_file_changes_nothing(root):
     engine.load_config()
     assert not any(k in os.environ for k in KEYS)
-    assert agents.chain_from_env(None, None, "code") == ["claude:haiku"]
+    assert agents.chain_from_env(None, None, "code") == []  # blank config: no backend pinned; execute() falls back to claude:haiku
 
 
 def test_models_reach_the_chains(root):
@@ -40,7 +40,7 @@ def test_models_reach_the_chains(root):
 def test_parent_policy_still_wins_over_default(root):
     write(root, '[models]\ndefault = "claude:sonnet"\n')
     engine.load_config()
-    assert agents.chain_from_env(None, "gpt-oss-120b-medium") == ["agy:gpt-oss-120b-medium!"]
+    assert agents.chain_from_env(None, "gemini-4-hydrogen-xhigh") == ["agy:gemini-4-hydrogen-xhigh!"]
 
 
 def test_env_wins_over_file(root, monkeypatch):

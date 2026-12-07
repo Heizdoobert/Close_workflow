@@ -1,5 +1,6 @@
 """End to end claims check: the real acceptance rerun at each step's commit, symlinks and Windows paths in research, redaction of the prompt, and the SHIP decision."""
 
+import shlex
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -19,7 +20,9 @@ OK = {"status": "ok", "hard": [], "soft": [], "n_hard": 0, "n_soft": 0}
 # `python3` on PATH is the broken Microsoft Store alias (rc 9009), which would make a
 # passing acceptance command fail and turn a verifiable=False finding into a blocker.
 # On Linux sys.executable is /usr/bin/python3 (or the venv python), so it stays green.
-GOOD_ONLY = f"{sys.executable.replace(chr(92), '/')} -c \"import sys; sys.exit(0 if open('a.txt').read().strip() == 'good' else 1)\""
+# shlex.quote: the interpreter path may contain spaces (e.g. a venv under "Pixi Projects");
+# unquoted, bash splits it and the acceptance command dies with rc 127.
+GOOD_ONLY = f"{shlex.quote(sys.executable.replace(chr(92), '/'))} -c \"import sys; sys.exit(0 if open('a.txt').read().strip() == 'good' else 1)\""
 
 
 def _git(repo, *a):

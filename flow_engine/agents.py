@@ -1,7 +1,7 @@
 """Sub-agent backends (claude, agy, opencode) behind one call with retry, backoff and fallback.
 
 A backend spec is "claude:haiku", "claude:sonnet", "agy[:model-id]", "opencode[:provider/model]" or "api:<provider>/<model>" (HTTP, see api.py).
-Suffix "!" pins the model: persistent retries, resume of the same conversation, and NEVER a fallback to another model.
+Suffix "!" pins the model: persistent retries in fresh sessions, and NEVER a fallback to another model.
 Suffix "+" prefers the model with persistent retries, then (only if it truly cannot be called) the next spec runs.
 Transient failures (503/529/429/timeouts/connection resets) are retried with exponential backoff;
 a hard failure (auth, bad request, exhausted retries) falls through to the next backend in the chain.
@@ -38,16 +38,16 @@ BASH_ALLOW = os.environ.get("FLOW_BASH_ALLOW", "Bash(python3:*) Bash(python:*) B
 # errors no retry can fix: fail loudly instead of looping forever
 PERMANENT = re.compile(r"\b(401|403)\b|api key|unauthori[sz]ed|forbidden|expired|invalid (model|argument)|(model|command) .{0,40}not found|unknown model|unsupported model|billing|"
                        r"OCI runtime|no such file or directory|exec failed|permission denied|docker daemon|not found in \$PATH", re.I)
-GPT_OSS = "gpt-oss-120b-medium"  # the model id `agy models` lists for GPT-OSS 120B
 # Flexible model selection: each default below is only a backward-compatible fallback.
 # Override at runtime without a code change: FLOW_CODE_MODEL, FLOW_GENERAL_MODEL, FLOW_AGY_MODEL.
-_DEFAULT_CODE_MODEL = "gpt-oss-120b-medium"      # hands-on work when the caller is a Gemini Flash parent -> FLOW_CODE_MODEL
+# 2026-12-07: GPT-OSS 120B removed from the agy backend; code default is now Gemini Hydrogen XHigh.
+_DEFAULT_CODE_MODEL = "gemini-4-hydrogen-xhigh"     # hands-on work when the caller is a Gemini Flash parent -> FLOW_CODE_MODEL
 _DEFAULT_GENERAL_MODEL = "gemini-3.8-flash-low"  # planner/review/SHIP fallback when the caller is a Gemini Flash parent -> FLOW_GENERAL_MODEL
-_DEFAULT_AGY_MODEL = "gpt-oss-120b-medium"       # agy backend default when no model is given -> FLOW_AGY_MODEL
+_DEFAULT_AGY_MODEL = "gemini-4-hydrogen-xhigh"      # agy backend default when no model is given -> FLOW_AGY_MODEL
 
 
 def code_model() -> str:
-    """Model for hands-on sub-agent work (env-overridable, default GPT-OSS 120B)."""
+    """Model for hands-on sub-agent work (env-overridable, default Gemini Hydrogen XHigh)."""
     return os.environ.get("FLOW_CODE_MODEL") or _DEFAULT_CODE_MODEL
 
 
@@ -57,12 +57,12 @@ def general_model() -> str:
 
 
 def agy_default_model() -> str:
-    """agy backend's model when none is specified (env-overridable, default GPT-OSS 120B)."""
+    """agy backend's model when none is specified (env-overridable, default Gemini Hydrogen XHigh)."""
     return os.environ.get("FLOW_AGY_MODEL") or _DEFAULT_AGY_MODEL
 
 # USD per million tokens (input, output) for the agy models in use. These are estimates: check them against the provider's price list.
 # Keys are regexes matched against the model id; the longest matching key wins.
-AGY_PRICES = {r"gpt-?oss.*120b": (0.15, 0.60), r"gemini.*flash": (0.30, 2.50)}
+AGY_PRICES = {r"gemini.*hydrogen": (0.30, 2.50), r"gemini.*flash": (0.30, 2.50)}
 # a model not in the table is billed at this rate, deliberately high so an unknown model cannot overspend silently
 AGY_FALLBACK_RATE = (5.0, 25.0)
 
@@ -76,7 +76,7 @@ class Result:
     error: str = ""
     transient: bool = False
     backend: str = ""
-    session: str = ""  # agy conversation id, lets a retry continue instead of restart
+    session: str = ""  # agy conversation id, for explicit caller-requested continuation
     over_budget: bool = False  # the call's cost exceeded its budget: never retried, never handed to another backend
     retry_after: float = 0.0  # seconds the server asked us to wait (HTTP Retry-After); call() waits at least this long, still under its ceiling
     budget: bool = False  # the plan's token budget refused this call: no later backend may take it over, a CLI call cannot be capped
@@ -94,6 +94,7 @@ class Opts:
     token_cap: int = 0  # api only: most tokens this call may spend (estimated input + max_tokens). 0 = no cap. CLI backends cannot be capped mid-call, so one running call can overshoot a plan's token budget
     events: object = None  # a list: claude runs with stream-json and appends each tool call as {step, turn, tool, file}. None: the json path, no events
     step: int = 0  # stamped on each recorded tool event
+    budget_exhausted: object = None  # callback checks unrecorded usage against current plan balance
 
 
 def claude_bin():
@@ -448,6 +449,7 @@ def run_opencode(model, prompt, o):
     except OSError as e:
         return _fail(str(e), "opencode", False)
     texts, err, cost, tok = [], None, 0.0, dict(input_tokens=0, cache_read=0, cache_create=0, output_tokens=0)
+    permanent = False
     for line in p.stdout.splitlines():
         try:
             ev = json.loads(line)
@@ -457,7 +459,7 @@ def run_opencode(model, prompt, o):
             d = (ev.get("error") or {}).get("data") or {}
             err = f"{d.get('statusCode', '')} {d.get('message') or ev.get('error')}"
             if d.get("isRetryable") is False and not TRANSIENT.search(str(d.get("statusCode", ""))):
-                return _fail(err, "opencode", False)
+                permanent = True
         elif ev.get("type") == "text":
             texts.append((ev.get("part") or {}).get("text") or ev.get("text") or "")
         elif ev.get("type") == "step_finish":
@@ -466,10 +468,12 @@ def run_opencode(model, prompt, o):
             t = pt.get("tokens") or {}
             tok["input_tokens"] += t.get("input", 0)
             tok["output_tokens"] += t.get("output", 0)
-    if err:
-        return _fail(err, "opencode")
-    if p.returncode != 0 or not texts:
-        return _fail(p.stderr or "no text in opencode output", "opencode")
+            cache = t.get("cache") or {}
+            tok["cache_read"] += cache.get("read", 0)
+            tok["cache_create"] += cache.get("write", 0)
+    if err or p.returncode != 0 or not texts:
+        result = _fail(err or p.stderr or "no text in opencode output", "opencode", False if permanent else None)
+        return replace(result, cost=cost, tokens=tok)
     return Result(True, "".join(texts).strip(), cost, tok, backend="opencode")
 
 
@@ -483,13 +487,13 @@ BACKENDS = {"claude": run_claude, "agy": run_agy, "opencode": run_opencode, "api
 
 def policy_chain(parent_model, role="code"):
     """Sub-agent model policy from the model of the agent that handed us the work (its own id, e.g. from `agy models`).
-    GPT-OSS 120B parent  -> inherit it, pinned: no other model, ever.
-    Gemini Flash parent  -> role "code" (map, steps, scout: all hands-on work): GPT-OSS 120B pinned, persistent retries, never Gemini: if it cannot be called the work fails.
+    Gemini Hydrogen XHigh parent  -> inherit it, pinned: no other model, ever.
+    Gemini Flash parent  -> role "code" (map, steps, scout: all hands-on work): Gemini Hydrogen XHigh pinned, persistent retries, never the flash planner: if it cannot be called the work fails.
                             role "general" (planner, review, SHIP): Gemini itself, then the lighter one."""
     m = (parent_model or "").lower()
     if os.environ.get("FLOW_POLICY", "").strip().lower() in ("off", "0", "false"):
         return []  # policy disabled: never rewrite the caller's model choice
-    if re.search(r"gpt-?oss.*120b", m):
+    if re.search(r"gemini-4-hydrogen-xhigh", m):
         return [f"agy:{parent_model}!"]
     if "gemini" in m and "flash" in m:
         return [f"agy:{code_model()}!"] if role in ("code", "explorer") else [f"agy:{parent_model}", f"agy:{general_model()}"]
@@ -534,7 +538,7 @@ def chain_from_env(default=None, parent_model=None, role="code"):
         return [s.strip() for s in os.environ["FLOW_BACKENDS"].split(",") if s.strip()]
     chain = policy_chain(parent_model or os.environ.get("FLOW_PARENT_MODEL"), role)
     out = []
-    for s in chain or [x.strip() for x in (default or os.environ.get("FLOW_DEFAULT_BACKEND") or "claude:haiku").split(",") if x.strip()]:
+    for s in chain or [x.strip() for x in (default or os.environ.get("FLOW_DEFAULT_BACKEND") or "").split(",") if x.strip()]:
         if s not in out:
             out.append(s)
     api_rung = os.environ.get(f"FLOW_POLICY_API_{role.upper()}")  # optional last rung per role; unset = no change
@@ -564,8 +568,12 @@ def call(chain, prompt, o, trace=None, sleep=time.sleep):
         n, limit, ceiling = retries, retries, cap
         if pinned or prefer:
             n, limit, ceiling = persist, persist, pin_cap
-        oo, prompt_now = o, prompt
+        oo, prompt_now = (replace(o, resume="") if i else o), prompt
         for attempt in range(n + 1):
+            if o.budget_exhausted and o.budget_exhausted(tokens):
+                trace.append({"t": time.time(), "backend": spec, "attempt": attempt + 1, "ok": False, "transient": False,
+                              "action": "token budget exhausted", "error": "plan token budget used up"})
+                return Result(False, error="plan token budget used up", backend=spec, budget=True), spent, tokens
             res = fn(model or ("haiku" if name == "claude" else None), prompt_now, oo)
             spent += res.cost
             for k, v in res.tokens.items():
@@ -584,11 +592,13 @@ def call(chain, prompt, o, trace=None, sleep=time.sleep):
             if retryable and attempt < limit:
                 backoff = min(ceiling, base * 2 ** attempt) * (0.5 + random.random() / 2)
                 delay = min(ceiling, max(backoff, res.retry_after))
-                if res.session:  # agy: continue the same conversation instead of starting over
-                    oo = replace(o, resume=res.session)
-                    prompt_now = "Your previous turn was interrupted by an error. Continue exactly where you stopped and finish the task."
-                trace.append({**ev, "action": f"retry in {delay:.1f}s" + (" (same conversation)" if res.session else "")})
-                sleep(delay)
+                oo = replace(o, resume="")
+                if name == "agy":
+                    kind = "transient error" if res.transient else "backend error"
+                    prompt_now = f"{prompt}\n\nThe previous attempt ended with a {kind}. Check the current worktree before continuing."
+                trace.append({**ev, "action": f"retry in {delay:.1f}s (fresh session)"})
+                if not o.budget_exhausted or not o.budget_exhausted(tokens):
+                    sleep(delay)
                 continue
             if res.budget:
                 trace.append({**ev, "action": "token budget used up: no fallback to a backend that cannot be capped"})

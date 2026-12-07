@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **License: MIT → Apache-2.0** (patent grant, for the open-source release). `LICENSE` replaced with the verbatim Apache-2.0 text; `pyproject.toml` declares `license = {text = "Apache-2.0"}`; `tests/test_repo_files.py` updated to assert the Apache license.
+- Repo hygiene for the public release: removed debug scratch files (`a.py`, `b.py`, `c.py`, `debug_test*.py`), stale `.env.bak-*` backups (they held the live Redis password) and `pixon_review/` (internal PixOn game-test code — NDA, must never be published).
+
 ### Added
 
 - H0: gates and acceptance run without secrets and in bwrap (claude=False); tests gate timeout from FLOW_GATE_TESTS_TIMEOUT, timeouts reported as `timeout after N s`; accept and tests share FLOW_MAX_AGENTS slots; `bench run` refuses a foreign flow_engine; the three test files are tests/test_h0_*.py.
@@ -14,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Human confirmation gate (default ON)** — `flow-task enqueue/approve/exec/submit` now refuse to act until the user confirms: pass `--confirm`, answer `y` at the TTY prompt, or (automation only) set `FLOW_ASK_USER=0`. The MCP tools `flow_task_submit` and `flow_plan_approve` require `confirmed=true`.
 - **Flexible model selection (no code change to swap models)** — `code_model` / `general_model` / `agy_model` in `config.toml [models]` or env `FLOW_CODE_MODEL` / `FLOW_GENERAL_MODEL` / `FLOW_AGY_MODEL` (defaults unchanged: gpt-oss-120b-medium, gemini-3.8-flash-low, gpt-oss-120b-medium); `FLOW_POLICY=off` disables the parent-model rewrite; `flow-task doctor` shows the models in effect.
   - Tests: `tests/test_confirm_gate.py` (gate refuse/confirm/typed-answer/env-override) and `tests/test_config_models.py` (config.toml wiring + env-wins + bad-key rejection).
-- `LICENSE` (MIT), `SECURITY.md`, `CHANGELOG.md` and `CONTRIBUTING.md`.
+- `LICENSE` (Apache-2.0), `SECURITY.md`, `CHANGELOG.md` and `CONTRIBUTING.md`.
 - `tests/test_repo_files.py` checks that these files exist and carry their required content.
 - `flow-task bench run`, `compare`, `analyze` and `change`: stream-json tool events in `run_claude`, a manifest with 4 fields, and rollback on regression.
 - `flow-task bench`: Bash tool events carry `cmd` (the first 120 characters of the command).
@@ -26,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `flow-task bench analyze` groups failing tasks by turn, labels refused calls and names a saturated bench when no task fails.
 
 - Claims layer (anti-lying) before SHIP: step PASS/FAIL claims rerun at the step commit, `analysis.md` hash checked, one LLM cross-check; an unrun check is NO-GO (`FLOW_CLAIMS`, `FLOW_CLAIMS_USD`).
-- `pyproject.toml` declares the MIT license.
+- `pyproject.toml` declares the Apache-2.0 license.
 
 ### Security
 
