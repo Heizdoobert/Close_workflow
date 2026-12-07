@@ -114,7 +114,7 @@ def test_decide_rescue_budget(monkeypatch):
     monkeypatch.setenv("FLOW_MAX_RESCUES", "2")
     ev = {}
     assert plan.decide_rescue(ctx, "s1", ev, 0) is True and ev["rescues"] == ["merge conflict with an earlier step (1/2 rescue)"]
-    assert plan.decide_rescue(ctx, "s1", ev, 1) is True and ev["rescues"][1].endswith("2/2 rescue")
+    assert plan.decide_rescue(ctx, "s1", ev, 1) is True and ev["rescues"][1].endswith("2/2 rescue)")
     assert plan.decide_rescue(ctx, "s1", ev, 2) is False and ev["status"] == "failed" and "FLOW_MAX_RESCUES=2" in ev["error"]
 
 
