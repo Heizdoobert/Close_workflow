@@ -18,6 +18,17 @@ LOG = LOGS / "flow_engine.log"
 TTL = 30 * 24 * 3600  # task:<id> lives 30 days
 
 
+def user():
+    """The caller's namespace for multi-user installs (SRS §2.2): FLOW_USER, else '' (flat single-user, keys unchanged)."""
+    return os.environ.get("FLOW_USER", "").strip()
+
+
+def _ns(prefix):
+    """Namespace a Redis key prefix per user: task: -> task:<user>: when FLOW_USER is set."""
+    u = user()
+    return f"{prefix}:{u}:" if u else f"{prefix}:"
+
+
 def load_env():
     """Read ROOT/.env into os.environ without overriding what the caller already set."""
     f = ROOT / ".env"
@@ -83,7 +94,7 @@ def submit(message, parent_model=None, workdir=None):
     tid = str(time.time_ns())
     extra = {k: v for k, v in (("parent_model", parent_model), ("workdir", workdir)) if v}
     payload = json.dumps({"task_id": tid, "message": message, "status": "queued", "timestamp": now(), **extra}, ensure_ascii=False)
-    redis().call("SET", f"task:{tid}", payload, "EX", TTL)
+    redis().call("SET", f"{_ns('task')}{tid}", payload, "EX", TTL)
     log(f"[{now()}] [TASK:{tid}] {message} -> stored")
     return tid
 
@@ -99,10 +110,10 @@ def enqueue(message, parent_model=None, workdir=None):
 
 
 def status(tid):
-    h = redis().call("HGETALL", f"taskstate:{tid}") or []
+    h = redis().call("HGETALL", f"{_ns('taskstate')}{tid}") or []
     d = dict(zip(h[::2], h[1::2]))
     if not d:
-        d = {"status": "queued"} if redis().call("EXISTS", f"task:{tid}") else {"status": "unknown"}
+        d = {"status": "queued"} if redis().call("EXISTS", f"{_ns('task')}{tid}") else {"status": "unknown"}
     d["result"] = d.get("result", "")[:1000]
     return d
 
@@ -139,7 +150,7 @@ def execute(tid, message):
         return _execute(tid, message)
     except Exception as e:
         try:
-            redis().call("HSET", f"taskstate:{tid}", "status", "failed", "error", f"{type(e).__name__}: {e}"[:500], "finished", now())
+            redis().call("HSET", f"{_ns('taskstate')}{tid}", "status", "failed", "error", f"{type(e).__name__}: {e}"[:500], "finished", now())
         except (RedisError, OSError):
             pass
         raise
@@ -150,9 +161,9 @@ def _execute(tid, message):
     API trouble (503, 429, timeouts) is retried with backoff and falls over to the next FLOW_BACKENDS entry."""
     budget, gated = float(os.environ.get("FLOW_MAX_USD", "0.50")), os.environ.get("FLOW_GATE") == "1"
     retries, model = int(os.environ.get("FLOW_RETRIES", "2")), os.environ.get("FLOW_MODEL", "haiku")
-    key, r_ = f"taskstate:{tid}", redis()
+    key, r_ = f"{_ns('taskstate')}{tid}", redis()
     try:
-        task = json.loads(r_.call("GET", f"task:{tid}") or "{}")
+        task = json.loads(r_.call("GET", f"{_ns('task')}{tid}") or "{}")
     except ValueError:
         task = {}
     parent = task.get("parent_model")
@@ -265,7 +276,7 @@ def _process(path, redis_):
     if message:
         tid = None
         try:
-            tid = path.stem if path.stem.isdigit() and redis_.call("EXISTS", f"task:{path.stem}") else submit(message)
+            tid = path.stem if path.stem.isdigit() and redis_.call("EXISTS", f"{_ns('task')}{path.stem}") else submit(message)
             ok, rec = execute(tid, message)
             dest = INCOMING / ("processed" if ok else "failed")
             (LOGS / f"{path.stem}_{stamp}.log").write_text(json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")

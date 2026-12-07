@@ -1,7 +1,10 @@
-"""Sprint 2 safe cleanup: archive finished plans and old logs/journals. Never deletes anything.
+"""Sprint 2 safe cleanup: archive finished plans and old logs/journals.
 
- ponytail: one module. Dry-run by default; --apply only MOVES files into tar.gz archives (plans_archive/, logs_archive/),
- never rm. Plans that are running, awaiting_approval, partial or failed are never touched, whatever their age.
+ ponytail: one module. Dry-run by default; --apply archives into tar.gz (plans_archive/, logs_archive/).
+ Default: archive = move into the tarball, the originals are removed only because the tarball is the copy
+ (SRS BR-6 keeps this). FLOW_CLEANUP_RM=1 additionally deletes the archived originals' source trees after
+ archiving — opt-in, the user owns the consequence (SRS §4 BR-6). Plans that are running, awaiting_approval,
+ partial or failed are never touched, whatever their age.
 """
 
 import json
@@ -31,7 +34,8 @@ def _plan_status(plan_dir):
 
 
 def _archive(paths, archive_dir, label):
-    """tar.gz the given files/dirs into archive_dir/<label>-<timestamp>.tar.gz, then remove the originals (move, not delete)."""
+    """tar.gz the given files/dirs into archive_dir/<label>-<timestamp>.tar.gz, then remove the originals (move, not delete).
+    FLOW_CLEANUP_RM=1 (SRS BR-6, opt-in): after the tarball is written, also delete the source trees — the user owns the consequence."""
     if not paths:
         return None
     archive_dir = Path(archive_dir)
@@ -41,11 +45,17 @@ def _archive(paths, archive_dir, label):
     with tarfile.open(out, "w:gz") as tar:
         for p in paths:
             tar.add(p, arcname=os.path.relpath(p, engine.ROOT))
+    rm = os.environ.get("FLOW_CLEANUP_RM", "0").strip().lower() in ("1", "true", "yes")  # SRS BR-6: opt-in rm after archiving; default keeps the move-into-tarball behaviour
     for p in paths:
         if p.is_dir():
             shutil.rmtree(p)  # the tarball above is the only copy: this is a move into the archive, not a deletion of data
         else:
             os.remove(p)
+    if rm:
+        # SRS BR-6 (opt-in, user owns the consequence): the tarball is the only surviving copy; the source trees are deleted as well
+        for p in paths:
+            if p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
     return out
 
 

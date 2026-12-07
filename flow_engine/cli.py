@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 
-from flow_engine import __version__, agents, bench, bridge, doctor_api, engine, gate, interview, orchestrator, plan, sandbox, selftest
+from flow_engine import __version__, agents, auditlog, bench, bridge, doctor_api, engine, gate, interview, orchestrator, plan, sandbox, selftest
 from flow_engine.resp import RedisError
 
 USAGE = ('usage: flow-task "<task message>"      store a task (with FLOW_EXEC=1 also run it)\n'
@@ -17,7 +17,9 @@ USAGE = ('usage: flow-task "<task message>"      store a task (with FLOW_EXEC=1 
          '       flow-task interview "<goal>" [--model ID]   ask what you really want (one question at a time), then draft the plan from the confirmed brief\n'
          '       flow-task interview-step "<goal>" [--qa FILE] [--model ID]   one interview round as JSON, for agents without a terminal\n'
          "       flow-task where [<plan>]   where a plan stands and the next action (default: newest plan of this repo)\n"
-         "       flow-task show <plan> | approve <plan> [--wait] [--allow-dirty] [--confirm] | retry <plan> | reject <plan> | report <plan> | run <plan> | plans\n"
+         "       flow-task show <plan> | approve <plan> [--wait] [--allow-dirty] [--confirm] | retry <plan> | reject <plan> | cancel <plan> | reopen <plan> | report <plan> | run <plan> | plans\n"
+         "       flow-task expire   mark awaiting_approval plans older than FLOW_PLAN_EXPIRE_DAYS (default 14) as expired\n"
+         "       flow-task audit [N]   show the last N audit-log lines (logs/audit.log)\n"
          "       flow-task triage [--apply]   classify failed tasks and optionally requeue eligible tasks\n"
          "       flow-task cleanup [--older-than DAYS] [--apply]   archive old logs and plans\n"
          "       flow-task recover   resume plans whose runner died (no listener needed) and kill their orphan agent groups\n"
@@ -159,6 +161,7 @@ def main(argv=None):
         if cmd == "approve" and rest:
             agents.require_confirm("approve", rest)
             out = plan.approve(rest[0], "--wait" in rest, allow_dirty="--allow-dirty" in rest)
+            auditlog.audit("plan.approve", rest[0], result=out if isinstance(out, str) else "started")
             for o in plan.load(rest[0])[2].get("overlap", []):
                 print(f"warning: plan {rest[0]} shares files with plan {o['plan']}: {', '.join(o['files'])} (merging both may conflict)", file=sys.stderr)
             print(out if out != "started" else f"approved: running in the background. Check: flow-task status {rest[0]}")
@@ -169,6 +172,25 @@ def main(argv=None):
             return 0
         if cmd == "reject" and rest:
             plan.reject(rest[0])
+            auditlog.audit("plan.reject", rest[0], result="rejected")
+            return 0
+        if cmd == "cancel" and rest:
+            agents.require_confirm("cancel", rest)
+            plan.cancel(rest[0])
+            print(f"cancelled: {rest[0]} (branch flow/{rest[0]} kept)")
+            return 0
+        if cmd == "reopen" and rest:
+            agents.require_confirm("reopen", rest)
+            plan.reopen(rest[0])
+            print(f"reopened: {rest[0]} — running in the background. Check: flow-task status {rest[0]}")
+            return 0
+        if cmd == "expire" and not rest:
+            expired = plan.expire_stale_awaiting()
+            print("\n".join(expired) if expired else "nothing expired")
+            return 0
+        if cmd == "audit" and rest:
+            for line in auditlog.tail(int(rest[0]) if rest[0].isdigit() else 20):
+                print(line)
             return 0
         if cmd == "run" and rest:
             out = plan.run(rest[0])
@@ -223,6 +245,9 @@ def main(argv=None):
         if cmd == "enqueue" and rest:
             agents.require_model(_opt(rest, "--model"))
             agents.require_confirm("enqueue", rest)
+            if not auditlog.rate_limit():
+                raise plan.PlanError("rate limit: too many tasks for this user (FLOW_RATE_LIMIT per FLOW_RATE_WINDOW seconds)")
+            auditlog.audit("task.enqueue", _goal(rest)[:80], result="queued")
             print(engine.enqueue(_goal(rest), _opt(rest, "--model"), _caller_dir()))
             return 0
         if cmd == "exec" and len(rest) == 2:

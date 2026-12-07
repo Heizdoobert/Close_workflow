@@ -23,7 +23,7 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
-from flow_engine import agents, audit, bridge, claims, claims_llm, engine, gate, interview, journal, method, patch_approval, sandbox
+from flow_engine import agents, audit, auditlog, bridge, claims, claims_llm, engine, gate, interview, journal, method, patch_approval, sandbox
 # SECRET_PATTERNS and redact live in secrets.py; they stay importable from here
 from flow_engine.secrets import SECRET_PATTERNS, no_secret_env, redact, redact_obj, redact_shapes
 
@@ -458,6 +458,66 @@ def reject(pid):
     state["status"] = "rejected"
     _atomic(d / "state.json", json.dumps(state, indent=2))
     _mirror(pid, status="rejected")
+    auditlog.audit("plan.reject", pid, result="rejected")
+
+
+def cancel(pid):
+    """Cancel a running plan (SRS §3.2): kill its agent process groups, mark it cancelled, keep the flow/<pid> branch."""
+    d, plan, state = load(pid)
+    if state["status"] not in ("running", "approved"):
+        raise PlanError(f"plan is {state['status']}; only a running or approved plan can be cancelled")
+    lock = engine.try_lock(d / "run.lock")
+    if lock is None:
+        raise PlanError("plan has an active runner; cancel it with the runner stopped (flow-task recover kills orphans)")
+    with lock:
+        _kill_orphans(d, state)
+        state.update(status="cancelled", cancelled=engine.now(), error="cancelled by user", finished=engine.now())
+        _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
+    _mirror(pid, status="cancelled")
+    auditlog.audit("plan.cancel", pid, result="cancelled")
+
+
+def reopen(pid):
+    """Reopen a done plan (SRS §3.2): back to approved, the runner re-runs integration and SHIP on the kept flow/<pid> branch."""
+    d, plan, state = load(pid)
+    if state["status"] != "done":
+        raise PlanError(f"plan is {state['status']}; only a done plan can be reopened")
+    state.update(status="approved", reopened=engine.now(), resumes=0)
+    for k in ("finished", "error"):
+        state.pop(k, None)
+    _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
+    _mirror(pid, status="approved")
+    auditlog.audit("plan.reopen", pid, result="approved")
+    spawn(pid)
+
+
+def expire_stale_awaiting(days=None):
+    """SRS §3.2/BR-7: an awaiting_approval plan nobody confirms for `days` becomes expired. Default FLOW_PLAN_EXPIRE_DAYS=14."""
+    days = float(os.environ.get("FLOW_PLAN_EXPIRE_DAYS", days if days is not None else 14))
+    if days <= 0:
+        return []
+    out = []
+    pd = plans_dir()
+    if not pd.is_dir():
+        return out
+    for d in sorted(pd.iterdir()):
+        sf = d / "state.json"
+        if not sf.is_file():
+            continue
+        try:
+            state = json.loads(sf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if state.get("status") != "awaiting_approval":
+            continue
+        age = (time.time() - sf.stat().st_mtime) / 86400.0
+        if age >= days:
+            state.update(status="expired", error=f"awaiting approval for {age:.0f} days (FLOW_PLAN_EXPIRE_DAYS={days:g})", finished=engine.now())
+            _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
+            _mirror(d.name, status="expired")
+            auditlog.audit("plan.expire", d.name, result="expired")
+            out.append(d.name)
+    return out
 
 
 CLEANABLE = ("done", "failed", "partial", "rejected")
