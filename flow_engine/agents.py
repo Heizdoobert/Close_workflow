@@ -537,7 +537,7 @@ def chain_from_env(default=None, parent_model=None, role="code"):
         return [s.strip() for s in os.environ["FLOW_BACKENDS"].split(",") if s.strip()]
     chain = policy_chain(parent_model or os.environ.get("FLOW_PARENT_MODEL"), role)
     out = []
-    for s in chain or [x.strip() for x in (default or os.environ.get("FLOW_DEFAULT_BACKEND") or "claude:haiku").split(",") if x.strip()]:
+    for s in chain or [x.strip() for x in (default or os.environ.get("FLOW_DEFAULT_BACKEND") or "").split(",") if x.strip()]:
         if s not in out:
             out.append(s)
     api_rung = os.environ.get(f"FLOW_POLICY_API_{role.upper()}")  # optional last rung per role; unset = no change

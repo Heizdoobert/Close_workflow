@@ -83,7 +83,7 @@ def doctor():
     for line in doctor_api.report():
         print(line)
     env = os.environ.get
-    print(f"models task={env('FLOW_MODEL', 'haiku')} default={env('FLOW_DEFAULT_BACKEND', 'claude:haiku')} bench={env('FLOW_BENCH_BACKENDS', 'claude:haiku')}"
+    print(f"models task={env('FLOW_MODEL') or '-'} default={env('FLOW_DEFAULT_BACKEND') or '-'} bench={env('FLOW_BENCH_BACKENDS') or '-'}"
           f" backends={env('FLOW_BACKENDS') or '-'} parent={env('FLOW_PARENT_MODEL') or '-'} (config.toml: {'yes' if (engine.ROOT / 'config.toml').is_file() else 'no'})")
     print(f"models code={env('FLOW_CODE_MODEL') or agents.code_model()} general={env('FLOW_GENERAL_MODEL') or agents.general_model()} agy={env('FLOW_AGY_MODEL') or agents.agy_default_model()}"
           f" policy={'off' if (env('FLOW_POLICY') or '').strip().lower() in ('off', '0', 'false') else 'on'} ask_user={env('FLOW_ASK_USER') or 'on (confirm required)'}")

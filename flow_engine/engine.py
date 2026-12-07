@@ -160,7 +160,7 @@ def _execute(tid, message):
     """FLOW_GATE=1: gate after each attempt, retry with the gate output (FLOW_RETRIES) inside one budget.
     API trouble (503, 429, timeouts) is retried with backoff and falls over to the next FLOW_BACKENDS entry."""
     budget, gated = float(os.environ.get("FLOW_MAX_USD", "0.50")), os.environ.get("FLOW_GATE") == "1"
-    retries, model = int(os.environ.get("FLOW_RETRIES", "2")), os.environ.get("FLOW_MODEL", "haiku")
+    retries, model = int(os.environ.get("FLOW_RETRIES", "2")), os.environ.get("FLOW_MODEL") or ""
     key, r_ = f"{_ns('taskstate')}{tid}", redis()
     try:
         task = json.loads(r_.call("GET", f"{_ns('task')}{tid}") or "{}")
@@ -170,7 +170,9 @@ def _execute(tid, message):
     workdir = task.get("workdir") or os.environ.get("FLOW_WORKDIR", str(ROOT))
     if not os.path.isdir(workdir):
         raise OSError(f"workdir {workdir} does not exist")
-    chain = agents.chain_from_env(f"claude:{model}", parent)  # a task is hands-on work: role "code"
+    chain = agents.chain_from_env(f"claude:{model}" if model else "", parent)  # a task is hands-on work: role "code"
+    if not chain:
+        chain = ["claude:haiku"]  # no model configured: safe default so a task never fails with "no backend"
     if parent:
         model = chain[0]
 
