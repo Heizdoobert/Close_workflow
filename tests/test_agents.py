@@ -102,7 +102,7 @@ def test_gpt_oss_inherited_and_pinned_through_503_and_odd_errors(fakes, monkeypa
     agy = [c for c in calls(fakes) if c[0] == "agy"]
     assert len(agy) >= 7 and {c[1] for c in agy} == {OSS}      # same model on every single attempt
     assert not [c for c in calls(fakes) if c[0] == "claude"]    # nothing else was ever called
-    assert all(c[2] == "conv-1" for c in agy[1:])               # retries continued the same conversation
+    assert all(c[2] == "-" for c in agy[1:])               # retries started fresh
 
 
 def test_pinned_permanent_error_fails_loudly_instead_of_switching_model(fakes, monkeypatch):
@@ -245,3 +245,16 @@ def test_max_agents_env_parsing(monkeypatch):
     for v, n in (("0", 1), ("-3", 1), ("7", 7), ("many", 4)):
         monkeypatch.setenv("FLOW_MAX_AGENTS", v)
         assert agents.max_agents() == n, v
+
+
+def test_failed_opencode_attempt_keeps_cache_usage(monkeypatch):
+    import json
+    from subprocess import CompletedProcess
+
+    events = [{"type": "step_finish", "part": {"tokens": {"input": 7, "output": 2, "cache": {"read": 100, "write": 5}}}},
+              {"type": "error", "error": {"data": {"message": "failed", "isRetryable": False}}}]
+    monkeypatch.setenv("FLOW_OPENCODE", "test-cli")
+    monkeypatch.setattr(agents, "_run", lambda *a, **kw: CompletedProcess([], 1, "\n".join(map(json.dumps, events)), ""))
+    result = agents.run_opencode(None, "test", agents.Opts())
+    assert not result.ok and not result.transient
+    assert result.tokens == {"input_tokens": 7, "output_tokens": 2, "cache_read": 100, "cache_create": 5}

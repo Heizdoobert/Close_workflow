@@ -114,7 +114,7 @@ def test_decide_rescue_budget(monkeypatch):
     monkeypatch.setenv("FLOW_MAX_RESCUES", "2")
     ev = {}
     assert plan.decide_rescue(ctx, "s1", ev, 0) is True and ev["rescues"] == ["merge conflict with an earlier step (1/2 rescue)"]
-    assert plan.decide_rescue(ctx, "s1", ev, 1) is True and ev["rescues"][1].endswith("2/2 rescue")
+    assert plan.decide_rescue(ctx, "s1", ev, 1) is True and ev["rescues"][1].endswith("2/2 rescue)")
     assert plan.decide_rescue(ctx, "s1", ev, 2) is False and ev["status"] == "failed" and "FLOW_MAX_RESCUES=2" in ev["error"]
 
 
@@ -201,7 +201,7 @@ def test_gpt_oss_parent_runs_the_whole_plan_on_that_model_only(env, monkeypatch)
     assert {c[1] for c in calls if c[0] == "agy"} == {OSS}
     assert not [c for c in calls if c[0] == "claude"]
     rep = (env.home / "plans" / pid / "report.md").read_text()
-    assert OSS in rep and "same conversation" in rep
+    assert OSS in rep and "fresh session" in rep
 
 
 def test_gemini_parent_only_plans_and_decides_every_hands_on_call_runs_on_gpt_oss(env, monkeypatch):

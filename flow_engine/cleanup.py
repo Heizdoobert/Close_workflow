@@ -1,0 +1,103 @@
+"""Sprint 2 safe cleanup: archive finished plans and old logs/journals. Never deletes anything.
+
+ ponytail: one module. Dry-run by default; --apply only MOVES files into tar.gz archives (plans_archive/, logs_archive/),
+ never rm. Plans that are running, awaiting_approval, partial or failed are never touched, whatever their age.
+"""
+
+import json
+import os
+import shutil
+import tarfile
+import time
+from pathlib import Path
+
+from flow_engine import engine
+
+PLAN_DONE_STATUSES = ("done", "rejected")  # only these are archived; running/awaiting_approval/partial/failed are sacred
+PLAN_AGE_DAYS = 30
+LOG_AGE_DAYS = 14
+
+
+def _mtime_days(path, now=None):
+    now = now or time.time()
+    return (now - Path(path).stat().st_mtime) / 86400.0
+
+
+def _plan_status(plan_dir):
+    try:
+        return json.loads((Path(plan_dir) / "state.json").read_text(encoding="utf-8")).get("status", "")
+    except (OSError, ValueError):
+        return ""
+
+
+def _archive(paths, archive_dir, label):
+    """tar.gz the given files/dirs into archive_dir/<label>-<timestamp>.tar.gz, then remove the originals (move, not delete)."""
+    if not paths:
+        return None
+    archive_dir = Path(archive_dir)
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    out = archive_dir / f"{label}-{stamp}.tar.gz"
+    with tarfile.open(out, "w:gz") as tar:
+        for p in paths:
+            tar.add(p, arcname=os.path.relpath(p, engine.ROOT))
+    for p in paths:
+        if p.is_dir():
+            shutil.rmtree(p)  # the tarball above is the only copy: this is a move into the archive, not a deletion of data
+        else:
+            os.remove(p)
+    return out
+
+
+def scan_plans(plans_dir=None, older_than_days=PLAN_AGE_DAYS, now=None):
+    """Plan dirs whose state.json status is done/rejected and are older than older_than_days. Returns [(path, status, age_days)]."""
+    plans_dir = Path(plans_dir) if plans_dir else engine.ROOT / "plans"
+    out = []
+    if not plans_dir.is_dir():
+        return out
+    for d in sorted(plans_dir.iterdir()):
+        if not d.is_dir():
+            continue
+        status = _plan_status(d)
+        if status not in PLAN_DONE_STATUSES:
+            continue
+        age = _mtime_days(d, now)
+        if age >= older_than_days:
+            out.append((d, status, round(age, 1)))
+    return out
+
+
+def scan_logs(logs_dir=None, older_than_days=LOG_AGE_DAYS, now=None):
+    """Old log files and journal jsonl files. Returns (log_files, journal_files)."""
+    logs_dir = Path(logs_dir) if logs_dir else engine.LOGS
+    log_files = [p for p in sorted(logs_dir.glob("*.log")) if _mtime_days(p, now) >= older_than_days] if logs_dir.is_dir() else []
+    journal_files = []
+    plans_dir = engine.ROOT / "plans"
+    if plans_dir.is_dir():
+        for j in sorted(plans_dir.glob("*/journal/*.jsonl")):
+            if _mtime_days(j, now) >= older_than_days:
+                journal_files.append(j)
+    return log_files, journal_files
+
+
+def run(apply=False, plan_age_days=PLAN_AGE_DAYS, log_age_days=LOG_AGE_DAYS, now=None):
+    """Dry-run report lines by default; with apply=True, archive into plans_archive/ and logs_archive/."""
+    lines = []
+    plans = scan_plans(older_than_days=plan_age_days, now=now)
+    log_files, journal_files = scan_logs(older_than_days=log_age_days, now=now)
+    lines.append(f"plans to archive (done/rejected, >{plan_age_days}d): {len(plans)}")
+    for d, status, age in plans:
+        lines.append(f"  {d.name}  status={status}  age={age}d")
+    lines.append(f"log files to archive (>{log_age_days}d): {len(log_files)} | journal files: {len(journal_files)}")
+    if not apply:
+        lines.append("DRY-RUN: nothing moved. Re-run with --apply to archive.")
+        return lines
+    if plans:
+        out = _archive([d for d, _, _ in plans], engine.ROOT / "plans_archive", "plans")
+        lines.append(f"archived {len(plans)} plans -> {out}")
+    if log_files or journal_files:
+        out = _archive(log_files + journal_files, engine.ROOT / "logs_archive", "logs")
+        lines.append(f"archived {len(log_files) + len(journal_files)} log/journal files -> {out}")
+    if not plans and not log_files and not journal_files:
+        lines.append("nothing to clean")
+    return lines

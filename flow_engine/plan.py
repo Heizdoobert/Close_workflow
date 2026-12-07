@@ -23,7 +23,7 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
-from flow_engine import agents, audit, bridge, claims, claims_llm, engine, gate, interview, journal, method, sandbox
+from flow_engine import agents, audit, bridge, claims, claims_llm, engine, gate, interview, journal, method, patch_approval, sandbox
 # SECRET_PATTERNS and redact live in secrets.py; they stay importable from here
 from flow_engine.secrets import SECRET_PATTERNS, no_secret_env, redact, redact_obj, redact_shapes
 
@@ -240,7 +240,8 @@ def render_md(pid, plan, state):
     for s in plan["steps"]:
         out += [f"## [{s['id']}] {s['title']}", f"- why: {s['reason']}", f"- deps: {', '.join(s['deps']) or '-'}",
                 f"- files: {', '.join(s['files']) or '-'}", f"- kind: {s.get('kind', 'code')}", f"- acceptance: `{s['acceptance'] or 'none'}`", ""]
-    out.append(f"Approve: flow-task approve {pid}   (edit plans/{pid}/plan.json first if you want changes)")
+    if state["status"] == "awaiting_approval":
+        out.append(f"Approve: flow-task approve {pid}   (edit plans/{pid}/plan.json first if you want changes)")
     return "\n".join(out)
 
 
@@ -289,9 +290,14 @@ def create(goal, parent_model=None, brief=None):
     chain = agents.chain_from_env(None, parent_model, "general")
     ctx = (interview.text(brief) if brief else "") + bridge.recall(goal)
     trace, cost, calls = [], 0.0, []
+    token_limit = _token_budget()
+
+    def planning_budget_exhausted(pending):
+        return bool(token_limit and billable(_sum_tokens(calls)) + billable(pending) >= token_limit)
+
     code_chain = agents.chain_from_env(None, parent_model, "code")
     if os.environ.get("FLOW_MAP", "1") == "1" and code_chain[:1] != chain[:1]:  # the hands search the repo, the head plans from their quoted facts
-        res, c, tok = agents.call(code_chain, method.map_prompt(goal), agents.Opts(wd, agents.READ_TOOLS, float(os.environ.get("FLOW_MAP_USD", "0.10")), 300), trace)
+        res, c, tok = agents.call(code_chain, method.map_prompt(goal), agents.Opts(wd, agents.READ_TOOLS, float(os.environ.get("FLOW_MAP_USD", "0.10")), 300, budget_exhausted=planning_budget_exhausted), trace)
         cost += c
         calls.append({"role": "map", "backend": res.backend, **tok})
         if not res.ok:  # Gemini must get its hands from GPT-OSS: no GPT-OSS, no plan
@@ -303,7 +309,7 @@ def create(goal, parent_model=None, brief=None):
     base, trace, cost, plan, why, calls = PLAN_PROMPT.format(max=os.environ.get("FLOW_MAX_STEPS", "8"), shape=method.SHAPE, rules=method.RULES, ctx=ctx, goal=goal), trace, cost, None, "", calls
     for _ in range(max(1, int(os.environ.get("FLOW_PLAN_ROUNDS", "4")))):  # repair rounds when the reply is not a valid plan (weaker models need more than one)
         prompt = base + (f"\n\nYour previous reply was rejected ({why}). Reply with ONLY the corrected JSON object." if why else "")
-        res, c, tok = agents.call(chain, prompt, agents.Opts(wd, agents.READ_TOOLS, float(os.environ.get("FLOW_PLAN_USD", "0.30")), 300), trace)
+        res, c, tok = agents.call(chain, prompt, agents.Opts(wd, agents.READ_TOOLS, float(os.environ.get("FLOW_PLAN_USD", "0.30")), 300, budget_exhausted=planning_budget_exhausted), trace)
         cost += c
         calls.append({"role": "planner", "backend": res.backend, **tok})
         if not res.ok:
@@ -380,28 +386,51 @@ def overlaps(pid, plan):
     return out
 
 
-def approve(pid, wait_for=False, allow_dirty=False):
+def approve(pid, wait_for=False, allow_dirty=False, candidate=None):
     """Freeze the (possibly hand-edited) plan by hash and start the runner in the background.
     Uncommitted files in the repo are not seen by the steps (they run from the commit), so approve refuses them unless `allow_dirty`;
     with it, the list is recorded in state and part of plan_hash."""
+    d, _, _ = load(pid)
+    lock = engine.try_lock(d / "run.lock")
+    if lock is None:
+        raise PlanError("plan has an active runner or approval")
+    with lock:
+        if not _freeze_approval(pid, allow_dirty, candidate):
+            return "awaiting_approval"
+    if wait_for:
+        return run(pid)
+    spawn(pid)
+    return "started"
+
+
+def _approval_hash(plan, state, dirty=()):
+    payload = {"plan": plan, "patch": state["approved_patch"]} if state.get("approved_patch") else plan
+    return _hash(payload, dirty)
+
+
+def _freeze_approval(pid, allow_dirty, candidate):
     d, plan, state = load(pid)
     if state["status"] not in ("awaiting_approval",):
         raise PlanError(f"plan is {state['status']}, not awaiting approval")
     validate(plan)
     dirty = git(plan["repo"], "status", "--porcelain", check=False).stdout.splitlines()[:20]
+    if dirty and candidate is not None:
+        return False
     if dirty and not allow_dirty:
         raise PlanError("repo has uncommitted changes the steps will not see (they run from the commit): " + ", ".join(dirty)
                         + ". Commit them, or approve with --allow-dirty to run from the commit anyway")
-    state.update(status="approved", approved=engine.now(), plan_hash=_hash(plan, dirty), overlap=overlaps(pid, plan))
+    if candidate is not None:
+        evidence = patch_approval.inspect(plan, candidate)
+        if evidence is None:
+            return False
+        state["approved_patch"] = evidence
+    state.update(status="approved", approved=engine.now(), plan_hash=_approval_hash(plan, state, dirty), overlap=overlaps(pid, plan))
     if dirty:
         state["dirty_approved"] = dirty
     state["steps"] = {s["id"]: state["steps"].get(s["id"], {"status": "pending"}) for s in plan["steps"]}
     _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
     _mirror(pid, status="approved")
-    if wait_for:
-        return run(pid)
-    spawn(pid)
-    return "started"
+    return True
 
 
 def retry(pid):
@@ -582,6 +611,10 @@ class Ctx:
     def tokens_left(self):
         with self.slock:
             return self._left()
+
+    def budget_exhausted(self, pending):
+        left = self.tokens_left()
+        return left is not None and billable(pending) >= left
 
     def token_cap(self, parts=1):
         """The per-call token cap for a prompt-only call: what is left, split over the calls that run in parallel. 0 = no token budget.
@@ -773,7 +806,7 @@ def do_step(ctx, step, rescues_used=0):
             error = TOKEN_SPENT
             break
         started = []  # agent process groups this call starts: dropped from state once the call returns
-        o = agents.Opts(str(wt), agents.WRITE_TOOLS, cap, int(os.environ.get("FLOW_TIMEOUT", "600")), on_group=lambda g: _track_group(ctx, ev, g, started))
+        o = agents.Opts(str(wt), agents.WRITE_TOOLS, cap, int(os.environ.get("FLOW_TIMEOUT", "600")), budget_exhausted=ctx.budget_exhausted, on_group=lambda g: _track_group(ctx, ev, g, started))
         res, cost, tok = agents.call(ctx.code_chain, prompt, o, ev["api"])
         with ctx.slock:
             ev["agent_pgids"] = [g for g in ev.get("agent_pgids", []) if g not in started]
@@ -879,28 +912,61 @@ def _launchable(ctx, running_files):
     return out, skip
 
 
+def _await_manual(pid, d, state):
+    state.pop("approved_patch", None)
+    state.pop("plan_hash", None)
+    state.update(status="awaiting_approval")
+    _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
+    _mirror(pid, status="awaiting_approval")
+    return state["status"]
+
+
 def run(pid):
     _nomode()
     d, plan, state = load(pid)
-    if state.get("plan_hash") and _hash(plan, state.get("dirty_approved", [])) != state["plan_hash"]:  # approval froze this plan: an edited plan.json must not run (or resume)
-        state.update(status="failed", error="plan.json changed after approval: not running it. Re-plan and approve again", finished=engine.now())
-        _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
-        raise PlanError(state["error"])
     lock = engine.try_lock(d / "run.lock")
     if not lock:
         return "already running"
+    d, plan, state = load(pid)
+    if state.get("plan_hash") and _approval_hash(plan, state, state.get("dirty_approved", [])) != state["plan_hash"]:  # approval froze this plan: an edited plan.json must not run (or resume)
+        if state.get("approved_patch"):
+            with lock:
+                return _await_manual(pid, d, state)
+        state.update(status="failed", error="plan.json changed after approval: not running it. Re-plan and approve again", finished=engine.now())
+        _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
+        lock.close()
+        raise PlanError(state["error"])
     if state["status"] not in ("approved", "running"):
+        lock.close()
         raise PlanError(f"plan is {state['status']}")
     try:
         _kill_orphans(d, state)  # under the lock: groups a dead runner left behind are not ours to keep
         ctx = Ctx(pid, d, plan, state)
+        patch = state.get("approved_patch")
+        start = plan["base"]
+        if patch:
+            if patch_approval.inspect(plan, patch["commit"]) != patch:
+                with lock:
+                    return _await_manual(pid, d, state)
+            start = patch["commit"]
         ctx.plan_wt.parent.mkdir(exist_ok=True)
         if not ctx.plan_wt.exists():
             git(ctx.repo, "worktree", "prune", check=False)
             if git(ctx.repo, "rev-parse", "--verify", "-q", f"refs/heads/{ctx.branch}", check=False).returncode == 0:
                 git(ctx.repo, "worktree", "add", "-q", str(ctx.plan_wt), ctx.branch)  # `clean` keeps flow/<pid>: a retry continues on it
             else:
-                git(ctx.repo, "worktree", "add", "-q", "-b", ctx.branch, str(ctx.plan_wt), plan["base"])
+                git(ctx.repo, "worktree", "add", "-q", "-b", ctx.branch, str(ctx.plan_wt), start)
+        if patch:
+            if git(ctx.plan_wt, "rev-parse", "HEAD").stdout.strip() != start or git(ctx.plan_wt, "status", "--porcelain").stdout:
+                raise PlanError("candidate worktree differs from approved patch")
+            for step in plan["steps"]:
+                ev = state["steps"][step["id"]]
+                check = accept(step, str(ctx.plan_wt))
+                ev.update(status="done" if check["ok"] else "failed", commit=start,
+                          summary="Supplied by the verified candidate commit",
+                          attempts=[{"n": 1, "gates": "candidate diff verified", "acceptance": check}])
+                if not check["ok"]:
+                    ev["error"] = "candidate failed step acceptance"
         for sid, ev in state["steps"].items():  # resume: a step caught mid-run by a crash starts over
             if ev["status"] in ("running", "queued"):  # queued = picked, killed before its first save: _launchable only takes pending
                 _cleanup(ctx, sid)
@@ -1031,7 +1097,7 @@ def scout_pass(ctx):
         return {"status": "not_run", "error": TOKEN_SPENT}
     wt, base = str(ctx.plan_wt), ctx.plan["base"]
     changed = git(wt, "diff", "--name-only", f"{base}..HEAD").stdout.splitlines()
-    res, cost, tok = agents.call(ctx.explorer_chain, method.scout_prompt(ctx.plan["goal"], (ctx.plan.get("analysis") or {}).get("spec", ""), changed), agents.Opts(wt, agents.READ_TOOLS, cap, 300), [])
+    res, cost, tok = agents.call(ctx.explorer_chain, method.scout_prompt(ctx.plan["goal"], (ctx.plan.get("analysis") or {}).get("spec", ""), changed), agents.Opts(wt, agents.READ_TOOLS, cap, 300, budget_exhausted=ctx.budget_exhausted), [])
     ctx.add_cost(cost, tok, role="scout", backend=res.backend)
     if not res.ok:
         return {"status": "not_run", "error": redact(res.error)[:200]}
@@ -1076,7 +1142,7 @@ def review_pass(ctx):
     diff = method.cap_diff(redact_shapes(git(wt, "diff", f"{base}..HEAD").stdout), int(os.environ.get("FLOW_REVIEW_BYTES", "30000")))
     try:
         data = _json_call(ctx, ctx.chain, method.review_prompt(ctx.plan["goal"], (ctx.plan.get("analysis") or {}).get("spec", ""), changed, diff, _facts(ctx)),
-                          agents.Opts(wt, agents.READ_TOOLS, cap, 300, prompt_only=True, token_cap=ctx.token_cap()), "review")
+                          agents.Opts(wt, agents.READ_TOOLS, cap, 300, budget_exhausted=ctx.budget_exhausted, prompt_only=True, token_cap=ctx.token_cap()), "review")
         return method.parse_review(data, set(changed))
     except PlanError as e:
         return {"status": "not_run", "error": f"review reply unusable: {e}"[:500]}
@@ -1127,7 +1193,7 @@ def run_claims(ctx):
         llm = {"status": "not_run", "error": "plan budget used up"}
     else:
         llm = claims_llm.review(ctx.chain, claims.analysis_text(analysis), _claims_text(ctx), mc["rows"], cap,
-                                lambda chain, p, c: agents.call(chain, p, agents.Opts(wt, agents.READ_TOOLS, c, 300), []), wt=wt)
+                                lambda chain, p, c: agents.call(chain, p, agents.Opts(wt, agents.READ_TOOLS, c, 300, budget_exhausted=ctx.budget_exhausted), []), wt=wt)
         ctx.add_cost(llm.get("cost", 0), llm.get("tokens") or {})
     return {"status": "ok", "machine": mc, "llm": llm, "blockers": mc["blockers"]}
 
@@ -1169,7 +1235,7 @@ def ship_pass(ctx):
                 return {"status": "not_run", "error": TOKEN_SPENT}
             try:  # the three personas run at once: each gets a third of what is left, so they cannot together overshoot it
                 data = _json_call(ctx, ctx.chain, method.persona_prompt(name, ctx.plan["goal"], spec, changed, diff, facts),
-                                  agents.Opts(wt, agents.READ_TOOLS, cap, 300, prompt_only=True, token_cap=ctx.token_cap(parts=len(method.PERSONAS))), f"ship:{name}")
+                                  agents.Opts(wt, agents.READ_TOOLS, cap, 300, budget_exhausted=ctx.budget_exhausted, prompt_only=True, token_cap=ctx.token_cap(parts=len(method.PERSONAS))), f"ship:{name}")
                 return method.parse_persona(name, data, set(changed))
             except Exception as e:  # one persona failing must not hide the others
                 return {"status": "not_run", "error": f"{type(e).__name__}: {e}"[:500]}

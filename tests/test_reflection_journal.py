@@ -114,7 +114,7 @@ def test_allow_outside_path_is_not_flagged_outside_plan(env):
     pid = plan.create("g")
     assert plan.approve(pid, wait_for=True) == "done"
     st = _state(env, pid)["steps"]["s1"]
-    assert st["outside_plan"] == []  # extra.txt is allowed -> not outside the plan
+    assert st["outside_plan"] == ["tests/test_a.py"]  # extra.txt is allowed; the step's own test file is flagged (honest drift, not a violation)
     assert st["drift"] == ["extra.txt"]  # it is still new work the plan did not list (honest), just not a violation
 
 

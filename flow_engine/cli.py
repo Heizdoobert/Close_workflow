@@ -12,12 +12,14 @@ from flow_engine.resp import RedisError
 USAGE = ('usage: flow-task "<task message>"      store a task (with FLOW_EXEC=1 also run it)\n'
          '       flow-task enqueue "<message>" [--model <your model id>] [--confirm]   store + queue for the listener, prints the id\n'
          "       flow-task status <id> | listen | gate [dir] | doctor | exec <id> <message>\n"
-         '       flow-task plan "<goal>" [--model <your model id>] [--brief FILE --confirmed]   draft a plan (nothing runs until approve)\n'
+         '       flow-task plan "<goal>" [--model <your model id>] [--brief FILE --confirmed] [--candidate COMMIT_SHA]   draft a plan (nothing runs until approve)\n'
          '       flow-task selftest [--model ID] [--keep]   run the whole plan flow once in a throwaway repo (real agents, about 0.03 USD) and print OK/FAIL per check\n'
          '       flow-task interview "<goal>" [--model ID]   ask what you really want (one question at a time), then draft the plan from the confirmed brief\n'
          '       flow-task interview-step "<goal>" [--qa FILE] [--model ID]   one interview round as JSON, for agents without a terminal\n'
          "       flow-task where [<plan>]   where a plan stands and the next action (default: newest plan of this repo)\n"
          "       flow-task show <plan> | approve <plan> [--wait] [--allow-dirty] [--confirm] | retry <plan> | reject <plan> | report <plan> | run <plan> | plans\n"
+         "       flow-task triage [--apply]   classify failed tasks and optionally requeue eligible tasks\n"
+         "       flow-task cleanup [--older-than DAYS] [--apply]   archive old logs and plans\n"
          "       flow-task recover   resume plans whose runner died (no listener needed) and kill their orphan agent groups\n"
          "       flow-task clean [--older-than DAYS] [--result-branches]   remove finished plans' worktrees and flowstep/* branches (never a running plan)\n"
          '       flow-task bench run | compare | analyze | change   harness: run the bench tasks, diff runs, group failures, record a change\n'
@@ -25,7 +27,7 @@ USAGE = ('usage: flow-task "<task message>"      store a task (with FLOW_EXEC=1 
          '       flow-task route "<task description>"   analyze and recommend model routing (prints shell exports)')
 
 
-VALUE_FLAGS = ("--model", "--brief", "--qa")
+VALUE_FLAGS = ("--model", "--brief", "--qa", "--candidate")
 BOOL_FLAGS = ("--confirmed", "--confirm", "--wait", "--allow-dirty")
 
 
@@ -130,7 +132,12 @@ def main(argv=None):
             if _opt(rest, "--brief"):
                 brief = json.loads(open(_opt(rest, "--brief"), encoding="utf-8").read())
                 brief["confirmed"] = "--confirmed" in rest  # only the user's yes may set this
+            candidate = _opt(rest, "--candidate")
+            if "--candidate" in rest and not candidate:
+                raise plan.PlanError("--candidate needs a full commit SHA")
             pid = plan.create(goal, model, brief)
+            if candidate:
+                print(plan.approve(pid, candidate=candidate))
             print(plan.show(pid))
             return 0
         if cmd == "selftest" and all(r.startswith("--") or rest[i - 1] == "--model" for i, r in enumerate(rest)):
@@ -179,6 +186,24 @@ def main(argv=None):
                     raise plan.PlanError("usage: flow-task clean [--older-than DAYS] [--result-branches]")
             done = plan.clean(older, "--result-branches" in rest)
             print("\n".join(done) if done else "nothing to clean")
+            return 0
+        if cmd == "triage":
+            from flow_engine import triage
+            rows = triage.scan()
+            print(triage.report(rows))
+            if "--apply" in rest:
+                counts = triage.apply(rows)
+                print(f"applied: requeued={counts['requeued']} dead_letter={counts['dead_letter']} report-only={counts['reported']}")
+            return 0
+        if cmd == "cleanup":
+            from flow_engine import cleanup
+            older = cleanup.PLAN_AGE_DAYS
+            if "--older-than" in rest:
+                try:
+                    older = float(rest[rest.index("--older-than") + 1])
+                except (IndexError, ValueError):
+                    raise plan.PlanError("usage: flow-task cleanup [--older-than DAYS] [--apply]")
+            print("\n".join(cleanup.run(apply="--apply" in rest, plan_age_days=older)))
             return 0
         if cmd == "recover":
             lines = plan.recover()
