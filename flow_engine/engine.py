@@ -333,6 +333,7 @@ def _process(path, redis_):
                 with intake.transaction(ROOT) as db:
                     db.execute("UPDATE delivery SET outcome=? WHERE namespace=? AND source=?",
                                (outcome, user(), source))
+                LOGS.mkdir(parents=True, exist_ok=True)
                 (LOGS / f"{path.stem}_{stamp}.log").write_text(json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
                 print(f"{outcome} task {tid} ({rec['attempts']} attempt(s), ${rec['cost_usd']})", flush=True)
             elif outcome == "running":
