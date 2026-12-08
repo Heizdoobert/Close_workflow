@@ -400,8 +400,9 @@ def _process(path, redis_):
     if message:
         tid = None
         # BR-5: same-repo tasks serialise on one OS lock; the file stays queued while held.
-        rl = _repo_lock(os.environ.get("FLOW_WORKDIR") or str(ROOT))
-        if rl is None and (Path(os.environ.get("FLOW_WORKDIR") or ROOT) / ".git").exists():
+        wd = Path(os.environ.get("FLOW_WORKDIR") or ROOT)
+        rl = _repo_lock(wd)
+        if rl is None and (wd / ".git").exists():
             return
         try:
             tid, source, outcome = _receive(path, message, redis_)
@@ -488,3 +489,6 @@ def _try_snapshot(backup):
             backup.prune()  # keep ~1 month of snapshots (owner decision 08/12)
     except Exception as e:  # a backup failure must never stop the listener
         log(json.dumps({"ts": now(), "event": "backup_failed", "error": str(e)[:200]}, ensure_ascii=False))
+        if "backup_unavailable" not in _WARNED:  # EVAL #4: a missing backup root is a config fact,
+            _WARNED.add("backup_unavailable")     # not a per-task error: warn once, then stay quiet
+            print(f"backup unavailable ({str(e)[:80]}): set FLOW_BACKUP_DIR or mount the second drive", flush=True)
