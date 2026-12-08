@@ -98,7 +98,7 @@ def _json_handler(entry):
     if m == "initialize":
         return _Resp(200, {"Content-Type": "application/json", "Mcp-Session-Id": "sess-1"},
                      json.dumps({"jsonrpc": "2.0", "id": entry["payload"]["id"],
-                                 "result": {"protocolVersion": "2025-03-26"}}).encode())
+                                 "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}}}).encode())
     if m == "notifications/initialized":
         return _Resp(202, {"Content-Type": "application/json"}, b"")
     if m == "tools/call":
@@ -110,26 +110,62 @@ def _json_handler(entry):
 
 # -- Scenario 2: SSE stream parsing --------------------------------------------------------------------------------
 
-def test_sse_stream_is_parsed_to_the_last_json_payload(monkeypatch):
+def test_sse_stream_selects_matching_multiline_response(monkeypatch):
     _enable_mcp(monkeypatch)
+    cli = _fake_cli(monkeypatch)
 
     def handler(entry, _c):
         m = entry["payload"]["method"]
-        if m in ("initialize", "notifications/initialized"):
-            return _Resp(200, {"Content-Type": "application/json"}, b"")
+        if m == "initialize":
+            return _Resp(200, {"Content-Type": "text/event-stream"},
+                         b"data: " + _json_handler(entry).read() + b"\n\n")
+        if m == "notifications/initialized":
+            return _json_handler(entry)
         sse = (
             "event: message\n"
             "data: \n\n"
-            f'data: {{"jsonrpc":"2.0","id":{entry["payload"]["id"]},'
-            f'"result":{{"content":[{{"type":"text","text":{json.dumps(json.dumps(SEARCH_RESULTS))}}}]}}}}\n\n'
+            f'data: {{"jsonrpc":"2.0","id":{entry["payload"]["id"]},\r\n'
+            f'data: "result":{{"content":[{{"type":"text","text":{json.dumps(json.dumps(SEARCH_RESULTS))}}}]}}}}\r\n\r\n'
+            'data: {"jsonrpc":"2.0","id":999,"result":{"content":[]}}\n\n'
+            'data: {"jsonrpc":"2.0","method":"notifications/message"}\n\n'
             "data: [DONE]\n\n"
         )
         return _Resp(200, {"Content-Type": "text/event-stream"}, sse.encode())
 
     _install(monkeypatch, handler)
     out = bridge.recall("sSE style gateway")
+    assert cli == []
     assert "insight about local work in this repo" in out
     assert "/home/other" not in out
+
+
+@pytest.mark.parametrize("body", [
+    b"", b'{"jsonrpc":"2.0","id":999,"result":{"content":[]}}',
+    b'{"jsonrpc":"2.0","id":2}', b'{"jsonrpc":"2.0","id":2,"result":{}}',
+    b'{"jsonrpc":"2.0","id":2,"result":{"content":[],"isError":"false"}}',
+    None,
+])
+def test_unconfirmed_write_never_replays_via_cli(monkeypatch, body):
+    _enable_mcp(monkeypatch)
+    cli = _fake_cli(monkeypatch)
+
+    def handler(entry, _calls):
+        if entry["payload"]["method"] != "tools/call":
+            return _json_handler(entry)
+        if body is None:
+            raise TimeoutError()
+        correlated = body.replace(b'"id":2', f'"id":{entry["payload"]["id"]}'.encode())
+        return _Resp(200, {"Content-Type": "application/json"}, correlated)
+
+    calls = _install(monkeypatch, handler)
+    bridge.record_recipe("test", "recipe")
+    bridge.learn("task", "message", "result")
+    assert len(_methods(calls, "tools/call")) == 2
+    assert cli == []
+
+    # The same unconfirmed outcome must trigger fallback for a read.
+    bridge.get_recipe("test")
+    assert len(cli) == 1
 
 
 # -- Scenario 3: session expiry (404) → re-handshake + retry -------------------------------------------------------
@@ -151,8 +187,7 @@ def test_expired_session_is_rehandshaked_and_retried(monkeypatch):
         if m == "initialize":
             sid = "sess-1" if state["toolcalls"] == 0 else "sess-2"
             return _Resp(200, {"Content-Type": "application/json", "Mcp-Session-Id": sid},
-                         json.dumps({"jsonrpc": "2.0", "id": entry["payload"]["id"],
-                                     "result": {"protocolVersion": "2025-03-26"}}).encode())
+                         _json_handler(entry).read())
         return _Resp(202, {"Content-Type": "application/json"}, b"")
 
     cli = _fake_cli(monkeypatch, stdout="")
@@ -181,6 +216,31 @@ def test_401_falls_back_to_cli_without_raising(monkeypatch):
     assert "insight about local work in this repo" in out  # served by the CLI fallback
     assert cli and cli[0][0][:2] == ("memory", "search")
     assert len(calls) == 1  # one attempt (the initialize) then fallback — no retry storm
+
+
+@pytest.mark.parametrize("override", [
+    {"error": {"code": -32602}},
+    {"id": 99},
+    {"id": True},
+    {"result": None},
+    {"result": {"protocolVersion": "unsupported", "capabilities": {"tools": {}}}},
+    {"result": {"protocolVersion": "2025-03-26", "capabilities": {}}},
+])
+def test_invalid_initialize_falls_back_before_notification(monkeypatch, override):
+    _enable_mcp(monkeypatch)
+
+    def handler(entry, _calls):
+        reply = json.loads(_json_handler(entry).read())
+        if "error" in override:
+            del reply["result"]
+        reply.update(override)
+        return _Resp(200, {"Mcp-Session-Id": "invalid-session"}, json.dumps(reply).encode())
+
+    calls = _install(monkeypatch, handler)
+    cli = _fake_cli(monkeypatch, stdout=json.dumps(SEARCH_RESULTS))
+    assert "insight about local work" in bridge.recall("retry via cli")
+    assert cli and [c["payload"]["method"] for c in calls] == ["initialize"]
+    assert not bridge._MCP_SESSION["ready"] and bridge._MCP_SESSION["id"] is None
 
 
 def test_url_error_falls_back_to_cli_without_raising(monkeypatch):
@@ -251,7 +311,7 @@ def test_all_four_functions_send_mcp_schema_arguments(monkeypatch):
     def handler(entry, _c):
         m = entry["payload"]["method"]
         if m in ("initialize", "notifications/initialized"):
-            return _Resp(200, {"Content-Type": "application/json"}, b"")
+            return _json_handler(entry)
         if m == "tools/call":
             tool = entry["payload"]["params"]["name"]
             if tool == "agent_memory_search":
