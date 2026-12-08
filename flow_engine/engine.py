@@ -436,6 +436,7 @@ def listen(poll=2.0):
             # ponytail: tasks run one at a time; add a worker pool if queue depth matters
             intake.publish(ROOT, INCOMING, user())
             plan.resume_stale()  # a plan runner that died mid-run is restarted here
+            plan.auto_revise_awaiting()  # SRS v3.0: 5 min without approval -> auto-draft, owner picks old or new
             for p in sorted(INCOMING.glob("*.txt"), key=lambda p: p.stat().st_mtime):
                 if time.time() - p.stat().st_mtime > 1:  # still being written otherwise
                     _process(p, r)

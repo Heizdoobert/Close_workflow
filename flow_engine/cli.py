@@ -191,7 +191,10 @@ def main(argv=None):
             return 0
         if cmd == "expire" and not rest:
             expired = plan.expire_stale_awaiting()
-            print("\n".join(expired) if expired else "nothing expired")
+            revised = plan.auto_revise_awaiting()
+            for old, new in revised:
+                print(f"auto-revised: {old} -> {new} (owner choice: reopen {old} keeps its hash, or approve {new})")
+            print("\n".join(expired) if expired else ("nothing expired" if not revised else ""))
             return 0
         if cmd == "budget" and rest:
             tid = rest[0] if rest and not rest[0].startswith("-") else ""

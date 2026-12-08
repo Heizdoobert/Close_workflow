@@ -269,6 +269,7 @@ def load(pid):
                 state.update(task_id=tid, revision=revision, review_hash=digest)
                 if intake.plan_head(db, namespace, tid)[0] != pid:
                     state["status"] = "superseded"
+                    state["superseded_by_head"] = True
             elif state.get("task_id") or proposal.get("task_id"):
                 raise PlanError(f"plan {pid} was not published")
     return d, proposal, state
@@ -329,8 +330,10 @@ def _publish_version(task_id, pid, digest, previous):
             with lock:
                 if json.loads((folder / "state.json").read_text(encoding="utf-8"))["status"] != "awaiting_approval":
                     raise PlanError("only a plan awaiting approval can be replaced")
-        db.execute("INSERT INTO plan_version VALUES (?, ?, ?, ?, ?)",
+        db.execute("INSERT INTO plan_version VALUES (?, ?, ?, ?, ?, 1)",
                    (*key, previous[1] + 1 if previous else 1, pid, digest))
+        db.execute("UPDATE plan_version SET head=0 WHERE namespace=? AND task_id=? AND plan_id<>?",
+                   (*key, pid))
 
 
 def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None):
@@ -564,17 +567,75 @@ def cancel(pid):
 
 
 def reopen(pid):
-    """Reopen a done plan (SRS §3.2): back to approved, the runner re-runs integration and SHIP on the kept flow/<pid> branch."""
+    """Reopen a done plan (SRS §3.2): back to approved, the runner re-runs integration and SHIP on the kept flow/<pid> branch.
+    SRS v3.0: an auto-revised (superseded) or expired awaiting plan can also be reopened — the owner's
+    "open the old plan" choice; its review hash is kept, so the approve command is unchanged."""
     d, plan, state = load(pid)
-    if state["status"] != "done":
-        raise PlanError(f"plan is {state['status']}; only a done plan can be reopened")
+    if state["status"] not in ("done", "superseded", "expired"):
+        raise PlanError(f"plan is {state['status']}; only a done, superseded or expired plan can be reopened")
     state.update(status="approved", reopened=engine.now(), resumes=0)
     for k in ("finished", "error"):
         state.pop(k, None)
     _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
+    if state.get("task_id"):  # the owner chose "open the old plan": it becomes the head again
+        with intake.transaction(engine.ROOT) as db:
+            intake.set_head(db, engine.user(), state["task_id"], pid)
     _mirror(pid, status="approved")
     auditlog.audit("plan.reopen", pid, result="approved")
     spawn(pid)
+
+
+def auto_revise_awaiting(seconds=None, max_per_task=2):
+    """SRS v3.0: an awaiting_approval plan nobody touches for `seconds` gets an auto-revised
+    draft (owner decision 08/12: "after 5 mins is auto draft it and tell user that plan draft
+    want open or create new"). The old plan is marked superseded; the owner then decides:
+    reopen the old plan (keeps its hash) or approve the new head. A task whose auto-revision
+    count reaches max_per_task is left for the owner instead of looping drafts forever."""
+    seconds = float(os.environ.get("FLOW_PLAN_AUTO_REVISE_SECS", seconds if seconds is not None else 300))
+    if seconds <= 0:
+        return []
+    out = []
+    pd = plans_dir()
+    if not pd.is_dir():
+        return out
+    for d in sorted(pd.iterdir()):
+        sf = d / "state.json"
+        if not sf.is_file():
+            continue
+        try:
+            state = json.loads(sf.read_text(encoding="utf-8"))
+            if state.get("task_id"):
+                state = load(d.name)[2]
+        except (OSError, ValueError, PlanError):
+            continue
+        if state.get("status") != "awaiting_approval":
+            continue
+        age = time.time() - sf.stat().st_mtime
+        if age < seconds:
+            continue
+        tid = state.get("task_id")
+        if tid:
+            with intake.transaction(engine.ROOT) as db:
+                if _auto_revision_count(db, engine.user(), tid) >= max_per_task:
+                    continue  # revision budget spent: leave it for the owner
+                db.execute("INSERT INTO approval VALUES (?, ?, 'plan_auto_revise', ?, NULL, '', NULL, '', ?)",
+                           (engine.user(), f"{time.time_ns()}-rev", tid, engine.now()))
+        try:
+            old = state.get("id") or d.name
+            new_pid = create(state.get("goal", ""), state.get("parent_model") or None, None, task_id=tid)
+            state.update(status="superseded", error=f"auto-revised after {age:.0f}s of no approval (FLOW_PLAN_AUTO_REVISE_SECS)", finished=engine.now())
+            _atomic(sf, json.dumps(state, indent=2, ensure_ascii=False))
+            _mirror(old, status="superseded")
+            auditlog.audit("plan.auto_revise", old, result=f"revised to {new_pid}")
+            out.append((old, new_pid))
+        except (PlanError, OSError, ValueError) as e:
+            auditlog.audit("plan.auto_revise_failed", d.name, result=str(e)[:200])
+    return out
+
+
+def _auto_revision_count(db, namespace, tid):
+    return db.execute("SELECT COUNT(*) FROM approval WHERE namespace=? AND task_id=? AND kind='plan_auto_revise'",
+                      (namespace, tid)).fetchone()[0]
 
 
 def expire_stale_awaiting(days=None):

@@ -16,34 +16,47 @@ def transaction(root):
     with closing(sqlite3.connect(root / "intake.sqlite3", timeout=10)) as db, db:
         db.execute("PRAGMA busy_timeout=10000")
         db.execute("BEGIN IMMEDIATE")
-        db.execute("""CREATE TABLE IF NOT EXISTS task (
-            namespace TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL,
-            pending INTEGER NOT NULL, PRIMARY KEY(namespace, id))""")
-        db.execute("CREATE INDEX IF NOT EXISTS pending_task ON task(namespace, id) WHERE pending=1")
-        db.execute("""CREATE TABLE IF NOT EXISTS delivery (
-            namespace TEXT NOT NULL, source TEXT NOT NULL, task_id TEXT NOT NULL,
-            outcome TEXT NOT NULL, PRIMARY KEY(namespace, source))""")
-        db.execute("""CREATE TABLE IF NOT EXISTS task_status (
-            namespace TEXT NOT NULL, id TEXT NOT NULL, fields TEXT NOT NULL,
-            source TEXT NOT NULL, PRIMARY KEY(namespace, id))""")
-        db.execute("""CREATE TABLE IF NOT EXISTS plan_version (
-            namespace TEXT NOT NULL, task_id TEXT NOT NULL, revision INTEGER NOT NULL,
-            plan_id TEXT NOT NULL UNIQUE, review_hash TEXT NOT NULL,
-            PRIMARY KEY(namespace, task_id, revision))""")
-        # SRS v3.0 DATABASE_DESIGN: BR-4 budget pool and the approval ledger (reason mandatory).
-        db.execute("""CREATE TABLE IF NOT EXISTS cost_entry (
-            namespace TEXT NOT NULL, call_id TEXT NOT NULL, task_id TEXT NOT NULL,
-            backend TEXT NOT NULL, reserved_usd REAL NOT NULL, charged_usd REAL NOT NULL,
-            state TEXT NOT NULL, ts TEXT NOT NULL,
-            PRIMARY KEY(namespace, call_id))""")
-        db.execute("CREATE INDEX IF NOT EXISTS cost_task ON cost_entry(namespace, task_id)")
-        db.execute("""CREATE TABLE IF NOT EXISTS approval (
-            namespace TEXT NOT NULL, approval_id TEXT NOT NULL UNIQUE,
-            kind TEXT NOT NULL, task_id TEXT NOT NULL, plan_id TEXT,
-            reason TEXT NOT NULL, amount_usd REAL, actor TEXT NOT NULL, ts TEXT NOT NULL,
-            PRIMARY KEY(namespace, approval_id))""")
-        db.execute("CREATE INDEX IF NOT EXISTS approval_task ON approval(namespace, task_id)")
+        db.executescript(_SCHEMA)
+        _migrate(db)
         yield db
+
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS task (
+    namespace TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL,
+    pending INTEGER NOT NULL, PRIMARY KEY(namespace, id));
+CREATE INDEX IF NOT EXISTS pending_task ON task(namespace, id) WHERE pending=1;
+CREATE TABLE IF NOT EXISTS delivery (
+    namespace TEXT NOT NULL, source TEXT NOT NULL, task_id TEXT NOT NULL,
+    outcome TEXT NOT NULL, PRIMARY KEY(namespace, source));
+CREATE TABLE IF NOT EXISTS task_status (
+    namespace TEXT NOT NULL, id TEXT NOT NULL, fields TEXT NOT NULL,
+    source TEXT NOT NULL, PRIMARY KEY(namespace, id));
+CREATE TABLE IF NOT EXISTS plan_version (
+    namespace TEXT NOT NULL, task_id TEXT NOT NULL, revision INTEGER NOT NULL,
+    plan_id TEXT NOT NULL UNIQUE, review_hash TEXT NOT NULL,
+    head INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY(namespace, task_id, revision));
+CREATE TABLE IF NOT EXISTS cost_entry (
+    namespace TEXT NOT NULL, call_id TEXT NOT NULL, task_id TEXT NOT NULL,
+    backend TEXT NOT NULL, reserved_usd REAL NOT NULL, charged_usd REAL NOT NULL,
+    state TEXT NOT NULL, ts TEXT NOT NULL,
+    PRIMARY KEY(namespace, call_id));
+CREATE INDEX IF NOT EXISTS cost_task ON cost_entry(namespace, task_id);
+CREATE TABLE IF NOT EXISTS approval (
+    namespace TEXT NOT NULL, approval_id TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL, task_id TEXT NOT NULL, plan_id TEXT,
+    reason TEXT NOT NULL, amount_usd REAL, actor TEXT NOT NULL, ts TEXT NOT NULL,
+    PRIMARY KEY(namespace, approval_id));
+CREATE INDEX IF NOT EXISTS approval_task ON approval(namespace, task_id);
+"""
+
+
+def _migrate(db):
+    """Add columns that CREATE TABLE IF NOT EXISTS cannot add to a pre-existing table."""
+    cols = {r[1] for r in db.execute("PRAGMA table_info(plan_version)")}
+    if "head" not in cols:
+        db.execute("ALTER TABLE plan_version ADD COLUMN head INTEGER NOT NULL DEFAULT 1")
 
 
 def store(db, namespace, payload, pending=False):
@@ -118,8 +131,19 @@ def import_log(root, namespace, path):
 
 def plan_head(db, namespace, tid):
     return db.execute("SELECT plan_id, revision, review_hash FROM plan_version "
-                      "WHERE namespace=? AND task_id=? ORDER BY revision DESC LIMIT 1",
+                      "WHERE namespace=? AND task_id=? AND head=1 ORDER BY revision DESC LIMIT 1",
                       (namespace, tid)).fetchone()
+
+
+def set_head(db, namespace, tid, plan_id):
+    """Make one published version the head (owner reopened an older plan): SRS v3.0."""
+    row = db.execute("SELECT revision FROM plan_version WHERE namespace=? AND task_id=? AND plan_id=?",
+                     (namespace, tid, plan_id)).fetchone()
+    if not row:
+        raise ValueError(f"plan {plan_id} is not published for task {tid}")
+    db.execute("UPDATE plan_version SET head=0 WHERE namespace=? AND task_id=?", (namespace, tid))
+    db.execute("UPDATE plan_version SET head=1 WHERE namespace=? AND task_id=? AND plan_id=?",
+               (namespace, tid, plan_id))
 
 
 # --- BR-4 budget pool (SRS v3.0 §4): per-task cap across every plan, retry and resume ---
