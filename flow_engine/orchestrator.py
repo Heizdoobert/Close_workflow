@@ -7,45 +7,14 @@ so the main .env / config.toml are never modified.
 
 from __future__ import annotations
 import os
+import shlex
 from dataclasses import dataclass
 from typing import Literal
 
-# ─── Routing Table (hard-coded per user specification) ───
-# Task Type -> Model Mapping
-ROUTING_TABLE: dict[str, str] = {
-    "planning": "nvidia/nemotron-3-ultra-550b-a55b",
-    "agent_coordination": "nvidia/nemotron-3-ultra-550b-a55b",
-    "hard_audits": "nvidia/nemotron-3-ultra-550b-a55b",
-    "coding": "z-ai/glm-5.3-flash",
-    "worker_agent": "z-ai/glm-5.3-flash",
-    "explanation": "mistralai/mistral-large-4-1t-a52b",
-    "learning": "mistralai/mistral-large-4-1t-a52b",
-    "long_form_writing": "mistralai/mistral-large-4-1t-a52b",
-    "vision": "nvidia/nemotron-3.5-super-vl-120b-a12b",
-    "diagram_reading": "nvidia/nemotron-3.5-super-vl-120b-a12b",
-    "ui_reading": "nvidia/nemotron-3.5-super-vl-120b-a12b",
-    "math": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-    "logic": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-    "step_by_step_debugging": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-    "chores": "nvidia/nemotron-3.5-lightning-30b-a3b",
-    "file_scans": "nvidia/nemotron-3.5-lightning-30b-a3b",
-    "log_reading": "nvidia/nemotron-3.5-lightning-30b-a3b",
-    "summaries": "nvidia/nemotron-3.5-lightning-30b-a3b",
-    "test_running": "nvidia/nemotron-3.5-lightning-30b-a3b",
-    "image_long_text": "minimaxai/minimax-m3.1-flash",
-}
+from flow_engine.backend_config import DEFAULTS, backend_setting
 
-# Model strengths / latency reference (informational)
-MODEL_INFO: dict[str, dict] = {
-    "nvidia/nemotron-3-ultra-550b-a55b": {"latency_s": 0.7, "strength": "largest, best for planning/audits"},
-    "z-ai/glm-5.3-flash": {"latency_s": 0.6, "strength": "fast, strong tool calling & coding"},
-    "mistralai/mistral-large-4-1t-a52b": {"latency_s": None, "strength": "coherent expression, broad knowledge"},
-    "nvidia/nemotron-3.5-super-vl-120b-a12b": {"latency_s": 0.4, "strength": "fastest vision"},
-    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": {"latency_s": None, "strength": "step-by-step reasoning"},
-    "nvidia/nemotron-3.5-lightning-30b-a3b": {"latency_s": None, "strength": "cheap & fast, simple tasks"},
-    "nvidia/nemotron-3.5-bolt-e4b": {"latency_s": None, "strength": "cheap & fast alternative"},
-    "minimaxai/minimax-m3.1-flash": {"latency_s": 6.8, "strength": "vision + long text, slow"},
-}
+ROUTING_TABLE = DEFAULTS["routes"]
+MODEL_INFO = DEFAULTS["model_info"]
 
 # ─── Role → Task Type groups (maps FLOW engine roles to our routing) ───
 ROLE_TASK_MAP: dict[str, list[str]] = {
@@ -120,7 +89,7 @@ def route_task(user_request: str) -> list[RoutingDecision]:
 
     decisions = []
     for tt in task_types:
-        model = ROUTING_TABLE.get(tt)
+        model = os.environ.get(f"FLOW_ROUTE_{tt.upper()}") or ROUTING_TABLE.get(tt)
         if not model:
             continue
 
@@ -133,7 +102,7 @@ def route_task(user_request: str) -> list[RoutingDecision]:
             task_type=tt,
             model=model,
             role=role,
-            reasoning=f"Task classified as '{tt}' → routed to {model} ({MODEL_INFO[model]['strength']})",
+            reasoning=f"Task classified as '{tt}' → routed to {model} ({MODEL_INFO.get(model, {}).get('strength', 'configured route')})",
             latency_s=latency,
         ))
 
@@ -160,6 +129,11 @@ def apply_routing_to_env(decisions: list[RoutingDecision]) -> dict[str, str]:
     """Generate shell export commands to apply routing via session-only env vars.
     Does NOT modify .env or config.toml — only returns exports for current shell session.
     """
+    prefix = backend_setting("FLOW_ROUTE_PREFIX", "route_prefix")
+
+    def backend_spec(model):
+        return model if ":" in model.split("/", 1)[0] else prefix + model
+
     exports: dict[str, str] = {}
 
     # Group by role and build chain per role
@@ -171,7 +145,7 @@ def apply_routing_to_env(decisions: list[RoutingDecision]) -> dict[str, str]:
         # Deduplicate while preserving order
         seen = set()
         unique = [m for m in models if not (m in seen or seen.add(m))]
-        chain = ",".join(f"api:openai/{m}" for m in unique)
+        chain = ",".join(backend_spec(m) for m in unique)
 
         if role == "planner":
             exports["FLOW_DEFAULT_BACKEND"] = chain
@@ -193,7 +167,7 @@ def apply_routing_to_env(decisions: list[RoutingDecision]) -> dict[str, str]:
         if d.model not in all_models:
             all_models.append(d.model)
     if all_models:
-        exports["FLOW_BACKENDS"] = ",".join(f"api:openai/{m}" for m in all_models)
+        exports["FLOW_BACKENDS"] = ",".join(backend_spec(m) for m in all_models)
 
     return exports
 
@@ -204,7 +178,7 @@ def print_shell_exports(exports: dict[str, str]) -> str:
         return "# No exports needed"
     lines = ["# Apply in current shell session (does NOT modify .env or config.toml):"]
     for k, v in exports.items():
-        lines.append(f"export {k}={v}")
+        lines.append(f"export {k}={shlex.quote(v)}")
     lines.append("")
     lines.append("# Verify with: flow-task doctor")
     return "\n".join(lines)

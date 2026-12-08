@@ -19,5 +19,8 @@ flow-task = "flow_engine.cli:main"
 [tool.setuptools]
 packages = ["flow_engine"]
 
+[tool.setuptools.package-data]
+flow_engine = ["backend_defaults.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

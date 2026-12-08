@@ -24,7 +24,7 @@ def write(root, text):
 def test_no_file_changes_nothing(root):
     engine.load_config()
     assert not any(k in os.environ for k in KEYS)
-    assert agents.chain_from_env(None, None, "code") == []  # blank config: no backend pinned; execute() falls back to claude:haiku
+    assert agents.chain_from_env(None, None, "code") == ["claude:haiku"]  # packaged fallback for a blank config
 
 
 def test_models_reach_the_chains(root):

@@ -92,7 +92,7 @@ def latest_run():
 
 
 def chain():
-    return [b.strip() for b in os.environ.get('FLOW_BENCH_BACKENDS', 'claude:haiku').split(',') if b.strip()]
+    return [b.strip() for b in agents.backend_setting('FLOW_BENCH_BACKENDS', 'default').split(',') if b.strip()]
 
 
 def _require_sandbox():

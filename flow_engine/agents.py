@@ -24,6 +24,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from flow_engine import sandbox, secrets
+from flow_engine.backend_config import backend_setting
 
 # matched against error text only, never against a successful answer
 TRANSIENT = re.compile(
@@ -38,27 +39,17 @@ BASH_ALLOW = os.environ.get("FLOW_BASH_ALLOW", "Bash(python3:*) Bash(python:*) B
 # errors no retry can fix: fail loudly instead of looping forever
 PERMANENT = re.compile(r"\b(401|403)\b|api key|unauthori[sz]ed|forbidden|expired|invalid (model|argument)|(model|command) .{0,40}not found|unknown model|unsupported model|billing|"
                        r"OCI runtime|no such file or directory|exec failed|permission denied|docker daemon|not found in \$PATH", re.I)
-# Flexible model selection: each default below is only a backward-compatible fallback.
-# Override at runtime without a code change: FLOW_CODE_MODEL, FLOW_GENERAL_MODEL, FLOW_AGY_MODEL.
-# 2026-12-07: GPT-OSS 120B removed from the agy backend; code default is now Gemini Hydrogen XHigh.
-_DEFAULT_CODE_MODEL = "gemini-4-hydrogen-xhigh"     # hands-on work when the caller is a Gemini Flash parent -> FLOW_CODE_MODEL
-_DEFAULT_GENERAL_MODEL = "gemini-3.8-flash-low"  # planner/review/SHIP fallback when the caller is a Gemini Flash parent -> FLOW_GENERAL_MODEL
-_DEFAULT_AGY_MODEL = "gemini-4-hydrogen-xhigh"      # agy backend default when no model is given -> FLOW_AGY_MODEL
-
-
 def code_model() -> str:
-    """Model for hands-on sub-agent work (env-overridable, default Gemini Hydrogen XHigh)."""
-    return os.environ.get("FLOW_CODE_MODEL") or _DEFAULT_CODE_MODEL
+    return backend_setting("FLOW_CODE_MODEL", "code_model")
 
 
 def general_model() -> str:
-    """Fallback model for planner/review/SHIP sub-agent work (env-overridable, default gemini-3.8-flash-low)."""
-    return os.environ.get("FLOW_GENERAL_MODEL") or _DEFAULT_GENERAL_MODEL
+    return backend_setting("FLOW_GENERAL_MODEL", "general_model")
 
 
 def agy_default_model() -> str:
-    """agy backend's model when none is specified (env-overridable, default Gemini Hydrogen XHigh)."""
-    return os.environ.get("FLOW_AGY_MODEL") or _DEFAULT_AGY_MODEL
+    return backend_setting("FLOW_AGY_MODEL", "agy_model")
+
 
 # USD per million tokens (input, output) for the agy models in use. These are estimates: check them against the provider's price list.
 # Keys are regexes matched against the model id; the longest matching key wins.
@@ -487,12 +478,11 @@ def run_api(model, prompt, o):
 # --- Ollama local backend (SRS v3.0 §5): data stays on the owner's server, one slot instance-wide ---
 
 def ollama_base():
-    """OLLAMA_BASE_URL (default http://10.69.0.217:11434): the owner's local server."""
-    return (os.environ.get("OLLAMA_BASE_URL") or "http://10.69.0.217:11434").rstrip("/")
+    return backend_setting("OLLAMA_BASE_URL", "ollama_base_url").rstrip("/")
 
 
 def ollama_default_model():
-    return os.environ.get("FLOW_OLLAMA_MODEL") or "qwen4:35b-a3b"
+    return backend_setting("FLOW_OLLAMA_MODEL", "ollama_model")
 
 
 def ollama_api_key():
@@ -514,6 +504,8 @@ def run_ollama(model, prompt, o):
     import urllib.error
     import urllib.request
     model = model or ollama_default_model()
+    if not model:
+        return _fail("Set FLOW_OLLAMA_MODEL or pass ollama:<model>", "ollama", False)
     name = f"ollama:{model}"
     body = json.dumps({"model": model, "stream": False,
                        "options": {"num_ctx": int(os.environ.get("FLOW_OLLAMA_NUM_CTX", "8192"))},
@@ -543,13 +535,15 @@ def ollama_check():
     """`flow-task doctor`: is the local server up and is the model present? (data-not-leave-storage check)"""
     import urllib.error
     import urllib.request
+    want = ollama_default_model()
+    if not want:
+        return False, "Set FLOW_OLLAMA_MODEL to check model availability"
     try:
         with urllib.request.urlopen(ollama_base() + "/api/tags", timeout=5) as r:
             tags = json.loads(r.read().decode("utf-8", "replace"))
     except (urllib.error.URLError, OSError, TimeoutError, ValueError) as e:
         return False, f"ollama unreachable at {ollama_base()}: {e}"
     have = {m.get("name", "") for m in tags.get("models", [])}
-    want = ollama_default_model()
     if want not in have:
         return False, f"model {want} is not on the server (has: {', '.join(sorted(have)) or 'none'})"
     return True, f"ollama at {ollama_base()} serves {want}"
@@ -566,7 +560,7 @@ def policy_chain(parent_model, role="code"):
     m = (parent_model or "").lower()
     if os.environ.get("FLOW_POLICY", "").strip().lower() in ("off", "0", "false"):
         return []  # policy disabled: never rewrite the caller's model choice
-    if re.search(r"gemini-4-hydrogen-xhigh", m):
+    if m == backend_setting("FLOW_PINNED_PARENT", "pinned_parent").lower():
         return [f"agy:{parent_model}!"]
     if "gemini" in m and "flash" in m:
         return [f"agy:{code_model()}!"] if role in ("code", "explorer") else [f"agy:{parent_model}", f"agy:{general_model()}"]
@@ -602,7 +596,7 @@ def require_model(parent_model):
 
 
 def chain_from_env(default=None, parent_model=None, role="code"):
-    """default None = FLOW_DEFAULT_BACKEND (config.toml models.default, a comma-separated chain), else claude:haiku.
+    """default None = FLOW_DEFAULT_BACKEND (config.toml models.default, a comma-separated chain), else the packaged default.
     Per-role overrides win first: FLOW_CODE_BACKENDS (hands: map, steps), FLOW_EXPLORER_BACKENDS (scout)."""
     role_env = {"code": "FLOW_CODE_BACKENDS", "explorer": "FLOW_EXPLORER_BACKENDS"}.get(role)
     if role_env and os.environ.get(role_env):
@@ -611,7 +605,7 @@ def chain_from_env(default=None, parent_model=None, role="code"):
         return [s.strip() for s in os.environ["FLOW_BACKENDS"].split(",") if s.strip()]
     chain = policy_chain(parent_model or os.environ.get("FLOW_PARENT_MODEL"), role)
     out = []
-    for s in chain or [x.strip() for x in (default or os.environ.get("FLOW_DEFAULT_BACKEND") or "").split(",") if x.strip()]:
+    for s in chain or [x.strip() for x in (default or backend_setting("FLOW_DEFAULT_BACKEND", "default")).split(",") if x.strip()]:
         if s not in out:
             out.append(s)
     api_rung = os.environ.get(f"FLOW_POLICY_API_{role.upper()}")  # optional last rung per role; unset = no change
@@ -619,6 +613,29 @@ def chain_from_env(default=None, parent_model=None, role="code"):
     if api_rung and api_rung.strip() not in out and not pinned:
         out.append(api_rung.strip())
     return out
+
+
+_model_prompt_lock = threading.Lock()
+
+
+def _confirm_model(name, model):
+    """Return the explicit model approved for this dispatch, including same-model retries."""
+    if not model and name == "agy":
+        model = agy_default_model()
+    if not model and name == "ollama":
+        model = ollama_default_model()
+    with _model_prompt_lock:
+        if not sys.stdin or not sys.stdin.isatty() or not sys.stderr or not sys.stderr.isatty():
+            raise ValueError("Model approval requires an interactive terminal.")
+        if not model:
+            print(f"Enter model ID for {name} (blank cancels): ", end="", file=sys.stderr, flush=True)
+            model = sys.stdin.readline().strip()
+            if not model:
+                raise ValueError("Model selection cancelled.")
+        print(f"Allow {name}:{model} for this call and its retries? [y/N] ", end="", file=sys.stderr, flush=True)
+        if sys.stdin.readline().strip().lower() not in ("y", "yes"):
+            raise ValueError("Model approval declined.")
+    return model
 
 
 def call(chain, prompt, o, trace=None, sleep=time.sleep):
@@ -647,7 +664,16 @@ def call(chain, prompt, o, trace=None, sleep=time.sleep):
                 trace.append({"t": time.time(), "backend": spec, "attempt": attempt + 1, "ok": False, "transient": False,
                               "action": "token budget exhausted", "error": "plan token budget used up"})
                 return Result(False, error="plan token budget used up", backend=spec, budget=True), spent, tokens
-            res = fn(model or ("haiku" if name == "claude" else None), prompt_now, oo)
+            if attempt == 0:
+                if name == "claude" and not model:
+                    model = backend_setting("FLOW_CLAUDE_MODEL", "claude_model")
+                if os.environ.get("FLOW_CONFIRM_MODEL") == "1":
+                    try:
+                        model = _confirm_model(name, model)
+                    except (ValueError, EOFError, OSError) as exc:
+                        return Result(False, error=str(exc), backend=spec), spent, tokens
+                    spec = f"{name}:{model}"
+            res = fn(model or None, prompt_now, oo)
             spent += res.cost
             for k, v in res.tokens.items():
                 tokens[k] = tokens.get(k, 0) + v
