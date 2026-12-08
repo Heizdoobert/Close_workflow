@@ -124,10 +124,34 @@ def enqueue(message, parent_model=None, workdir=None):
 
 
 def status(tid):
-    h = redis().call("HGETALL", f"{_ns('taskstate')}{tid}") or []
-    d = dict(zip(h[::2], h[1::2]))
-    if not d:
-        d = {"status": "queued"} if redis().call("EXISTS", f"{_ns('task')}{tid}") else {"status": "unknown"}
+    key = (user(), tid)
+    with intake.transaction(ROOT) as db:
+        saved = db.execute("SELECT fields, source FROM task_status WHERE namespace=? AND id=?", key).fetchone()
+        queued = db.execute("SELECT 1 FROM task WHERE namespace=? AND id=?", key).fetchone()
+        receipt = None
+        if queued and not saved:
+            receipt = db.execute("SELECT outcome FROM delivery WHERE namespace=? AND task_id=? ORDER BY rowid DESC LIMIT 1",
+                                 key).fetchone()
+    if saved and saved[1] == "worker":
+        d = json.loads(saved[0])
+    else:
+        try:
+            client = redis()
+            h = client.call("HGETALL", f"{_ns('taskstate')}{tid}") or []
+            live = dict(zip(h[::2], h[1::2]))
+            if not live and not saved and not queued and client.call("EXISTS", f"{_ns('task')}{tid}"):
+                live = {"status": "queued"}
+        except (RedisError, OSError):
+            if not saved and not queued:
+                raise
+            live = {}
+        if live:
+            with intake.transaction(ROOT) as db:
+                d = intake.save_status(db, *key, live, "redis")
+        elif saved:
+            d = json.loads(saved[0])
+        else:
+            d = {"status": receipt[0] if receipt else ("queued" if queued else "unknown")}
     d["result"] = d.get("result", "")[:1000]
     return d
 
@@ -158,15 +182,23 @@ def missing_citations(text, workdir):
     return sorted(out)
 
 
+def _save_status(tid, **fields):
+    with intake.transaction(ROOT) as db:
+        intake.save_status(db, user(), tid, fields, "worker")
+    client, key = redis(), f"{_ns('taskstate')}{tid}"
+    try:
+        client.call("HSET", key, *[x for k, v in fields.items() for x in (k, v)])
+        client.call("EXPIRE", key, TTL)
+    except (OSError, RedisError):
+        pass  # The durable checkpoint already holds the worker outcome.
+
+
 def execute(tid, message):
     """Run one task; any crash marks it failed so it never stays "running"."""
     try:
         return _execute(tid, message)
     except Exception as e:
-        try:
-            redis().call("HSET", f"{_ns('taskstate')}{tid}", "status", "failed", "error", f"{type(e).__name__}: {e}"[:500], "finished", now())
-        except (RedisError, OSError):
-            pass
+        _save_status(tid, status="failed", error=f"{type(e).__name__}: {e}"[:500], finished=now())
         raise
 
 
@@ -175,7 +207,7 @@ def _execute(tid, message):
     API trouble (503, 429, timeouts) is retried with backoff and falls over to the next FLOW_BACKENDS entry."""
     budget, gated = float(os.environ.get("FLOW_MAX_USD", "0.50")), os.environ.get("FLOW_GATE") == "1"
     retries, model = int(os.environ.get("FLOW_RETRIES", "2")), os.environ.get("FLOW_MODEL") or ""
-    key, r_ = f"{_ns('taskstate')}{tid}", redis()
+    r_ = redis()
     try:
         task = json.loads(r_.call("GET", f"{_ns('task')}{tid}") or "{}")
     except ValueError:
@@ -190,11 +222,7 @@ def _execute(tid, message):
     if parent:
         model = chain[0]
 
-    def hset(**kv):
-        r_.call("HSET", key, *[x for k, v in kv.items() for x in (k, v)])
-        r_.call("EXPIRE", key, TTL)
-
-    hset(status="running", started=now(), model=model)
+    _save_status(tid, status="running", started=now(), model=model)
     t0 = time.time()
     rec = {"event": "exec", "task_id": tid, "model": model}
     tok = dict(input_tokens=0, cache_read=0, cache_create=0, output_tokens=0)
@@ -242,8 +270,8 @@ def _execute(tid, message):
             bridge.record_recipe(",".join(_failed(first_fail)), f"task '{message[:80]}': {outcome} {attempt} attempts; first failure {first_fail[:300]}")
     if ok:
         bridge.learn(tid, message, result)
-    hset(**{k: v for k, v in rec.items() if k not in ("event", "task_id")}, result=result, gate=gate_out[:1000], finished=now())
-    log(json.dumps({"ts": now(), **rec}, ensure_ascii=False))
+    _save_status(tid, **{k: v for k, v in rec.items() if k not in ("event", "task_id")}, result=result, gate=gate_out[:1000], finished=now())
+    log(json.dumps({"ts": now(), "user": user(), **rec}, ensure_ascii=False))
     return ok, rec
 
 
@@ -338,11 +366,10 @@ def _process(path, redis_):
                 print(f"{outcome} task {tid} ({rec['attempts']} attempt(s), ${rec['cost_usd']})", flush=True)
             elif outcome == "running":
                 # A process died after claiming the file. Only trust a terminal worker record.
-                fields = redis_.call("HGETALL", f"{_ns('taskstate')}{tid}") or []
-                outcome = dict(zip(fields[::2], fields[1::2])).get("status")
+                outcome = status(tid)["status"]
                 if outcome not in ("done", "failed"):
                     reason = "listener interrupted: review task effects before retrying"
-                    redis_.call("HSET", f"{_ns('taskstate')}{tid}", "status", "failed", "error", reason, "finished", now())
+                    _save_status(tid, status="failed", error=reason, finished=now())
                     print(f"task {tid}: {reason}", flush=True)
             dest = INCOMING / ("processed" if outcome == "done" else "failed")
         except sqlite3.Error as e:

@@ -40,6 +40,11 @@ def test_script_can_poll_the_enqueued_id(flow_task, fake_redis, tmp_path):
         assert record["status"] == state
         assert record["result"] == ("đã xong" if state == "done" else "")
 
+    fake_redis.db.clear()
+    after_expiry = flow_task("status", task_id)
+    assert after_expiry.returncode == 0
+    assert json.loads(after_expiry.stdout) == record
+
     unknown = flow_task("status", "unrecognized-id")
     assert unknown.returncode == 0
     assert json.loads(unknown.stdout)["status"] == "unknown"

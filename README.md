@@ -27,3 +27,17 @@ Task ids and state: Redis `task:<id>` (queued payload, 30-day TTL) and `taskstat
 `logs/flow_engine.log`, one JSON object per line. Cost per task: `grep '"event": "exec"' logs/flow_engine.log | jq .cost_usd`. A plan's state: `flow-task where <plan>`.
 
 Settings and the Agent_system wiring are in [INSTALL.md](INSTALL.md).
+
+
+### Looking up older task IDs
+
+`flow-task status <id>` keeps the existing JSON format. The worker saves task status in
+`FLOW_HOME/intake.sqlite3` before updating Redis. Looking up an older ID also preserves
+any state still available in Redis. Existing plan IDs continue to resolve from the plan files.
+
+To recover terminal task records from an older execution log, run
+`flow-task import-history logs/flow_engine.log`. The command reports matching and skipped
+lines and can be repeated. Use a trusted log belonging to your instance. Historical records
+without a user tag are attributed to the default namespace, so use an isolated single-user
+log for these records. Imported rows include their source and timestamp. An expired ID with
+no surviving evidence cannot be reconstructed.

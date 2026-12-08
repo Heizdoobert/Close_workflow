@@ -5,12 +5,15 @@ import os
 import shutil
 import subprocess
 import sys
+import sqlite3
+from pathlib import Path
 
-from flow_engine import __version__, agents, auditlog, bench, bridge, doctor_api, engine, gate, interview, orchestrator, plan, sandbox, selftest
+from flow_engine import __version__, agents, auditlog, bench, bridge, doctor_api, engine, gate, intake, interview, orchestrator, plan, sandbox, selftest
 from flow_engine.resp import RedisError
 
 USAGE = ('usage: flow-task "<task message>"      store a task (with FLOW_EXEC=1 also run it)\n'
          '       flow-task enqueue "<message>" [--model <your model id>] [--confirm]   store + queue for the listener, prints the id\n'
+         "       flow-task import-history <exec-log>   import terminal records for the current namespace\n"
          "       flow-task status <id> | listen | gate [dir] | doctor | exec <id> <message>\n"
          '       flow-task plan "<goal>" [--model <your model id>] [--brief FILE --confirmed] [--candidate COMMIT_SHA]   draft a plan (nothing runs until approve)\n'
          '       flow-task selftest [--model ID] [--keep]   run the whole plan flow once in a throwaway repo (real agents, about 0.03 USD) and print OK/FAIL per check\n'
@@ -234,6 +237,16 @@ def main(argv=None):
                 st = json.loads(sf.read_text(encoding="utf-8"))
                 print(f"{st['id']}  {st['status']:<18} {st['goal'][:70]}")
             return 0
+        if cmd == "import-history":
+            if len(rest) != 1:
+                raise ValueError("usage: flow-task import-history <exec-log>")
+            try:
+                matched, skipped = intake.import_log(engine.ROOT, engine.user(), Path(rest[0]))
+            except OSError as e:
+                print(f"history import failed: {e}", file=sys.stderr)
+                return 1
+            print(json.dumps({"matched": matched, "skipped": skipped}))
+            return 0
         if cmd == "status" and rest:
             if (plan.plans_dir() / rest[0] / "state.json").is_file():
                 print(json.dumps(plan.status(rest[0]), ensure_ascii=False))
@@ -257,6 +270,9 @@ def main(argv=None):
         tid = engine.submit(a[0], workdir=_caller_dir())  # anything else is the task message
     except (plan.PlanError, interview.InterviewError, ValueError) as e:
         print(f"plan error: {e}", file=sys.stderr)
+        return 1
+    except sqlite3.Error as e:
+        print(f"Task storage unavailable: {e}", file=sys.stderr)
         return 1
     except (OSError, RedisError) as e:
         print(f"Failed to reach Redis: {e}", file=sys.stderr)
