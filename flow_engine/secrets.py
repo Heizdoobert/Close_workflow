@@ -14,7 +14,7 @@ SECRET_PATTERNS = [
     (re.compile(r"(?i)((?:api[_-]?key|access[_-]?key|secret[_-]?key|token|secret|password|passwd)[\"']?\s*[:=]\s*[\"']?)[^\s\"',;]{6,}"), r"\1[REDACTED]"),
     # keyword-free credential shapes: a value that is itself a known secret (no `key=` next to it). Both have a
     # distinctive fixed form, so they do not match a git SHA, UUID, file path or task id (see tests).
-    (re.compile(r"\bxox[baprs]-[A-Za-z0-9]{10,}\b"), "[REDACTED]"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "[REDACTED]"),
     (re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"), "[REDACTED]"),
 ]
 # one name per SECRET_PATTERNS entry, shown in gate findings

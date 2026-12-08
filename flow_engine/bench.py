@@ -470,6 +470,11 @@ def _denied(trace_path):
     return sum(1 for item in _tool_events(trace_path) if item.get('denied') is True)
 
 
+def component_files():
+    """Every file path listed in COMPONENTS (all classes together, sorted, no duplicates)."""
+    return sorted({f for files in COMPONENTS.values() for f in files})
+
+
 def _failing_step_class(trace_path):
     lines = _tool_events(trace_path)
     if not lines:
@@ -488,12 +493,21 @@ def _failing_step_class(trace_path):
 
 
 def cmd_analyze(rest):
+    as_json = '--json' in rest
     n = latest_run()
     if n is None:
         raise BenchError('no run yet: flow-task bench run')
     _warn_incomplete(n)
     results = _load_results(n)
     failing = sorted(name for name, item in results['tasks'].items() if int(item.get('reward', 0)) == 0)
+    if as_json:
+        payload = {'run': n, 'failing': {}}
+        for task in failing:
+            turn, cls, _denied = _failing_step_class(RUNS / str(n) / 'trace' / f'{task}.jsonl')
+            payload['failing'][task] = {'class': cls, 'turn': turn}
+        print(json.dumps(payload, ensure_ascii=False))
+        print('NEXT: flow-task bench run')
+        return 0
     if not failing:
         print(f'no failing tasks in run {n}: the bench is saturated, add a task that fails under harness/bench/')
         print('NEXT: flow-task bench run')
