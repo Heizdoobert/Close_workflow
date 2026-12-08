@@ -127,6 +127,14 @@ def status(tid):
     key = (user(), tid)
     with intake.transaction(ROOT) as db:
         saved = db.execute("SELECT fields, source FROM task_status WHERE namespace=? AND id=?", key).fetchone()
+        head = intake.plan_head(db, *key)
+        if head:
+            pid, revision, digest = head
+            state = json.loads((ROOT / "plans" / pid / "state.json").read_text(encoding="utf-8"))
+            record = json.loads(saved[0]) if saved else {}
+            record.update(status=state["status"], head_plan_id=pid, revision=revision, review_hash=digest)
+            record["result"] = record.get("result", "")[:1000]
+            return record
         queued = db.execute("SELECT 1 FROM task WHERE namespace=? AND id=?", key).fetchone()
         receipt = None
         if queued and not saved:
@@ -182,8 +190,14 @@ def missing_citations(text, workdir):
     return sorted(out)
 
 
+class LinkedTaskError(ValueError):
+    """A linked task must be implemented through its approved plan."""
+
+
 def _save_status(tid, **fields):
     with intake.transaction(ROOT) as db:
+        if fields.get("status") == "running" and intake.plan_head(db, user(), tid):
+            raise LinkedTaskError("this task has a plan; use its plan approval and runner")
         intake.save_status(db, user(), tid, fields, "worker")
     client, key = redis(), f"{_ns('taskstate')}{tid}"
     try:
@@ -197,6 +211,8 @@ def execute(tid, message):
     """Run one task; any crash marks it failed so it never stays "running"."""
     try:
         return _execute(tid, message)
+    except LinkedTaskError:
+        raise
     except Exception as e:
         _save_status(tid, status="failed", error=f"{type(e).__name__}: {e}"[:500], finished=now())
         raise

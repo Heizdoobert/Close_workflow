@@ -41,3 +41,16 @@ lines and can be repeated. Use a trusted log belonging to your instance. Histori
 without a user tag are attributed to the default namespace, so use an isolated single-user
 log for these records. Imported rows include their source and timestamp. An expired ID with
 no surviving evidence cannot be reconstructed.
+
+### Review a versioned implementation plan
+
+For a stored task (or a queued inspection that has finished), run
+`flow-task plan "fix the reported issue" --task TASK_ID`. Use the same task ID
+when asking for a revised draft. Each draft gets its own plan ID. The latest
+draft and its review hash appear in `flow-task status TASK_ID`. Inspect the
+proposal with `flow-task show PLAN_ID` and approve the reviewed version with
+`flow-task approve PLAN_ID --hash REVIEW_HASH --confirm`.
+
+A replacement can supersede a draft awaiting approval. Old plan IDs remain
+queryable. If the proposal changes on disk, request a new draft before
+approving. Existing standalone plans keep their original approval command.

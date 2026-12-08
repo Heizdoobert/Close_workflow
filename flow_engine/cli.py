@@ -15,12 +15,12 @@ USAGE = ('usage: flow-task "<task message>"      store a task (with FLOW_EXEC=1 
          '       flow-task enqueue "<message>" [--model <your model id>] [--confirm]   store + queue for the listener, prints the id\n'
          "       flow-task import-history <exec-log>   import terminal records for the current namespace\n"
          "       flow-task status <id> | listen | gate [dir] | doctor | exec <id> <message>\n"
-         '       flow-task plan "<goal>" [--model <your model id>] [--brief FILE --confirmed] [--candidate COMMIT_SHA]   draft a plan (nothing runs until approve)\n'
+         '       flow-task plan "<goal>" [--model <your model id>] [--brief FILE --confirmed] [--candidate COMMIT_SHA] [--task TASK_ID]   draft a plan (nothing runs until approve)\n'
          '       flow-task selftest [--model ID] [--keep]   run the whole plan flow once in a throwaway repo (real agents, about 0.03 USD) and print OK/FAIL per check\n'
          '       flow-task interview "<goal>" [--model ID]   ask what you really want (one question at a time), then draft the plan from the confirmed brief\n'
          '       flow-task interview-step "<goal>" [--qa FILE] [--model ID]   one interview round as JSON, for agents without a terminal\n'
          "       flow-task where [<plan>]   where a plan stands and the next action (default: newest plan of this repo)\n"
-         "       flow-task show <plan> | approve <plan> [--wait] [--allow-dirty] [--confirm] | retry <plan> | reject <plan> | cancel <plan> | reopen <plan> | report <plan> | run <plan> | plans\n"
+         "       flow-task show <plan> | approve <plan> [--hash REVIEW_HASH] [--wait] [--allow-dirty] [--confirm] | retry <plan> | reject <plan> | cancel <plan> | reopen <plan> | report <plan> | run <plan> | plans\n"
          "       flow-task expire   mark awaiting_approval plans older than FLOW_PLAN_EXPIRE_DAYS (default 14) as expired\n"
          "       flow-task audit [N]   show the last N audit-log lines (logs/audit.log)\n"
          "       flow-task triage [--apply]   classify failed tasks and optionally requeue eligible tasks\n"
@@ -32,7 +32,7 @@ USAGE = ('usage: flow-task "<task message>"      store a task (with FLOW_EXEC=1 
          '       flow-task route "<task description>"   analyze and recommend model routing (prints shell exports)')
 
 
-VALUE_FLAGS = ("--model", "--brief", "--qa", "--candidate")
+VALUE_FLAGS = ("--model", "--brief", "--qa", "--candidate", "--task", "--hash")
 BOOL_FLAGS = ("--confirmed", "--confirm", "--wait", "--allow-dirty")
 
 
@@ -140,7 +140,10 @@ def main(argv=None):
             candidate = _opt(rest, "--candidate")
             if "--candidate" in rest and not candidate:
                 raise plan.PlanError("--candidate needs a full commit SHA")
-            pid = plan.create(goal, model, brief, candidate=candidate)
+            task_id = _opt(rest, "--task")
+            if "--task" in rest and (not task_id or not task_id.isdecimal()):
+                raise plan.PlanError("--task needs a numeric task ID")
+            pid = plan.create(goal, model, brief, candidate=candidate, task_id=task_id)
             print(plan.show(pid))
             return 0
         if cmd == "selftest" and all(r.startswith("--") or rest[i - 1] == "--model" for i, r in enumerate(rest)):
@@ -161,7 +164,8 @@ def main(argv=None):
             return 0
         if cmd == "approve" and rest:
             agents.require_confirm("approve", rest)
-            out = plan.approve(rest[0], "--wait" in rest, allow_dirty="--allow-dirty" in rest)
+            approval = {"review_hash": _opt(rest, "--hash")} if "--hash" in rest else {}
+            out = plan.approve(rest[0], "--wait" in rest, allow_dirty="--allow-dirty" in rest, **approval)
             auditlog.audit("plan.approve", rest[0], result=out if isinstance(out, str) else "started")
             for o in plan.load(rest[0])[2].get("overlap", []):
                 print(f"warning: plan {rest[0]} shares files with plan {o['plan']}: {', '.join(o['files'])} (merging both may conflict)", file=sys.stderr)
@@ -235,6 +239,11 @@ def main(argv=None):
         if cmd == "plans":
             for sf in sorted(plan.plans_dir().glob("*/state.json")):
                 st = json.loads(sf.read_text(encoding="utf-8"))
+                if st.get("task_id"):
+                    try:
+                        st = plan.load(sf.parent.name)[2]
+                    except plan.PlanError:
+                        continue  # Unpublished or owned by another namespace.
                 print(f"{st['id']}  {st['status']:<18} {st['goal'][:70]}")
             return 0
         if cmd == "import-history":
@@ -261,7 +270,9 @@ def main(argv=None):
             auditlog.audit("task.enqueue", _goal(rest)[:80], result="queued")
             print(engine.enqueue(_goal(rest), _opt(rest, "--model"), _caller_dir()))
             return 0
-        if cmd == "exec" and len(rest) == 2:
+        if cmd == "exec":
+            if len(rest) != 2 and not (len(rest) == 3 and rest[2] == "--confirm"):
+                raise ValueError("usage: flow-task exec <id> <message> [--confirm]")
             agents.require_confirm("exec", rest)
             ok, rec = engine.execute(rest[0], rest[1])
             print(f"{'done' if ok else 'failed'} task {rest[0]} ({rec['attempts']} attempt(s), ${rec['cost_usd']})")

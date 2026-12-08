@@ -20,6 +20,10 @@ def transaction(root):
         db.execute("""CREATE TABLE IF NOT EXISTS task_status (
             namespace TEXT NOT NULL, id TEXT NOT NULL, fields TEXT NOT NULL,
             source TEXT NOT NULL, PRIMARY KEY(namespace, id))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS plan_version (
+            namespace TEXT NOT NULL, task_id TEXT NOT NULL, revision INTEGER NOT NULL,
+            plan_id TEXT NOT NULL UNIQUE, review_hash TEXT NOT NULL,
+            PRIMARY KEY(namespace, task_id, revision))""")
         yield db
 
 
@@ -92,3 +96,8 @@ def import_log(root, namespace, path):
             save_status(db, namespace, tid, fields, "log")
             seen += 1
     return seen, skipped
+
+def plan_head(db, namespace, tid):
+    return db.execute("SELECT plan_id, revision, review_hash FROM plan_version "
+                      "WHERE namespace=? AND task_id=? ORDER BY revision DESC LIMIT 1",
+                      (namespace, tid)).fetchone()
