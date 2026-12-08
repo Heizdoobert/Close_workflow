@@ -193,6 +193,31 @@ def main(argv=None):
             expired = plan.expire_stale_awaiting()
             print("\n".join(expired) if expired else "nothing expired")
             return 0
+        if cmd == "budget" and rest:
+            tid = rest[0] if rest and not rest[0].startswith("-") else ""
+            if not tid.strip():
+                raise ValueError("usage: flow-task budget <task_id> [--raise USD --reason \"why\"]")
+            if "--raise" in rest:
+                try:
+                    amount = float(rest[rest.index("--raise") + 1])
+                except (IndexError, ValueError):
+                    raise ValueError("--raise needs a positive number of USD")
+                reason = _opt(rest, "--reason")
+                if amount <= 0 or not (reason or "").strip():
+                    raise ValueError("a budget raise needs a positive amount AND a reason: "
+                                     "flow-task budget <task_id> --raise <USD> --reason \"why\"")
+                with intake.transaction(engine.ROOT) as db:
+                    approval_id = intake.raise_budget(db, engine.user(), tid, reason, amount)
+                auditlog.audit("task.budget_raise", tid, result=f"raised to ${amount}", detail=reason)
+                print(json.dumps({"task_id": tid, "budget_usd": amount, "approval_id": approval_id, "reason": reason}))
+                return 0
+            with intake.transaction(engine.ROOT) as db:
+                cap = intake.task_budget(db, engine.user(), tid)
+                spend = intake.settled_spend(db, engine.user(), tid)
+                raises = intake.budget_raises(db, engine.user(), tid)
+            print(json.dumps({"task_id": tid, "budget_usd": cap, "spent_usd": round(spend, 6),
+                             "remaining_usd": round(max(cap - spend, 0), 6), "raises": raises}))
+            return 0
         if cmd == "audit" and rest:
             for line in auditlog.tail(int(rest[0]) if rest[0].isdigit() else 20):
                 print(line)

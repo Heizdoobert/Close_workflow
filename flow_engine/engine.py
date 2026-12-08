@@ -220,8 +220,10 @@ def execute(tid, message):
 
 def _execute(tid, message):
     """FLOW_GATE=1: gate after each attempt, retry with the gate output (FLOW_RETRIES) inside one budget.
-    API trouble (503, 429, timeouts) is retried with backoff and falls over to the next FLOW_BACKENDS entry."""
-    budget, gated = float(os.environ.get("FLOW_MAX_USD", "0.50")), os.environ.get("FLOW_GATE") == "1"
+    API trouble (503, 429, timeouts) is retried with backoff and falls over to the next FLOW_BACKENDS entry.
+    SRS v3.0 BR-4: the spend cap is a per-task pool (across every plan, retry and resume) settled in
+    SQLite cost_entry; hitting it stops the task at a checkpoint in state waiting_approve."""
+    gated = os.environ.get("FLOW_GATE") == "1"
     retries, model = int(os.environ.get("FLOW_RETRIES", "2")), os.environ.get("FLOW_MODEL") or ""
     r_ = redis()
     try:
@@ -244,12 +246,18 @@ def _execute(tid, message):
     tok = dict(input_tokens=0, cache_read=0, cache_create=0, output_tokens=0)
     spent, attempt, ok, res, gate_out, first_fail, trace = 0.0, 0, False, agents.Result(False), "", "", []
     prompt = bridge.recall(message) + message
+    budget_hit = False
+    with intake.transaction(ROOT) as db:  # BR-4: the cap is the task's pool, raised only via an approval with reason
+        budget = intake.task_budget(db, user(), tid)
     while True:
         attempt += 1
         gate_failed = False
-        o = agents.Opts(workdir, os.environ.get("FLOW_TOOLS", agents.READ_TOOLS), max(budget - spent, 0.01), int(os.environ.get("FLOW_TIMEOUT", "600")))
+        remaining = max(budget - spent, 0.01)
+        o = agents.Opts(workdir, os.environ.get("FLOW_TOOLS", agents.READ_TOOLS), remaining, int(os.environ.get("FLOW_TIMEOUT", "600")))
         res, cost, tokens = agents.call(chain, prompt, o, trace)
         spent += cost
+        with intake.transaction(ROOT) as db:  # settle this call exactly once: spent survives Redis expiry and resumes
+            intake.record_cost(db, user(), tid, f"{tid}:{attempt}", res.backend or model, cost)
         for k, v in tokens.items():
             tok[k] = tok.get(k, 0) + v
         ok = res.ok
@@ -257,7 +265,8 @@ def _execute(tid, message):
             g = gate.run_gates(workdir)
             gate_out = json.dumps(g, ensure_ascii=False)
             gate_failed, ok = not g["ok"], g["ok"]
-        if ok or not gate_failed or attempt > retries or spent >= budget:
+        budget_hit = spent >= budget
+        if ok or not gate_failed or attempt > retries or budget_hit:
             break
         first_fail = first_fail or gate_out
         prompt = f"{message}\n\nYour previous attempt failed these automated checks. Fix them:\n{gate_out[:1500]}"
@@ -279,6 +288,10 @@ def _execute(tid, message):
         rec["api_events"] = len(trace)
     if not res.ok:
         rec["error"] = res.error
+    if budget_hit:  # SRS v3.0: the task stopped at a checkpoint because the per-task pool is spent
+        rec["status"] = "waiting_approve"
+        rec["error"] = (rec.get("error") or "") + f" [budget pool spent: ${spent:.4f} >= cap; raise it: flow-task budget-raise {tid} --reason <why>]"
+        rec["budget_usd"] = budget
     if gated and gate_out:
         rec["gate_ok"] = not gate_failed
         if attempt > 1:  # a retry happened: keep the lesson so recall finds it next time

@@ -1,14 +1,20 @@
-"""Durable task payloads and file-delivery receipts for the single listener."""
+"""Durable task payloads, file-delivery receipts, and the budget/approval ledger."""
 
 import json
 import os
 import sqlite3
+import time
+import uuid
 from contextlib import closing, contextmanager
+
+# SRS v3.0 BR-4: the per-task spend cap. Raised only through an approval with a reason.
+DEFAULT_TASK_BUDGET_USD = 5.0
 
 
 @contextmanager
 def transaction(root):
     with closing(sqlite3.connect(root / "intake.sqlite3", timeout=10)) as db, db:
+        db.execute("PRAGMA busy_timeout=10000")
         db.execute("BEGIN IMMEDIATE")
         db.execute("""CREATE TABLE IF NOT EXISTS task (
             namespace TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL,
@@ -24,6 +30,19 @@ def transaction(root):
             namespace TEXT NOT NULL, task_id TEXT NOT NULL, revision INTEGER NOT NULL,
             plan_id TEXT NOT NULL UNIQUE, review_hash TEXT NOT NULL,
             PRIMARY KEY(namespace, task_id, revision))""")
+        # SRS v3.0 DATABASE_DESIGN: BR-4 budget pool and the approval ledger (reason mandatory).
+        db.execute("""CREATE TABLE IF NOT EXISTS cost_entry (
+            namespace TEXT NOT NULL, call_id TEXT NOT NULL, task_id TEXT NOT NULL,
+            backend TEXT NOT NULL, reserved_usd REAL NOT NULL, charged_usd REAL NOT NULL,
+            state TEXT NOT NULL, ts TEXT NOT NULL,
+            PRIMARY KEY(namespace, call_id))""")
+        db.execute("CREATE INDEX IF NOT EXISTS cost_task ON cost_entry(namespace, task_id)")
+        db.execute("""CREATE TABLE IF NOT EXISTS approval (
+            namespace TEXT NOT NULL, approval_id TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL, task_id TEXT NOT NULL, plan_id TEXT,
+            reason TEXT NOT NULL, amount_usd REAL, actor TEXT NOT NULL, ts TEXT NOT NULL,
+            PRIMARY KEY(namespace, approval_id))""")
+        db.execute("CREATE INDEX IF NOT EXISTS approval_task ON approval(namespace, task_id)")
         yield db
 
 
@@ -101,3 +120,52 @@ def plan_head(db, namespace, tid):
     return db.execute("SELECT plan_id, revision, review_hash FROM plan_version "
                       "WHERE namespace=? AND task_id=? ORDER BY revision DESC LIMIT 1",
                       (namespace, tid)).fetchone()
+
+
+# --- BR-4 budget pool (SRS v3.0 §4): per-task cap across every plan, retry and resume ---
+
+
+class BudgetHit(Exception):
+    """The task's spend reached its cap; the task must stop at a checkpoint."""
+
+
+def task_budget(db, namespace, tid):
+    """The current cap for one task: the latest approved raise, else the default."""
+    row = db.execute("SELECT amount_usd FROM approval WHERE namespace=? AND task_id=? AND kind='budget_raise' "
+                     "ORDER BY rowid DESC LIMIT 1", (namespace, tid)).fetchone()
+    return float(row[0]) if row and row[0] else DEFAULT_TASK_BUDGET_USD
+
+
+def settled_spend(db, namespace, tid):
+    row = db.execute("SELECT COALESCE(SUM(charged_usd), 0) FROM cost_entry WHERE namespace=? AND task_id=? AND state='settled'",
+                     (namespace, tid)).fetchone()
+    return row[0] or 0.0
+
+
+def record_cost(db, namespace, tid, call_id, backend, usd):
+    """Settle one API call exactly once (DATABASE_DESIGN rule 2). Idempotent per call_id."""
+    exists = db.execute("SELECT 1 FROM cost_entry WHERE namespace=? AND call_id=?", (namespace, call_id)).fetchone()
+    if exists:
+        return
+    db.execute("INSERT INTO cost_entry VALUES (?, ?, ?, ?, ?, ?, 'settled', ?)",
+               (namespace, call_id, tid, backend, 0.0, float(usd), _now()))
+
+
+def raise_budget(db, namespace, tid, reason, amount, actor=""):
+    """A budget raise is recorded as an approval; the reason is mandatory (BR-4)."""
+    if not (reason or "").strip():
+        raise ValueError("budget raise needs a reason: flow-task budget <task_id> --raise USD --reason \"why\"")
+    approval_id = f"{time.time_ns()}-{uuid.uuid4().hex[:8]}"
+    db.execute("INSERT INTO approval VALUES (?, ?, 'budget_raise', ?, NULL, ?, ?, ?, ?)",
+               (namespace, approval_id, tid, reason.strip(), float(amount), actor, _now()))
+    return approval_id
+
+
+def budget_raises(db, namespace, tid):
+    return db.execute("SELECT COUNT(*) FROM approval WHERE namespace=? AND task_id=? AND kind='budget_raise'",
+                      (namespace, tid)).fetchone()[0]
+
+
+def _now():
+    import datetime
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
