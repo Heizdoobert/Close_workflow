@@ -383,12 +383,26 @@ def _receive(path, message, client):
     return tid, source, "claimed" if claimed else "busy"
 
 
+def _repo_lock(workdir):
+    """BR-5 (SRS v3.0): one OS lock per repo — tasks that touch the same repo run one at a time,
+    in queue order (the listener processes files in mtime order, so the queue serialises for free).
+    None when the lock is held: the task stays queued for the next poll."""
+    wd = Path(workdir)
+    if not (wd / ".git").exists():
+        return None  # not a git repo: no repo-level contention to serialise
+    return try_lock(wd / ".flow_repo.lock")
+
+
 def _process(path, redis_):
     stamp = time.strftime("%Y%m%d_%H%M%S")
     dest = INCOMING / "failed"
     message = _read_task(path)
     if message:
         tid = None
+        # BR-5: same-repo tasks serialise on one OS lock; the file stays queued while held.
+        rl = _repo_lock(os.environ.get("FLOW_WORKDIR") or str(ROOT))
+        if rl is None and (Path(os.environ.get("FLOW_WORKDIR") or ROOT) / ".git").exists():
+            return
         try:
             tid, source, outcome = _receive(path, message, redis_)
             if outcome in ("foreign", "busy"):

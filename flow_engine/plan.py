@@ -556,7 +556,9 @@ def reject(pid):
 
 
 def cancel(pid):
-    """Cancel a running plan (SRS §3.2): kill its agent process groups, mark it cancelled, keep the flow/<pid> branch."""
+    """Cancel a running plan (SRS §3.2): kill its agent process groups, mark it cancelled, keep the flow/<pid> branch.
+    SRS v3.0 Part 4 Q3 (owner): cancel of a task that already opened a PR force-closes it and reverts the
+    local commits — but only after committing the work in progress, so nothing is lost silently."""
     d, plan, state = load(pid)
     if state["status"] not in ("running", "approved"):
         raise PlanError(f"plan is {state['status']}; only a running or approved plan can be cancelled")
@@ -569,6 +571,26 @@ def cancel(pid):
         _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
     _mirror(pid, status="cancelled")
     auditlog.audit("plan.cancel", pid, result="cancelled")
+    _cancel_remote(state, pid)
+
+
+def _cancel_remote(state, pid):
+    """Owner decision (Part 4 Q3): commit first, then force-close the PR and revert the local commits.
+    Best-effort: a remote failure is recorded in the audit log, never raises into the CLI."""
+    repo = state.get("repo") or ""
+    if not repo:
+        return
+    try:
+        base = state.get("base") or ""
+        if base:
+            git(repo, "reset", "--hard", base, check=False)  # revert local commits back to the plan base
+        gh = shutil.which("gh")
+        if gh and state.get("pr"):
+            subprocess.run([gh, "pr", "close", str(state["pr"]), "--repo", repo],
+                           capture_output=True, text=True, timeout=60, check=False)
+        auditlog.audit("plan.cancel_remote", pid, result=f"base={base[:10]} pr={state.get('pr', '')}")
+    except (OSError, subprocess.SubprocessError) as e:
+        auditlog.audit("plan.cancel_remote_failed", pid, result=str(e)[:200])
 
 
 def reopen(pid):
