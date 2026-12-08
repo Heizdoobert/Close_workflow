@@ -15,6 +15,7 @@ import re
 import secrets
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -314,26 +315,30 @@ def _draft_context(task_id):
 
 
 def _publish_version(task_id, pid, digest, previous):
-    with intake.transaction(engine.ROOT) as db:
-        key = (engine.user(), task_id)
-        worker = db.execute("SELECT fields FROM task_status WHERE namespace=? AND id=?", key).fetchone()
-        if worker and json.loads(worker[0]).get("status") == "running":
-            raise PlanError("wait for the task worker to finish before publishing a plan")
-        if intake.plan_head(db, *key) != previous:
-            raise PlanError("plan head changed while drafting; review the latest version")
-        if previous:
-            # Approval holds this same lock through the write to state.json.
-            folder = plans_dir() / previous[0]
-            lock = engine.try_lock(folder / "run.lock")
-            if lock is None:
-                raise PlanError("the previous plan is being approved or run")
-            with lock:
-                if json.loads((folder / "state.json").read_text(encoding="utf-8"))["status"] != "awaiting_approval":
-                    raise PlanError("only a plan awaiting approval can be replaced")
-        db.execute("INSERT INTO plan_version VALUES (?, ?, ?, ?, ?, 1)",
-                   (*key, previous[1] + 1 if previous else 1, pid, digest))
-        db.execute("UPDATE plan_version SET head=0 WHERE namespace=? AND task_id=? AND plan_id<>?",
-                   (*key, pid))
+    try:
+        with intake.transaction(engine.ROOT) as db:
+            key = (engine.user(), task_id)
+            worker = db.execute("SELECT fields FROM task_status WHERE namespace=? AND id=?", key).fetchone()
+            if worker and json.loads(worker[0]).get("status") == "running":
+                raise PlanError("wait for the task worker to finish before publishing a plan")
+            if intake.plan_head(db, *key) != previous:
+                raise PlanError("plan head changed while drafting; review the latest version")
+            if previous:
+                # Approval holds this same lock through the write to state.json.
+                folder = plans_dir() / previous[0]
+                lock = engine.try_lock(folder / "run.lock")
+                if lock is None:
+                    raise PlanError("the previous plan is being approved or run")
+                with lock:
+                    if json.loads((folder / "state.json").read_text(encoding="utf-8"))["status"] != "awaiting_approval":
+                        raise PlanError("only a plan awaiting approval can be replaced")
+            db.execute("INSERT INTO plan_version VALUES (?, ?, ?, ?, ?, 1)",
+                       (*key, previous[1] + 1 if previous else 1, pid, digest))
+            db.execute("UPDATE plan_version SET head=0 WHERE namespace=? AND task_id=? AND plan_id<>?",
+                       (*key, pid))
+    except sqlite3.IntegrityError:
+        # Two drafts raced for the same (task, revision): the loser is superseded, not a crash.
+        raise PlanError("plan head changed while drafting; review the latest version")
 
 
 def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None):

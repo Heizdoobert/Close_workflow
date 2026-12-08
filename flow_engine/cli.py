@@ -203,6 +203,13 @@ def main(argv=None):
                 print(f"auto-revised: {old} -> {new} (owner choice: reopen {old} keeps its hash, or approve {new})")
             print("\n".join(expired) if expired else ("nothing expired" if not revised else ""))
             return 0
+        if cmd == "notify" and rest:
+            from flow_engine import notify
+            status = rest[0] if rest else "info"
+            detail = " ".join(rest[1:])
+            outcomes = notify.notify(status, "manual", detail=detail)
+            print(json.dumps(outcomes if outcomes else {"note": "no channel configured"}) )
+            return 0 if all(v.get("ok") for v in outcomes.values()) or not outcomes else 1
         if cmd == "budget" and rest:
             tid = rest[0] if rest and not rest[0].startswith("-") else ""
             if not tid.strip():

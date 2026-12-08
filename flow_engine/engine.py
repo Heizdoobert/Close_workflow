@@ -305,6 +305,11 @@ def _execute(tid, message):
         bridge.learn(tid, message, result)
     _save_status(tid, **{k: v for k, v in rec.items() if k not in ("event", "task_id")}, result=result, gate=gate_out[:1000], finished=now())
     log(json.dumps({"ts": now(), "user": user(), **rec}, ensure_ascii=False))
+    try:  # SRS v3.0: best-effort notification; a broken notifier never fails the task
+        from flow_engine import notify
+        notify.notify(rec["status"], tid, detail=rec.get("error", ""), cost_usd=rec.get("cost_usd"))
+    except Exception:
+        pass
     return ok, rec
 
 
