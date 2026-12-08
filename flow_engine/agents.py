@@ -481,7 +481,62 @@ def run_api(model, prompt, o):
     return api.run_api(model, prompt, o)
 
 
-BACKENDS = {"claude": run_claude, "agy": run_agy, "opencode": run_opencode, "api": run_api}
+# --- Ollama local backend (SRS v3.0 §5): data stays on the owner's server, one slot instance-wide ---
+
+def ollama_base():
+    """OLLAMA_BASE_URL (default http://10.69.0.217:11434): the owner's local server."""
+    return (os.environ.get("OLLAMA_BASE_URL") or "http://10.69.0.217:11434").rstrip("/")
+
+
+def ollama_default_model():
+    return os.environ.get("FLOW_OLLAMA_MODEL") or "qwen4:35b-a3b"
+
+
+def run_ollama(model, prompt, o):
+    """One chat completion against the local Ollama server. Cost is 0: local inference has no API bill,
+    but tokens are still counted so the plan token budget sees the work."""
+    import urllib.error
+    import urllib.request
+    model = model or ollama_default_model()
+    name = f"ollama:{model}"
+    body = json.dumps({"model": model, "stream": False,
+                       "options": {"num_ctx": int(os.environ.get("FLOW_OLLAMA_NUM_CTX", "8192"))},
+                       "messages": [{"role": "user", "content": prompt}]}).encode("utf-8")
+    req = urllib.request.Request(ollama_base() + "/api/chat", data=body,
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=o.timeout) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:200]
+        return _fail(f"ollama HTTP {e.code}: {detail}", name, e.code in (429, 500, 502, 503, 504))
+    except (urllib.error.URLError, OSError, TimeoutError) as e:
+        return _fail(f"ollama unreachable at {ollama_base()}: {e}", name, True)
+    text = ((data.get("message") or {}).get("content") or "").strip()
+    tok = {"input_tokens": int(data.get("prompt_eval_count") or 0),
+           "output_tokens": int(data.get("eval_count") or 0)}
+    if not text:
+        return _fail("ollama returned no text", name, False)
+    return Result(True, text, 0.0, tok, backend=name)
+
+
+def ollama_check():
+    """`flow-task doctor`: is the local server up and is the model present? (data-not-leave-storage check)"""
+    import urllib.error
+    import urllib.request
+    try:
+        with urllib.request.urlopen(ollama_base() + "/api/tags", timeout=5) as r:
+            tags = json.loads(r.read().decode("utf-8", "replace"))
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError) as e:
+        return False, f"ollama unreachable at {ollama_base()}: {e}"
+    have = {m.get("name", "") for m in tags.get("models", [])}
+    want = ollama_default_model()
+    if want not in have:
+        return False, f"model {want} is not on the server (has: {', '.join(sorted(have)) or 'none'})"
+    return True, f"ollama at {ollama_base()} serves {want}"
+
+
+BACKENDS = {"claude": run_claude, "agy": run_agy, "opencode": run_opencode, "api": run_api, "ollama": run_ollama}
 
 
 def policy_chain(parent_model, role="code"):

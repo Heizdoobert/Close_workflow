@@ -6,11 +6,11 @@ Update this list when an item is done (delete the line, note the commit).
 ## Open
 
 - [ ] Saturated bench: haiku solves all five tasks in every normal run, so no change can show a flip. Write 2-3 harder tasks and confirm with a real run that they fail at baseline.
-- [ ] `analyze` label `[turn T, D denied]` counts D over the whole task, not turn T (phase 3 review, low).
-- [ ] Without a manifest, `compare` still writes every regression to `regressions_unexpected` (phase 3 review, low).
-- [ ] `compare` reads each `results.json` twice (`_rewards` and `_load_results`) (phase 3 review, low).
-- [ ] agy: not checked whether commits work inside its own container (no bwrap, no `~/.gitconfig` mounted).
-- [ ] `harness/runs/` is not committed (not git-ignored either), so there is no committed baseline. Decide: commit a run or keep runs local.
+- [x] `analyze` label `[turn T, D denied]` counts D over the whole task, not turn T (phase 3 review, low). — FIXED 2026-12-08: `_failing_step_class` now returns (turn, cls, turn_denied_in_that_turn); the label counts only the failing turn's denials (`_denied_at` kept for whole-task counts; tests updated).
+- [x] Without a manifest, `compare` still writes every regression to `regressions_unexpected` (phase 3 review, low). — FIXED 2026-12-08: the regressions line now prints without a manifest too, plus an explicit "no manifest … counted unexpected" warning; test renamed to `test_regression_line_shown_without_manifest_warns` pinning the new behaviour.
+- [x] `compare` reads each `results.json` twice (`_rewards` and `_load_results`) (phase 3 review, low). — FIXED 2026-12-08: `cmd_compare` loads each run once and derives rewards inline.
+- [ ] agy: not checked whether commits work inside its own container (no bwrap, no `~/.gitconfig` mounted). — BLOCKED 2026-12-08: agy quota exhausted (429, resets in ~6 days); cannot run a live commit test. Indirect evidence says yes: 122 commits authored "flow-engine" exist in this repo's history (WIP commits from `_cancel_remote`, which agy plan steps can produce), and sandbox.py documents agy as self-sandboxed (mounts /mnt/second_drive + /tmp). Re-test when quota resets: run one agy print-mode task that commits in a throwaway repo.
+- [x] `harness/runs/` is not committed (not git-ignored either), so there is no committed baseline. Decide: commit a run or keep runs local. — DECIDED 2026-12-08: keep runs local; `.gitignore` line 23 has `harness/runs/`.
 
 ## Won't do (reason)
 

@@ -1,21 +1,31 @@
 # Close_workflow — Đặc tả yêu cầu hệ thống
 
-Phiên bản 2.0 · 2026-12-07 · Đặc tả mục tiêu sau sáu phần khảo sát. Bản mô tả mốc công khai trước đây có tại Git revision `f9a8c27:docs/SRS.md`. Các tính năng đề xuất dưới đây cần được nghiệm thu trước khi công bố đã triển khai.
+Phiên bản 3.0 · 2026-12-08 · Bản chốt sau khảo sát 6 phần với chủ hệ thống (Huy). Bản tiền nhiệm v2.0 tại Git commit `a45934d:docs/SRS.md`. Các mục đánh dấu 【MỚI】 là quyết định của chủ hệ thống ngày 08/12; các mục ghi "giữ" đã có trong code và được xác minh thực tế.
 
 ## 1. Mục tiêu và phạm vi
 
-Phục vụ một người vận hành nhiều repo qua CLI và script hiện có. Từ một yêu cầu, engine lập plan để chủ repo duyệt, thực hiện các bước, tự phục hồi lỗi có thể xử lý và giao kết quả có bằng chứng. Ưu tiên theo thứ tự: đạt nghiệm thu mà không cần người can thiệp giữa chừng, kiểm soát chi phí, rồi thời gian. Đo tỷ lệ task đạt nghiệm thu sau duyệt không cần trợ giúp, chi phí mỗi task thành công và thời gian từ duyệt đến bàn giao. Chưa có dữ liệu để cam kết một tỷ lệ hay SLA thời gian.
+Hệ thống phục vụ **một chủ vận hành duy nhất (single-operator)** làm việc qua CLI và script trên máy này. Mốc hiện tại: **nâng độ tin cậy (reliability)** — không mở rộng multi-tenant, không Web UI, không scheduler.
 
-Giữ CLI, script thả tệp, ID cũ, khả năng tra plan cụ thể và giấy phép Apache-2.0. Mốc đầu bao gồm Git local, GitHub và CLI polling. Web UI, dịch vụ nhiều tenant, scheduler, thông báo webhook tùy chọn và object storage thuộc các mốc sau.
+Bài toán: từ một yêu cầu, engine lập plan → chủ duyệt → thực thi từng bước trong git worktree → tự phục hồi lỗi theo trần → bàn giao kết quả có bằng chứng (SHA, PR, log JSON).
 
-## 2. Người dùng và quyền
+Thứ tự ưu tiên: (1) hoàn thành không cần người can thiệp giữa chừng, (2) kiểm soát chi phí, (3) thời gian.
 
-| Chủ thể | Quyền và giới hạn |
+【MỚI】Quyết định của chủ:
+- Giữ: CLI, script thả tệp (`incoming_tasks/`), ID cũ, tra plan cụ thể, Apache-2.0.
+- Đập đi xây lại: **bỏ Redis, thay bằng SQLite WAL** cùng convention Agent_system (`busy_timeout=5000`, WAL mode). `docker-compose.yml` Redis và `resp.py` thuộc phạm vi thay thế.
+- Đóng băng không chạm: `harness/`, `skills/`, `vendor/Agent_system`.
+- Phạm vi hỗ trợ: **giữ cả Windows và Linux**; phát hành theo **semver tag, đóng gói cho cả 2 OS** 【MỚI】.
+
+## 2. Người dùng và quyền — RBAC 2 vai trò
+
+【MỚI】Chủ hệ thống quyết định **thu gọn còn đúng 2 vai trò**:
+
+| Vai trò | Quyền |
 |---|---|
-| Chủ instance và script do chủ vận hành | Cùng quyền gửi task và tra cứu. Chủ phải xem và duyệt đúng phiên bản plan trước khi triển khai. Việc gửi yêu cầu hoặc tạo tệp hàng đợi không mang nghĩa duyệt. |
-| Worker local hoặc dịch vụ AI được phép | Kiểm tra repo được giao. Sau duyệt, sửa, kiểm thử và điều chỉnh cách triển khai trong phạm vi repo, ghi mọi điều chỉnh vào báo cáo. Lỗi cần sửa repo khác phải báo chủ. |
-| Tích hợp Git | Được commit, push, mở PR và merge theo chính sách repo. Production do chủ quyết định. Khi merge có thể tự deploy và chưa xác minh được bước duyệt production độc lập, chỉ bàn giao PR. |
-| Chủ dữ liệu và credential | Phê duyệt đích danh thao tác xóa, quản lý secret và duyệt tăng ngân sách. Quản trị từ xa qua SSH của chủ instance. |
+| **Owner (chủ)** | Gửi task, duyệt plan (đúng plan ID + hash), nâng trần budget (bắt buộc kèm lý do, qua confirmation prompt), mở/reopen, quyết định production. Owner cũng chính là người vận hành script. |
+| **Worker engine** | Kiểm tra repo được giao; sau khi plan đã duyệt: sửa, test, điều chỉnh trong phạm vi repo; ghi journal mọi điều chỉnh. Không tự vượt quyền owner. |
+
+Người dùng ngoài: nếu người khác muốn dùng, **họ tự mang backend model của họ** và tự sửa config cho instance của họ. Engine giữ **adapter interface mở** (claude / agy / opencode / api / ollama) nhưng không đóng gói chính sách model riêng của chủ (routing table trong `orchestrator.py` là config máy này, không phải ràng buộc chung) 【MỚI】.
 
 ## 3. Vòng đời công việc
 
@@ -23,54 +33,69 @@ Giữ CLI, script thả tệp, ID cũ, khả năng tra plan cụ thể và giấ
 stateDiagram-v2
     [*] --> queued
     queued --> inspecting
-    inspecting --> done: báo cáo kiểm tra đủ yêu cầu
+    inspecting --> done: báo cáo kiểm tra đạt, tick done sau xác nhận
     inspecting --> awaiting_approval: phát hiện cần sửa
-    awaiting_approval --> running: duyệt đúng plan ID và hash
-    awaiting_approval --> awaiting_approval: thay plan và cập nhật head
-    running --> blocked: hết lượt phục hồi hoặc cần chủ xử lý
-    blocked --> running: resume sau khi kiểm tra điều kiện
+    awaiting_approval --> running: duyệt đúng plan ID + hash
+    awaiting_approval --> awaiting_approval: quá 5 phút không duyệt → auto-draft lại
+    awaiting_approval --> queued: auto-draft xong, owner chọn mở plan cũ hoặc plan mới
+    running --> waiting_approve: tổng spend task chạm trần budget
+    waiting_approve --> running: owner nâng trần (confirmation prompt + lý do)
+    waiting_approve --> blocked: owner từ chối nâng trần / từ chối duyệt
+    running --> blocked: hết lượt phục hồi hoặc cần owner xử lý
+    blocked --> running: resume (tự diagnose nguyên nhân trước khi chạy lại)
     running --> waiting_ci: đã mở PR
-    waiting_ci --> running: CI lỗi có thể sửa
-    waiting_ci --> blocked: cần can thiệp
+    waiting_ci --> running: CI lỗi còn lượt retry
+    waiting_ci --> blocked: hết lượt retry hoặc cần can thiệp
     waiting_ci --> done: đạt kiểm tra trên SHA hiện tại
     running --> done: bàn giao local đạt nghiệm thu
     done --> [*]
 ```
 
-- Task kiểm tra phát hiện lỗi phải chờ duyệt plan sửa. Yêu cầu sửa lại plan tạo plan ID mới, plan cũ thành `superseded`. Duyệt ràng buộc với ID và hash của head hiện hành. Step đã đạt chỉ phải chạy lại nếu đầu vào hoặc kết quả dùng để nghiệm thu đã thay đổi.
-- Lỗi tạm thời được thử lại có giới hạn. Lỗi repo cần chủ sửa chuyển sang `blocked`, kèm nguyên nhân, bước và hành động tiếp theo. Lệnh mục tiêu `resume <task_id>` kiểm tra lại trước khi tiếp tục. Giữ các khả năng hiện hữu như reject, cancel, expire plan chờ duyệt, reopen và lịch sử retry.
-- PR sẵn sàng bàn giao khi nghiệm thu local và mọi kiểm tra bắt buộc áp dụng cho phiên bản hiện tại đã đạt theo chính sách GitHub. Nếu không có kiểm tra bắt buộc, báo cáo ghi rõ. Repo local cần cả commit SHA và báo cáo đối với task sửa code. Bàn giao có thể hoàn tất trước review của người hoặc merge.
+【MỚI】Các quyết định state machine của chủ ngày 08/12:
 
-## 4. Quy tắc và ngoại lệ
+- **Budget state `waiting_approve` (mới):** tổng chi task chạm trần → task dừng **ngay tại checkpoint** (không gọi API thêm), chuyển `waiting_approve`. Owner được hỏi qua **confirmation prompt: lý do nâng trần + số tiền mới**; chỉ khi owner xác nhận, trần mới áp cho phần còn lại của task.
+- **Auto-draft sau 5 phút:** plan draft chờ duyệt quá **5 phút** không ai approve → engine **tự động draft lại** (không expire chết task), rồi hỏi owner: mở plan cũ hay tạo plan mới. Plan expired/reopen **giữ hash cũ** (lệnh approve không đổi).
+- **Resume tự diagnose:** `resume <task_id>` luôn chạy bước diagnose trước (đối chiếu Redis/SQLite TTL, budget, CI fail, triage signature) rồi mới quyết định hành động tiếp.
+- **Done:** chỉ tick `done` sau khi owner xác nhận chạy đúng; **plans không bao giờ tự xóa** — engine chỉ được xóa tệp tmp thuộc task sau khi đã giữ bằng chứng.
+- **Cancel (task đang running hoặc waiting_ci):** engine phải **commit trước khi làm** → force-close PR + revert commit local. Task `awaiting_approval` cancel chỉ là hủy local, không có PR để đóng. Chi phí API đã tiêu (attempt đang chạy dở lúc cancel) **vẫn tính vào spend**.
 
-| Quy tắc | Hành vi quan sát được |
-|---|---|
-| BR-1 · Lặp tool | Đến lần thứ ba liên tiếp dùng cùng tool, xét đối số, kết quả và tiến triển của bước. Đọc ba tệp khác nhau có kết quả mới thì tiếp tục. Lặp vô ích thì ngắt lượt, gửi nguyên nhân và yêu cầu đổi cách làm cho cùng model. Tối đa hai lượt phục hồi mỗi bước. Gặp lại sau đó thì giữ checkpoint và báo blocked. |
-| BR-2 · Xóa | Duyệt plan đủ cho tệp mã nguồn được liệt kê rõ đường dẫn, phiên bản và lý do xóa. Thay đổi mục tiêu xóa cần duyệt lại. Xóa dữ liệu người dùng hoặc DB cần phê duyệt riêng cho đúng tập dữ liệu. Chỉ tự dọn tệp tạm thuộc task sau khi giữ bằng chứng và kiểm tra thay đổi chưa lưu. |
-| BR-3 · Secret | Owner hoặc công cụ quản lý bí mật thay credential. Engine có thể dùng backend khác đã được phép khi phù hợp; nếu buộc dùng credential lỗi thì báo tên tích hợp và chờ resume. Redact trước khi ghi log hoặc gửi ngữ cảnh. |
-| BR-4 · Chi phí | Tổng theo task ID qua mọi plan, retry và resume. Với trần cứng, giữ chỗ chi phí tối đa trước mỗi lượt trả phí, tính cả lượt đang chạy. Backend không xác định được giới hạn trên chỉ dùng khi chính sách chi phí cho phép. Hết ngân sách API thì chuyển sang backend local đã xác minh nếu làm được bước đó. Tăng trần cần chủ duyệt. |
-| BR-5 · Xung đột | Mỗi task có worktree riêng. Khi base đổi, chạy lại nghiệm thu liên quan của cả hai task. Nếu hai yêu cầu trái nhau, giữ hai kết quả và nêu điểm cần chủ chọn, kể cả khi Git tự merge sạch. |
-| BR-6 · Phạm vi | Mọi điều chỉnh trong repo sau duyệt phải giữ mục tiêu, quyền đã cấp và các điều kiện nghiệm thu. Không tự giảm kiểm thử để đạt kết quả. Mọi thay đổi có thể phát hành production tuân theo giới hạn ở phần 2. |
+## 4. Quy tắc nghiệp vụ và ngoại lệ
+
+| Quy tắc | Hành vi | Nguồn |
+|---|---|---|
+| BR-1 · Lặp tool | Cùng tool + đối số + kết quả + không tiến triển 3 lần liên tiếp → ngắt, đổi cách làm. Tối đa 2 lượt phục hồi/bước. | giữ v2.0 |
+| BR-2 · Xóa | Xóa file mã nguồn cần plan duyệt liệt kê đường dẫn + lý do. **Plans/ KHÔNG BAO GIỜ tự xóa.** Engine chỉ tự xóa tmp task sau khi giữ evidence và kiểm tra thay đổi chưa lưu. | 【MỚI】chốt 08/12 |
+| BR-3 · Secret | Redact trước khi ghi log/gửi ngữ cảnh. Credential chỉ cấp tại adapter cần. | giữ |
+| BR-4 · Chi phí | **Trần $5/TASK** (không phải per-plan, không phải per-attempt). Pool dùng chung qua mọi plan, retry, resume của task đó. Nâng trần chỉ qua confirmation prompt có lý do. Chạm trần → `waiting_approve`, dừng tại checkpoint. | 【MỚI】chốt 08/12 |
+| BR-5 · Xung đột repo | **Queue serialize per repo**: task mới đụng repo đang có task khác chạy/blocked → chờ queue, **merge to base first để confirm update rồi mới làm**, không để conflict. | 【MỚI】chốt 08/12 |
+| BR-6 · Phạm vi | Sau duyệt phải giữ mục tiêu, quyền, điều kiện nghiệm thu. Không tự giảm test để đạt kết quả. | giữ |
+| BR-7 · Retry code bug 【MỚI】 | **Tối đa 3 lần**, tracking theo **code bug** (loại lỗi này), không dùng chung trần với lỗi yêu cầu mơ hồ. |
+| BR-8 · Orchestrator model 【MỚI】 | `flow_engine/orchestrator.py` được GIỮ, nhưng engine phải **hỏi owner model nào dùng cho orchestrator trước khi làm việc**. |
 
 ## 5. Dữ liệu và tích hợp
 
-Ollama local-only là backend local mục tiêu. Chỉ xếp vào loại local đã xác minh khi server tắt cloud, có model trên máy và chạy thử thành công. Claude và AGY có năng lực riêng. Báo cáo ghi backend thực, khả năng quan sát tool, chi phí và kết quả. Tra bằng task ID luôn theo head, tra bằng plan ID trả đúng phiên bản. ID cũ có thể thiếu dữ liệu trước khi di trú. Chi tiết về bằng chứng khôi phục, quyền sở hữu dữ liệu và JSON tương thích nằm trong [thiết kế dữ liệu](DATABASE_DESIGN.md).
+- **Queue chính: SQLite WAL** (thay Redis). Redis, `resp.py`, docker-compose Redis, `REDIS_PASSWORD` thuộc phạm vi loại bỏ ở mốc này. Các bảng và giao dịch xem [DATABASE_DESIGN](DATABASE_DESIGN.md).
+- **Data không rời storage:** inference có thể dùng cloud backend mặc định (Claude/AGY) — chủ chốt "default cloud, local khi cần". **GitHub public repo Heizdoobert là đích push được phép**; task text được phép lên repo public đó. Ollama local (server 10.69.0.217, model `qwen4:35b-a3b`) dùng **1 slot FIFO toàn instance**, engine **tự kiểm tra local-only trong `flow-task doctor`**.
+- **Notification:** Telegram webhook gửi `task_id, status, price (chi phí), SHA/PR` khi task done/blocked/waiting_approve. Email `anhbop1403@gmail.com` qua **SMTP của owner**; nếu SMTP lỗi → **chỉ ghi log, không retry vô hạn**.
+- **Backup:** mỗi **10 task** một snapshot vào `/mnt/second_drive/storage` (folder sẽ được tạo), giữ **tối đa 1 tháng**, dùng SQLite Online Backup API + manifest.
+- **Log rotation:** giữ **tối đa 1 tháng** (rotation), không lưu vĩnh viễn — logs là bằng chứng nhưng quá 1 tháng được phép archive/xóa theo rotation.
+- **Audit log credential:** ghi cùng `logs/flow_engine.log` (JSON line, grep được), trường: `ts, backend, task_id, key_type` — **không bao giờ ghi giá trị key**.
 
-## 6. Phi chức năng, vận hành và nghiệm thu
+## 6. Phi chức năng, bảo mật, triển khai
 
-Linux là môi trường nghiệm thu đầu cuối. CI tiếp tục kiểm tra CLI trên Windows. Mặc định một lượt suy luận local trên toàn instance, FIFO giữa các task sẵn sàng, task chờ duyệt hoặc blocked nhường lượt. Đo bộ nhớ, độ trễ hàng đợi và tỷ lệ hoàn thành trước khi tăng song song. Một chủ instance, dịch vụ nội bộ bind loopback. Nhật ký ghi ai, task, bước, quyết định và thời điểm. Giữ cơ chế sandbox, quét secret, audit và giới hạn tần suất đang có. Thử phục hồi từ bản sao ngoài máy là điều kiện tuyên bố có thể chịu mất ổ đĩa. [Kiến trúc vận hành](ARCHITECTURE.md)
+- **Bảo mật tối thiểu (single-operator):** redact log, gitleaks trong CI, audit trail credential (BR ở §5), SSH của owner là đủ cho điều khiển từ xa — không thêm auth layer mới. Rate limit enqueue: không bắt buộc ở mốc này (single-operator, script tự kiểm soát).
+- **Hiệu năng:** đo và báo cáo sau khi đổi Redis→SQLite (thời gian xếp hàng, throughput). Không cam kết SLA cho tới khi có baseline trên máy đích.
+- **CI:** giữ matrix ubuntu/windows × python (3.9 trên ubuntu-22.04, 3.12) + gitleaks. **Windows vẫn được hỗ trợ và phát hành tag kèm cả 2 OS.**
+- **Phát hành:** semver (hiện 0.5.0), tag release cho Windows + Linux, CHANGELOG cập nhật mỗi release.
+- **Nghiệm thu:** chạy kịch bản trên repo thử, lưu task ID, SHA, backend thật, PR, chi phí. Một lần chạy thật đường local Ollama trước khi cam kết.
 
-### Hợp đồng nghiệm thu bản mục tiêu
+## 7. Gap đã xác minh (08/12, phục vụ milestone reliability)
 
-Chạy trong repo thử, dùng dữ liệu và credential thử. Các thao tác dưới đây là kịch bản phát hành, chưa phải kết quả kiểm thử của bản hiện tại.
-
-| Lệnh hoặc thao tác | Kết quả mong đợi | Tín hiệu thất bại |
+| Hạng mục | Trạng thái code | Ghi chú |
 |---|---|---|
-| Chạy doctor, gửi task sửa, duyệt plan rồi tra bằng ID cũ | Trước duyệt chỉ đọc. Sau duyệt hoàn tất bằng local đã xác minh, có SHA và báo cáo | Ghi repo trước duyệt, gọi cloud ngoài chính sách hoặc thiếu bằng chứng |
-| Duyệt ID/hash cũ sau khi tạo phiên bản mới | Từ chối, head mới vẫn chờ | Worker được phép chạy plan sai |
-| Cho tool lặp và cho tool đọc ba tệp khác nhau | Lượt lặp bị ngắt, cùng model thử lại có giới hạn. Việc đọc có tiến triển được tiếp tục | Lặp vô hạn hoặc ngắt nhầm luồng có tiến triển |
-| Ngắt listener sau khi remote nhận push hoặc PR, rồi khởi động lại | Cùng task ID tiếp tục từ checkpoint, chỉ một PR | Tạo trùng hoặc coi lỗi mạng là bằng chứng thao tác chưa xảy ra |
-| Dùng hết phần ngân sách trả phí rồi resume | Bước phù hợp hoàn tất bằng local, sổ chi phí giữ nguyên trần | Gọi thêm backend trả phí hoặc reset ngân sách |
-| Cho khóa Redis thử hết TTL rồi chạy script cũ với task ID | JSON đọc được, trạng thái cuối và head còn đúng | Trả unknown dù có bản ghi bền hoặc phá parser cũ |
-| Khôi phục bản sao vào thư mục trống, tra ID và kiểm tra SHA, báo cáo | Đối chiếu được snapshot, hiện rõ thời điểm khôi phục | ID mất liên kết hoặc thiếu artifact mà báo thành công |
-| Mở PR thử có CI bắt buộc rồi đổi SHA; kiểm tra repo tự deploy | Chỉ bàn giao theo SHA hợp lệ. Dừng ở PR khi merge sẽ tự deploy production | Dùng CI của commit cũ hoặc kích hoạt production |
+| Ollama adapter | CHƯA CÓ (grep = 0) | Phải xây mới, không phải verify |
+| SQLite chỉ mục | 4/8 bảng (`task, delivery, task_status, plan_version`) | Thiết kế đủ cho reliability: thêm `cost_entry`, `approval`; `effect/artifact/event` theo dõi để chốt sau |
+| Budget enforcement | Chỉ `FLOW_MAX_USD` per-attempt (engine.py:224) | Chưa phải per-task pool qua mọi plan/retry/resume |
+| Redis dependency | Còn (`resp.py`, docker-compose) | Thay bằng SQLite theo quyết định chủ |
+| Orchestrator routing table | Wire qua cli.py, trỏ model NVIDIA/z-ai/mistral | Giữ, nhưng phải hỏi owner model trước khi dùng (BR-8) |
+| Webhook/Telegram, email SMTP | CHƯA CÓ | Xây mới ở mốc này |

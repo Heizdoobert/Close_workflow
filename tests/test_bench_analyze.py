@@ -122,7 +122,7 @@ def test_turn_is_used_for_step_class(analyze_dir, capsys):
     write_trace(d, 't1', [{'kind': 'tool', 'step': 7, 'turn': 1, 'tool': 'Read', 'file': 'flow_engine/method.py'},
                           {'kind': 'tool', 'step': 7, 'turn': 2, 'tool': 'Edit', 'file': 'flow_engine/gate.py'},
                           {'kind': 'accept', 'exit': 1, 'out': 'x'}])
-    assert bench._failing_step_class(d / 'trace' / 't1.jsonl') == (2, 'gates')
+    assert bench._failing_step_class(d / 'trace' / 't1.jsonl') == (2, 'gates', 0)
     assert bench.cmd_analyze([]) == 0
     assert 'gates: 1 failing: t1 [turn 2]' in capsys.readouterr().out.splitlines()
 
@@ -159,7 +159,7 @@ def test_denied_call_in_last_turn_is_backends(analyze_dir):
                           {'kind': 'tool', 'step': 1, 'turn': 2, 'tool': 'Bash', 'file': 'flow_engine/gate.py',
                            'denied': True},
                           {'kind': 'accept', 'exit': 1, 'out': 'x'}])
-    assert bench._failing_step_class(d / 'trace' / 't1.jsonl') == (2, 'backends')
+    assert bench._failing_step_class(d / 'trace' / 't1.jsonl') == (2, 'backends', 1)
 
 
 def test_denied_call_in_earlier_turn_keeps_file_class(analyze_dir):
@@ -167,7 +167,7 @@ def test_denied_call_in_earlier_turn_keeps_file_class(analyze_dir):
     write_trace(d, 't1', [{'kind': 'tool', 'step': 1, 'turn': 1, 'tool': 'Bash', 'file': '', 'denied': True},
                           {'kind': 'tool', 'step': 1, 'turn': 2, 'tool': 'Edit', 'file': 'flow_engine/gate.py'},
                           {'kind': 'accept', 'exit': 1, 'out': 'x'}])
-    assert bench._failing_step_class(d / 'trace' / 't1.jsonl') == (2, 'gates')
+    assert bench._failing_step_class(d / 'trace' / 't1.jsonl') == (2, 'gates', 0)
 
 
 def test_denied_must_be_true_not_truthy(analyze_dir):
@@ -175,7 +175,7 @@ def test_denied_must_be_true_not_truthy(analyze_dir):
     write_trace(d, 't1', [{'kind': 'tool', 'step': 1, 'turn': 1, 'tool': 'Edit', 'file': 'flow_engine/gate.py',
                            'denied': 'yes'},
                           {'kind': 'accept', 'exit': 1, 'out': 'x'}])
-    assert bench._failing_step_class(d / 'trace' / 't1.jsonl') == (1, 'gates')
+    assert bench._failing_step_class(d / 'trace' / 't1.jsonl') == (1, 'gates', 0)
     assert bench._denied(d / 'trace' / 't1.jsonl') == 0
 
 

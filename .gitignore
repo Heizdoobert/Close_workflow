@@ -1,4 +1,6 @@
 .env
+.env.bak*
+queue.sqlite3*
 *.log
 logs/
 listener.log
