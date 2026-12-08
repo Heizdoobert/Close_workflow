@@ -96,8 +96,8 @@ def chain():
 
 
 def _require_sandbox():
-    if sandbox.available() != 'bwrap' and os.environ.get('FLOW_BENCH_UNSANDBOXED') != '1':
-        raise BenchError('bench run needs the bwrap sandbox (bubblewrap); set FLOW_BENCH_UNSANDBOXED=1 to run without it')
+    if sandbox.backend_name() is None and os.environ.get('FLOW_BENCH_UNSANDBOXED') != '1':
+        raise BenchError('bench run needs a usable sandbox (bwrap or kiri); set FLOW_BENCH_UNSANDBOXED=1 to run without it')
 
 
 def run_task(task_dir, n):
@@ -114,7 +114,7 @@ def run_task(task_dir, n):
                                      trace)
         _relative_events(events, repo)
         accept_path = str((task_dir / 'accept.sh').resolve())
-        argv = sandbox.wrap(['bash', accept_path], str(repo), claude=False) if sandbox.available() == 'bwrap' and os.environ.get('FLOW_GATE_SANDBOX') != '0' else ['bash', accept_path]
+        argv = sandbox.wrap(['bash', accept_path], str(repo), claude=False) if sandbox.available() is not None and os.environ.get('FLOW_GATE_SANDBOX') != '0' else ['bash', accept_path]
         env = {'PATH': os.environ.get('PATH', ''), 'HOME': tmp, 'LANG': 'C.UTF-8'}
         try:
             p = subprocess.run(argv, cwd=str(repo), capture_output=True, text=True, timeout=300, env=env)

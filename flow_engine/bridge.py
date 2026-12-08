@@ -81,45 +81,51 @@ def _mcp_post(payload: dict, with_session: bool, timeout: float):
         return resp.status, dict(resp.headers), resp.read()
 
 
-def _mcp_parse(headers: dict, body: bytes):
-    """Last valid JSON payload of an SSE stream, a JSON document, or None for an empty 2xx body."""
+def _mcp_parse(headers: dict, body: bytes, req_id: int):
+    """Read the JSON-RPC response correlated to this request."""
     ctype = ""
     for k, v in (headers or {}).items():
         if k.lower() == "content-type":
             ctype = (v or "").lower()
-    text = body.decode("utf-8", errors="replace") if body else ""
+    text = body.decode("utf-8")
     stripped = text.lstrip()
     if "text/event-stream" in ctype or stripped.startswith("event:") or stripped.startswith("data:"):
-        last = None
-        for line in text.splitlines():
-            line = line.strip()
-            if not line.startswith("data:"):
-                continue
-            chunk = line[len("data:"):].strip()
-            if not chunk or chunk == "[DONE]":
-                continue
+        for event in text.replace("\r\n", "\n").replace("\r", "\n").split("\n\n"):
+            chunk = "\n".join(line[5:] for line in event.split("\n") if line.startswith("data:"))
             try:
-                last = json.loads(chunk)
+                reply = json.loads(chunk)
             except ValueError:
                 continue
-        if last is None:
-            raise ValueError("SSE stream carried no valid JSON payload")
-        return last
-    if not text.strip():
-        return None
-    return json.loads(text)
+            if isinstance(reply, dict) and "method" not in reply and type(reply.get("id")) is int and reply["id"] == req_id:
+                break
+        else:
+            raise ValueError("SSE stream missing matching response")
+    else:
+        reply = json.loads(text)
+    if (not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0" or "method" in reply
+            or type(reply.get("id")) is not int or reply["id"] != req_id
+            or ("result" in reply) == ("error" in reply)):
+        raise ValueError("Invalid MCP response")
+    return reply
 
 
 def _mcp_handshake() -> None:
-    """initialize + notifications/initialized (200/202 empty body accepted). Caller holds _MCP_LOCK with ready False."""
+    """Negotiate a tools session before notifying the server. Caller holds _MCP_LOCK."""
     _MCP_SESSION["nonce"] += 1
     req_id = _MCP_SESSION["nonce"]
-    _status, headers, _body = _mcp_post(
+    _status, headers, body = _mcp_post(
         {"jsonrpc": "2.0", "id": req_id, "method": "initialize",
          "params": {"protocolVersion": _MCP_PROTOCOL,
                     "clientInfo": {"name": "flow-engine-bridge", "version": "0.5.0"},
                     "capabilities": {}}},
         with_session=False, timeout=30)
+    reply = _mcp_parse(headers, body, req_id)
+    result = reply.get("result")
+    if not isinstance(result, dict) or result.get("protocolVersion") != _MCP_PROTOCOL:
+        raise ValueError("MCP protocol version not negotiated")
+    capabilities = result.get("capabilities")
+    if not isinstance(capabilities, dict) or not isinstance(capabilities.get("tools"), dict):
+        raise ValueError("MCP server did not advertise tools")
     for k, v in (headers or {}).items():
         if k.lower() == "mcp-session-id":
             _MCP_SESSION["id"] = v
@@ -129,13 +135,17 @@ def _mcp_handshake() -> None:
     _MCP_SESSION["ready"] = True
 
 
+_UNCONFIRMED = "MCP tool outcome unconfirmed"
+
+
 def _mcp_call(tool: str, arguments: dict, timeout: float = 60):
-    """tools/call with lazy handshake and session-expiry (400/404) re-handshake + retry. Returns (ok, result, reason); never raises."""
+    """Call a tool after handshake. Retry expired sessions once. Return (ok, result, reason)."""
     url = _mcp_url()
     if not url:
         return False, "", "MCP off: FLOW_MCP_URL empty"
     if not _mcp_key():
         return False, "", "MCP off: no FLOW_MCP_API_KEY / SUPERGATEWAY_API_KEY"
+    dispatched = False
     try:
         with _MCP_LOCK:
             if not _MCP_SESSION["ready"] or _MCP_SESSION["url"] != url:
@@ -146,21 +156,26 @@ def _mcp_call(tool: str, arguments: dict, timeout: float = 60):
             payload = {"jsonrpc": "2.0", "id": req_id, "method": "tools/call",
                        "params": {"name": tool, "arguments": arguments}}
             try:
+                dispatched = True
                 _status, headers, body = _mcp_post(payload, with_session=True, timeout=timeout)
             except urllib.error.HTTPError as e:
-                if e.code not in (400, 404) or not _MCP_SESSION.get("id"):
+                if e.code in (401, 403):
+                    return False, "", "MCP authorization rejected"
+                retry_read = e.code == 400 and tool in ("agent_memory_search", "agent_memory_recipe_get")
+                if (e.code != 404 and not retry_read) or not _MCP_SESSION.get("id"):
                     raise
+                dispatched = False
                 _MCP_SESSION["id"], _MCP_SESSION["ready"] = None, False
                 _mcp_handshake()
+                dispatched = True
                 _status, headers, body = _mcp_post(payload, with_session=True, timeout=timeout)
-            result = _mcp_parse(headers, body)
-    except Exception as e:  # network, auth, timeout, parse: the caller falls back to the CLI
-        return False, "", str(e)
-    if isinstance(result, dict) and result.get("error"):
-        return False, "", "MCP error: %s" % result["error"]
-    inner = result.get("result") if isinstance(result, dict) else None
-    if isinstance(inner, dict) and inner.get("isError"):
-        return False, "", "MCP tool reported an error"
+            result = _mcp_parse(headers, body, req_id)
+    except Exception:
+        return False, "", _UNCONFIRMED if dispatched else "MCP handshake failed"
+    inner = result.get("result")
+    if (not isinstance(inner, dict) or not isinstance(inner.get("content"), list)
+            or inner.get("isError", False) is not False):
+        return False, "", _UNCONFIRMED
     return True, result, ""
 
 
@@ -247,13 +262,13 @@ def learn(task_id, message, result):
         return
     text = f"task: {message[:150]} -> {result[:300]}"
     ok, _r, _reason = _mcp_call("agent_memory_index", {"task_id": f"flow-{task_id}", "text": text}, timeout=60)
-    if not ok:
+    if not ok and _reason != _UNCONFIRMED:
         run_agent("memory", "index", "--id", f"flow-{task_id}", "--category", "core_knowledge", "--content", text, timeout=60)
 
 
 def record_recipe(names, text):
     ok, _r, _reason = _mcp_call("agent_memory_recipe_record", {"key": f"flow-gate:{names}", "recipe": text}, timeout=60)
-    if not ok:
+    if not ok and _reason != _UNCONFIRMED:
         run_agent("memory", "recipe-record", "--key", f"flow-gate:{names}", "--recipe", text, timeout=60)
 
 

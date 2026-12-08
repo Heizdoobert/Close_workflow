@@ -200,7 +200,7 @@ def _run_gates(root, allowed):
         from flow_engine import agents  # inside the function: agents imports sandbox and secrets, so a top-level import would cycle
         timeout = int(os.environ.get("FLOW_GATE_TESTS_TIMEOUT", "1200"))
         cmd = [sys.executable, "-m", "pytest", "-q", "-x", "--no-header"]
-        if shutil.which("bwrap") is not None and sandbox.available() == "bwrap" and os.environ.get("FLOW_GATE_SANDBOX") != "0":
+        if sandbox.available() is not None and os.environ.get("FLOW_GATE_SANDBOX", "1") != "0":
             cmd = sandbox.wrap(cmd, root, claude=False)
         with agents.slot():
             r = _run(root, cmd, timeout=timeout, env=no_secret_env())

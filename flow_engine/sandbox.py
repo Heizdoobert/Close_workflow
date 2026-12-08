@@ -7,32 +7,27 @@ secret directories and files listed in SECRET_DIRS and SECRET_FILES below, and t
 credentials under ~/.claude and ~/.claude.json, and the network.
 wrap(..., claude=False) hides ~/.claude and ~/.claude.json instead, for test code and acceptance commands that must not read them.
 Commit and tag signing is off inside the sandbox because the signing keys are hidden, and agents must not sign as the user.
-Without bwrap nothing stops a write; plan.py's escaping_paths post-check after each step is the only guard.
+Kiri runs a local Linux toolchain image selected by FLOW_KIRI_IMAGE. It binds the worktree at /workspace
+and starts with an empty home, adding Claude's config and auth variables only for Claude commands.
+With no usable sandbox, plan.py's escaping_paths post-check after each step is the only write guard.
 agy is not wrapped: its own sandbox already mounts only /mnt/second_drive and /tmp. opencode is not wrapped either.
-So the secret paths are hidden from claude only: agy, opencode and any run without bwrap can still read them,
+So the secret paths are hidden from sandboxed commands only: agy, opencode and any unsandboxed run can still read them,
 and a secret path inside the bound worktree is not hidden.
 """
 
+from __future__ import annotations
+
+import csv
 import functools
 import hashlib
+import io
 import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
-
-
-@functools.lru_cache(maxsize=None)
-def available():
-    """'bwrap' when bubblewrap can really create a sandbox here (on PATH is not enough: user namespaces may be blocked), else None."""
-    if os.name == "nt" or not shutil.which("bwrap"):
-        return None
-    try:
-        p = subprocess.run(["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "true"], capture_output=True, timeout=10)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return "bwrap" if p.returncode == 0 else None
 
 
 def _claude_homes():
@@ -107,19 +102,124 @@ def _claude_hidden():
     return out
 
 
-def wrap(argv, workdir, claude=True):
-    """argv prefixed with bwrap: read-only /, read-write /tmp, the worktree and claude's config, secret paths hidden. Callers check available() first.
-    claude=False (test code, acceptance, bench accept.sh) hides claude's config instead of binding it."""
-    wd = str(Path(workdir).resolve())
-    cmd = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--bind", "/tmp", "/tmp", "--bind", wd, wd]
-    if claude:
-        for p in _claude_homes():
-            cmd += ["--bind", str(p), str(p)]
-    else:
-        cmd += _claude_hidden()
-    cmd += _hidden(wd)
-    cmd += _no_signing(wd)
-    return cmd + ["--die-with-parent", "--"] + list(argv)
+class _BwrapAdapter:
+    @staticmethod
+    def probe(exe: str) -> bool:
+        result = subprocess.run([exe, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "true"],
+                                capture_output=True, timeout=10)
+        return result.returncode == 0
+
+    @staticmethod
+    def wrap(argv, workdir, claude: bool = True) -> list[str]:
+        wd = str(Path(workdir).resolve())
+        cmd = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--bind", "/tmp", "/tmp", "--bind", wd, wd]
+        if claude:
+            for p in _claude_homes():
+                cmd += ["--bind", str(p), str(p)]
+        else:
+            cmd += _claude_hidden()
+        cmd += _hidden(wd)
+        cmd += _no_signing(wd)
+        return cmd + ["--die-with-parent", "--"] + list(argv)
+
+
+class _KiriAdapter:
+    """Run commands in a fresh Linux container using a local FLOW_KIRI_IMAGE."""
+
+    options = ("run", "--rm", "-i", "--pull=never", "--read-only", "--cap-drop=ALL",
+               "--security-opt=no-new-privileges", "--tmpfs", "/tmp",
+               "--tmpfs", "/flow-home:mode=1777", "--env", "HOME=/flow-home")
+
+    @staticmethod
+    def probe(exe: str) -> bool:
+        image = os.environ.get("FLOW_KIRI_IMAGE")
+        if not image:
+            return False
+        result = subprocess.run([exe, *_KiriAdapter.options, "--entrypoint", "true", "--", image],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+        return result.returncode == 0
+
+    @staticmethod
+    def _mount(source, target, readonly=False):
+        # Docker parses --mount as CSV. Quote source paths containing commas.
+        spec = io.StringIO()
+        fields = ["type=bind", "source=" + str(source), "target=" + target]
+        if readonly:
+            fields.append("readonly")
+        csv.writer(spec).writerow(fields)
+        return ["--mount", spec.getvalue().rstrip("\r\n")]
+
+    @staticmethod
+    def wrap(argv, workdir, claude: bool = True) -> list[str]:
+        exe = shutil.which("kiri")
+        image = os.environ.get("FLOW_KIRI_IMAGE")
+        if not exe or not image:
+            raise RuntimeError("kiri requires a local FLOW_KIRI_IMAGE")
+        wd = Path(workdir).resolve(strict=True)
+        cmd = [exe, *_KiriAdapter.options, "--workdir", "/workspace"]
+        cmd += _KiriAdapter._mount(wd, "/workspace")
+        if claude:
+            from flow_engine.secrets import KEEP_AUTH
+            for path in _claude_homes():
+                cmd += _KiriAdapter._mount(path, "/flow-home/" + path.name)
+            for name in KEEP_AUTH:
+                cmd += ["--env", name]
+        program, *args = argv
+        if program == sys.executable:
+            program = "python"
+        if program == "bash" and len(args) == 1 and Path(args[0]).is_absolute():
+            script = Path(args[0]).resolve(strict=True)
+            if script.is_relative_to(wd):
+                args = ["/workspace/" + script.relative_to(wd).as_posix()]
+            else:
+                cmd += _KiriAdapter._mount(script, "/flow-accept.sh", readonly=True)
+                args = ["/flow-accept.sh"]
+        return [*cmd, "--entrypoint", program, "--", image, *args]
+
+
+_BACKENDS = {"bwrap": _BwrapAdapter, "kiri": _KiriAdapter}
+
+
+def _name(want, os_name):
+    if want == "auto":
+        return "kiri" if os_name == "nt" else "bwrap"
+    return want
+
+
+@functools.lru_cache(maxsize=16)
+def _probe(want, os_name, exe_path, image=None):
+    name = _name(want, os_name)
+    try:
+        return name if _BACKENDS[name].probe(exe_path) else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def available() -> str | None:
+    """Return a usable backend for the current environment."""
+    want = os.environ.get("FLOW_SANDBOX", "auto").lower()
+    name = _name(want, os.name)
+    if name not in _BACKENDS or (name == "bwrap" and os.name == "nt"):
+        return None
+    exe = shutil.which(name)
+    if not exe:
+        return None
+    if name == "kiri":
+        return _probe(want, os.name, exe, os.environ.get("FLOW_KIRI_IMAGE"))
+    return _probe(want, os.name, exe)
+
+
+def backend_name() -> str | None:
+    name = available()
+    return name if name in _BACKENDS else None
+
+
+def wrap(argv, workdir, claude: bool = True) -> list[str]:
+    """Wrap a command with the selected backend and its credential policy."""
+    name = backend_name()
+    if name is None:
+        raise RuntimeError("no usable sandbox backend")
+    return _BACKENDS[name].wrap(argv, workdir, claude=claude)
 
 
 _warned = False
@@ -133,4 +233,4 @@ def warn_no_sandbox():
     _warned = True
     from flow_engine import engine  # lazy: engine imports agents, which imports this module
     engine.log(json.dumps({"ts": engine.now(), "event": "sandbox", "level": "warning", "sandbox": None,
-                           "message": "no bwrap: sub-agent writes are only checked after each step by escaping_paths in plan.py"}))
+                           "message": "no sandbox: sub-agent writes are only checked after each step by escaping_paths in plan.py"}))
