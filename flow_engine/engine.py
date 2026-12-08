@@ -80,7 +80,11 @@ def now():
 
 
 def redis():
-    return Redis(os.environ.get("REDIS_HOST", "localhost"), os.environ.get("REDIS_PORT", 6379), os.environ.get("REDIS_PASSWORD") or None)
+    """SRS v3.0: the SQLite queue store is the default broker; FLOW_QUEUE=redis opts back in."""
+    from flow_engine import queue_store
+    if os.environ.get("FLOW_QUEUE", "sqlite").strip().lower() in ("redis", "tcp"):
+        return Redis(os.environ.get("REDIS_HOST", "localhost"), os.environ.get("REDIS_PORT", 6379), os.environ.get("REDIS_PASSWORD") or None)
+    return queue_store.SqliteQueue(ROOT / "queue.sqlite3")
 
 
 def log(line):

@@ -130,6 +130,7 @@ def test_cli_message_and_enqueue(fake_redis, capsys, monkeypatch):
 
 
 def test_cli_redis_down_is_a_clean_error(monkeypatch, capsys):
+    monkeypatch.setenv("FLOW_QUEUE", "redis")  # this test exercises the opt-in Redis broker path
     monkeypatch.setenv("REDIS_PORT", "1")
     assert cli.main(["x", "--confirm"]) == 1
     assert "Failed to reach Redis" in capsys.readouterr().err
