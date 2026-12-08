@@ -581,6 +581,10 @@ def _cancel_remote(state, pid):
     if not repo:
         return
     try:
+        # Owner: "commit first before working" — never let reset --hard destroy uncommitted work.
+        git(repo, "add", "-A", check=False)
+        git(repo, "-c", "user.name=flow-engine", "-c", "user.email=flow@engine.local",
+            "commit", "-q", "-m", f"flow cancel: WIP before revert ({pid})", check=False)
         base = state.get("base") or ""
         if base:
             git(repo, "reset", "--hard", base, check=False)  # revert local commits back to the plan base
@@ -1533,7 +1537,7 @@ def diagnose(tid):
     """SRS v3.0 Part 3: `resume` must find the blocked reason itself. Classify a task's state into
     an actionable diagnosis: budget, CI, triage signature, stale runner, or unknown. Returns one
     line per finding plus a suggested next action."""
-    import sqlite3 as _sq
+    from flow_engine.secrets import redact
     findings, action = [], "none needed"
     try:
         st = engine.status(tid)
@@ -1541,7 +1545,7 @@ def diagnose(tid):
         return [f"task {tid}: status lookup failed: {type(e).__name__}: {e}", "action: run flow-task doctor"]
     status = st.get("status", "unknown")
     findings.append(f"task {tid}: status={status}")
-    err = (st.get("error") or "")
+    err = redact(st.get("error") or "")  # an error string can echo a credential (EVAL #5)
     if status == "waiting_approve" or "budget pool spent" in err:
         findings.append("reason: per-task budget pool is spent (BR-4)")
         action = f"raise it with a reason: flow-task budget {tid} --raise <USD> --reason \"why\""

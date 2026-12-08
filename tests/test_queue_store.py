@@ -41,6 +41,15 @@ def test_ttl_expires_keys(q):
     assert q.call("GET", "k") is None
 
 
+def test_ttl_expires_hash_keys(q):
+    """EVAL #2: an expired hash key must read as empty, like Redis — the companion TTL drives it."""
+    q.call("HSET", "taskstate:9", "status", "running")
+    q.call("EXPIRE", "taskstate:9", 1)
+    assert q.call("HGETALL", "taskstate:9")  # alive now
+    time.sleep(1.1)
+    assert q.call("HGETALL", "taskstate:9") == []  # expired: empty, not stale data
+
+
 def test_incr_counts_and_tracks(q):
     assert q.call("INCR", "rl:me") == 1
     assert q.call("INCR", "rl:me") == 2

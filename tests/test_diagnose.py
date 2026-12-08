@@ -34,3 +34,11 @@ def test_diagnose_done_is_quiet(fake_redis):
 def test_diagnose_unknown_task(fake_redis):
     out = "\n".join(plan.diagnose("999999"))
     assert "status=unknown" in out or "unknown" in out.lower()
+
+
+def test_diagnose_redacts_secrets_in_error(fake_redis):
+    """EVAL #5: an error string that echoes a credential must be masked before it is shown."""
+    _save("5", status="failed", error="auth failed: api key sk-ant-abcdef1234567890 rejected")
+    out = "\n".join(plan.diagnose("5"))
+    assert "sk-ant-abcdef1234567890" not in out
+    assert "REDACTED" in out

@@ -17,6 +17,10 @@ class QueueError(Exception):
     """Raised for commands the store cannot serve (unknown verb) or a corrupt store."""
 
 
+# Reserved prefix for the kv companion rows that carry a hash key's TTL (see _cmd_EXPIRE/_prune).
+_TTL_PREFIX = "__flowttl__:"
+
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY, value TEXT NOT NULL,
@@ -50,12 +54,25 @@ class SqliteQueue:
     # -- internals ---------------------------------------------------------
 
     def _prune(self, db, key=None):
+        # A key is expired when its kv companion row is past expires_at. Hash storage has no TTL of
+        # its own: _cmd_EXPIRE records it under a reserved "__flowttl__<key>" row. Cleanup must
+        # collect the expired hash keys BEFORE deleting the ttl rows that mark them (EVAL #2).
+        # (ASCII prefix on purpose: SQLite treats a leading NUL byte as end-of-string for TEXT.)
         if key is not None:
+            expired = db.execute("SELECT 1 FROM kv WHERE key=? AND expires_at IS NOT NULL AND expires_at < ?",
+                                (_TTL_PREFIX + key, time.time())).fetchone()
             db.execute("DELETE FROM kv WHERE key=? AND expires_at IS NOT NULL AND expires_at < ?",
                        (key, time.time()))
-            db.execute("DELETE FROM hashes WHERE key=? ", (key,))  # hash keys carry their TTL separately
+            if expired:
+                db.execute("DELETE FROM hashes WHERE key=?", (key,))
+                db.execute("DELETE FROM kv WHERE key=?", (_TTL_PREFIX + key,))
         else:
+            dead = [r[0] for r in db.execute(
+                "SELECT substr(key, ?) FROM kv WHERE kind='ttl' AND expires_at IS NOT NULL AND expires_at < ?",
+                (len(_TTL_PREFIX) + 1, time.time()))]
             db.execute("DELETE FROM kv WHERE expires_at IS NOT NULL AND expires_at < ?", (time.time(),))
+            if dead:
+                db.execute(f"DELETE FROM hashes WHERE key IN ({','.join('?' * len(dead))})", dead)
 
     def _ttl(self, db, key, ttl):
         db.execute("UPDATE kv SET expires_at=? WHERE key=? AND (expires_at IS NULL OR expires_at < ?)",
@@ -117,6 +134,7 @@ class SqliteQueue:
 
     def _cmd_HGETALL(self, key):
         with _tx(self.db_path) as db:
+            self._prune(db)  # an expired hash key must read as empty, like Redis (EVAL #2)
             rows = db.execute("SELECT field, value FROM hashes WHERE key=? ORDER BY rowid", (key,)).fetchall()
         out = []
         for field, value in rows:
@@ -127,10 +145,11 @@ class SqliteQueue:
         with _tx(self.db_path) as db:
             self._prune(db)
             db.execute("UPDATE kv SET expires_at=? WHERE key=?", (time.time() + float(ttl), key))
-            # hashes have no TTL row of their own: record expiry in a companion kv entry
+            # hashes have no TTL row of their own: record expiry in a companion kv entry under a
+            # reserved keyspace so _prune can find it without colliding with a same-named str key
             db.execute("""INSERT INTO kv(key, value, kind, expires_at) VALUES (?, '', 'ttl', ?)
                           ON CONFLICT(key) DO UPDATE SET expires_at=excluded.expires_at""",
-                       (key, time.time() + float(ttl)))
+                       (_TTL_PREFIX + key, time.time() + float(ttl)))
         return 1
 
     def _cmd_INCR(self, key):
