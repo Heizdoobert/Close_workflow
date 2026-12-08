@@ -26,6 +26,10 @@ USAGE = ('usage: flow-task "<task message>"      store a task (with FLOW_EXEC=1 
          "       flow-task triage [--apply]   classify failed tasks and optionally requeue eligible tasks\n"
          "       flow-task cleanup [--older-than DAYS] [--apply]   archive old logs and plans\n"
          "       flow-task recover   resume plans whose runner died (no listener needed) and kill their orphan agent groups\n"
+         "       flow-task diagnose <task_id>   find why a task is blocked (budget, CI, stale runner) and the next action\n"
+         "       flow-task budget <task_id> [--raise USD --reason \"why\"]   show or raise the per-task spend pool (BR-4)\n"
+         "       flow-task notify <status> [detail]   test the Telegram/SMTP notification channels\n"
+         "       flow-task backup [--verify SNAP]   snapshot the durable stores to the backup root (every N tasks, listener does it)\n"
          "       flow-task clean [--older-than DAYS] [--result-branches]   remove finished plans' worktrees and flowstep/* branches (never a running plan)\n"
          '       flow-task bench run | compare | analyze | change   harness: run the bench tasks, diff runs, group failures, record a change\n'
          "       flow-task doctor also reports the sandbox (bwrap) and gitleaks lines: a missing one is a warning, not a failure\n"
@@ -273,6 +277,18 @@ def main(argv=None):
                 except (IndexError, ValueError):
                     raise plan.PlanError("usage: flow-task cleanup [--older-than DAYS] [--apply]")
             print("\n".join(cleanup.run(apply="--apply" in rest, plan_age_days=older)))
+            return 0
+        if cmd == "backup" and rest:
+            from flow_engine import backup
+            if "--verify" in rest and len(rest) >= 2:
+                ok, problems = backup.verify(Path(rest[rest.index("--verify") + 1]))
+                print("OK" if ok else "FAIL: " + "; ".join(problems))
+                return 0 if ok else 1
+            snap = backup.snapshot()
+            print(str(snap) if snap else "nothing to back up")
+            removed = backup.prune()
+            if removed:
+                print(f"pruned {len(removed)} old snapshot(s)")
             return 0
         if cmd == "diagnose" and rest:
             for line in plan.diagnose(rest[0]):
