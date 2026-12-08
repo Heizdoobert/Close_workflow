@@ -312,6 +312,13 @@ def _rewards(n):
     return {name: int(item.get('reward', 0)) for name, item in data['tasks'].items()}
 
 
+def _denied_at(trace_path, turn=None):
+    """Denied tool events. turn=None counts the whole task; a turn number counts only that turn
+    (bench-todo: the analyze label used to mix a per-turn turn number with a whole-task denied count)."""
+    return sum(1 for item in _tool_events(trace_path)
+               if item.get('denied') is True and (turn is None or item.get('turn', item.get('step', 0)) == turn))
+
+
 def _check_manifest(manifest, n):
     bad = BenchError(f'bad manifest for run {n}')
     if not isinstance(manifest, dict):
@@ -356,14 +363,14 @@ def cmd_compare(rest):
     if n is None:
         raise BenchError('no run yet: flow-task bench run')
     _warn_incomplete(n)
-    cur_tasks = _load_results(n)['tasks']
-    cur = _rewards(n)
+    cur_parsed = _load_results(n)          # bench-todo: read each results.json once, not twice
     if n - 1 < 1 or not _is_complete(RUNS / str(n - 1) / 'results.json'):
         print('no previous run to compare with (run N is the first)')
         print('NEXT: flow-task bench analyze')
         return 0
-    prev_tasks = _load_results(n - 1)['tasks']
-    prev = _rewards(n - 1)
+    cur_tasks, cur = cur_parsed['tasks'], {name: int(item.get('reward', 0)) for name, item in cur_parsed['tasks'].items()}
+    prev_parsed = _load_results(n - 1)
+    prev_tasks, prev = prev_parsed['tasks'], {name: int(item.get('reward', 0)) for name, item in prev_parsed['tasks'].items()}
     flips = []
     for name in sorted(set(prev) | set(cur)):
         a = prev.get(name, 0)
@@ -391,12 +398,14 @@ def cmd_compare(rest):
     risk = set(manifest.get('risk', [])) if manifest is not None else set()
     expected = [name for name in regression_names if name in risk]
     unexpected = [name for name in regression_names if name not in risk]
-    if manifest is not None and regressions:
+    if regressions:
         print(f'regressions: {len(expected)} expected (in --risk), {len(unexpected)} unexpected')
         if expected:
             print(f'  expected: {", ".join(expected)}')
         if unexpected:
             print(f'  unexpected: {", ".join(unexpected)}')
+    if manifest is None and unexpected:
+        print('no manifest for run N: every regression is counted unexpected — record one with flow-task bench change --risk to judge them')
     predicted_flip = None
     reason = ''
     restore = False
@@ -464,17 +473,18 @@ def _denied(trace_path):
 def _failing_step_class(trace_path):
     lines = _tool_events(trace_path)
     if not lines:
-        return 0, 'unclassified'
+        return 0, 'unclassified', 0
     def turn_of(item):
         return item.get('turn', item.get('step', 0))
 
     turn = turn_of(lines[-1])
     last = [line for line in lines if turn_of(line) == turn]
-    if any(line.get('denied') is True for line in last):
-        return turn, 'backends'
+    turn_denied = sum(1 for line in last if line.get('denied') is True)
+    if turn_denied:
+        return turn, 'backends', turn_denied
     touched = [line.get('file', '') for line in last if line.get('file')]
     cls = next((c for c in (class_of(f) for f in touched) if c is not None), 'unclassified')
-    return turn, cls
+    return turn, cls, turn_denied
 
 
 def cmd_analyze(rest):
@@ -491,9 +501,8 @@ def cmd_analyze(rest):
     groups = {}
     for task in failing:
         trace_path = RUNS / str(n) / 'trace' / f'{task}.jsonl'
-        turn, cls = _failing_step_class(trace_path)
-        denied = _denied(trace_path)
-        label = f'[turn {turn}, {denied} denied]' if denied else f'[turn {turn}]'
+        turn, cls, turn_denied = _failing_step_class(trace_path)
+        label = f'[turn {turn}, {turn_denied} denied]' if turn_denied else f'[turn {turn}]'
         groups.setdefault(cls, []).append((task, label))
     order = sorted(groups, key=lambda c: (-len(groups[c]), c))
     for cls in order:
