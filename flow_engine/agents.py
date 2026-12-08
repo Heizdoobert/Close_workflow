@@ -301,6 +301,8 @@ def run_claude(model, prompt, o):
     # ponytail: --setting-sources project + strict MCP + no slash commands cuts a ~125k-token session preamble to ~7k
     cmd = [exe, "-p", "--model", model, "--output-format", "json", "--no-session-persistence", "--max-budget-usd", f"{o.budget:.2f}",
            "--setting-sources", "project", "--strict-mcp-config", "--disable-slash-commands", "--tools", o.tools]
+    if os.environ.get("FLOW_CLAUDE_EFFORT"):  # low|medium|high|xhigh|max; unset = the CLI default
+        cmd += ["--effort", os.environ["FLOW_CLAUDE_EFFORT"]]
     if "Edit" in o.tools or "Write" in o.tools or "Bash" in o.tools:
         cmd += ["--permission-mode", "acceptEdits", "--allowedTools", BASH_ALLOW]
     if isinstance(o.events, list):
