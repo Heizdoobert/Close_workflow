@@ -39,8 +39,11 @@ CREATE INDEX IF NOT EXISTS hashes_key ON hashes(key);
 def _tx(db_path):
     with closing(sqlite3.connect(db_path, timeout=10)) as db, db:
         db.execute("PRAGMA busy_timeout=10000")
-        db.execute("BEGIN IMMEDIATE")
+        # Schema DDL must run OUTSIDE the explicit transaction: sqlite3.executescript issues an
+        # implicit COMMIT before running its script, which would silently end BEGIN IMMEDIATE
+        # (same pitfall as EVAL #3, fixed here too). DDL is idempotent (IF NOT EXISTS).
         db.executescript(_SCHEMA)
+        db.execute("BEGIN IMMEDIATE")
         yield db
 
 
@@ -179,6 +182,8 @@ class SqliteQueue:
                 cur = db.execute("DELETE FROM kv WHERE key=?", (key,))
                 removed += cur.rowcount
                 db.execute("DELETE FROM hashes WHERE key=?", (key,))
+                # also drop the TTL companion row (F4): otherwise a re-created key inherits a stale expiry
+                db.execute("DELETE FROM kv WHERE key=?", (_TTL_PREFIX + key,))
         return removed
 
     def close(self):

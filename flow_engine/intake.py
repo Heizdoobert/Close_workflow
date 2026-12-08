@@ -15,9 +15,12 @@ DEFAULT_TASK_BUDGET_USD = 5.0
 def transaction(root):
     with closing(sqlite3.connect(root / "intake.sqlite3", timeout=10)) as db, db:
         db.execute("PRAGMA busy_timeout=10000")
-        db.execute("BEGIN IMMEDIATE")
+        # Schema DDL must run OUTSIDE the explicit transaction: sqlite3.executescript issues an
+        # implicit COMMIT before running its script, which would silently end BEGIN IMMEDIATE and
+        # break atomicity (EVAL #3). DDL is idempotent (IF NOT EXISTS) and auto-commits on its own.
         db.executescript(_SCHEMA)
         _migrate(db)
+        db.execute("BEGIN IMMEDIATE")
         yield db
 
 
@@ -65,7 +68,9 @@ def store(db, namespace, payload, pending=False):
 
 
 def publish(root, incoming, namespace):
-    """Serialize file publication with receipt creation, including crash recovery."""
+    """Serialize file publication with receipt creation, including crash recovery.
+    The file stays plain task text (user file-drop compatibility); the workdir travels in the
+    SQLite task payload and is looked up by _task_workdir through the task table (BR-5/EVAL #4)."""
     with transaction(root) as db:
         for tid, payload in db.execute(
                 "SELECT id, payload FROM task WHERE namespace=? AND pending=1 ORDER BY id", (namespace,)):
@@ -147,10 +152,6 @@ def set_head(db, namespace, tid, plan_id):
 
 
 # --- BR-4 budget pool (SRS v3.0 §4): per-task cap across every plan, retry and resume ---
-
-
-class BudgetHit(Exception):
-    """The task's spend reached its cap; the task must stop at a checkpoint."""
 
 
 def task_budget(db, namespace, tid):

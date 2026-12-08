@@ -81,3 +81,13 @@ def test_submit_status_roundtrip_through_the_engine(monkeypatch, capsys, tmp_pat
     assert tid and tid.isdecimal()
     assert json.loads(engine.redis().call("GET", f"task:{tid}"))["status"] == "queued"
     assert engine.status(tid)["status"] == "queued"
+
+def test_del_clears_the_ttl_companion_row(q):
+    """F4: DEL must also drop the reserved __flowttl__ companion row, otherwise a re-created
+    key inherits the old (possibly still-future) expiry schedule."""
+    q.call("SET", "k", "v", "EX", 60)
+    assert q.call("TTL", "k") >= 59
+    q.call("DEL", "k")
+    q.call("SET", "k", "v2")  # no TTL this time
+    assert q.call("GET", "k") == "v2"
+    assert q.call("TTL", "k") == -1  # no stale expiry inherited from the deleted key

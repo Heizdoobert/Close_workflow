@@ -253,6 +253,9 @@ def _execute(tid, message):
     budget_hit = False
     with intake.transaction(ROOT) as db:  # BR-4: the cap is the task's pool, raised only via an approval with reason
         budget = intake.task_budget(db, user(), tid)
+        # BR-4 (EVAL #2): seed `spent` from the durable ledger so a resumed task continues the
+        # same pool instead of re-spending from zero. call_id keeps retries distinct.
+        spent = intake.settled_spend(db, user(), tid)
     while True:
         attempt += 1
         gate_failed = False
@@ -261,7 +264,7 @@ def _execute(tid, message):
         res, cost, tokens = agents.call(chain, prompt, o, trace)
         spent += cost
         with intake.transaction(ROOT) as db:  # settle this call exactly once: spent survives Redis expiry and resumes
-            intake.record_cost(db, user(), tid, f"{tid}:{attempt}", res.backend or model, cost)
+            intake.record_cost(db, user(), tid, f"{tid}:{int(time.time()*1000)}:{attempt}", res.backend or model, cost)
         for k, v in tokens.items():
             tok[k] = tok.get(k, 0) + v
         ok = res.ok
@@ -292,10 +295,14 @@ def _execute(tid, message):
         rec["api_events"] = len(trace)
     if not res.ok:
         rec["error"] = res.error
-    if budget_hit:  # SRS v3.0: the task stopped at a checkpoint because the per-task pool is spent
+    if budget_hit and not ok:  # SRS v3.0: the task stopped at a checkpoint because the pool is spent.
+        # F6: a SUCCESSFUL result keeps status=done even when the final settle crossed the cap —
+        # the overage is reported, but success is not rewritten into waiting_approve.
         rec["status"] = "waiting_approve"
-        rec["error"] = (rec.get("error") or "") + f" [budget pool spent: ${spent:.4f} >= cap; raise it: flow-task budget-raise {tid} --reason <why>]"
+        rec["error"] = (rec.get("error") or "") + f" [budget pool spent: ${spent:.4f} >= cap; raise it: flow-task budget {tid} --raise <USD> --reason \"why\"]"
         rec["budget_usd"] = budget
+    elif budget_hit and ok and spent > budget:
+        rec["budget_overage_usd"] = round(spent - budget, 6)  # cap crossed only by the final settle: record, do not rewrite status
     if gated and gate_out:
         rec["gate_ok"] = not gate_failed
         if attempt > 1:  # a retry happened: keep the lesson so recall finds it next time
@@ -386,11 +393,39 @@ def _receive(path, message, client):
 def _repo_lock(workdir):
     """BR-5 (SRS v3.0): one OS lock per repo — tasks that touch the same repo run one at a time,
     in queue order (the listener processes files in mtime order, so the queue serialises for free).
-    None when the lock is held: the task stays queued for the next poll."""
+    None when the lock is held: the task stays queued for the next poll. The lock file lives inside
+    the repo's .git/ dir (EVAL #4/M1): git status --porcelain never reports files under .git/, so the
+    lock cannot poison the plan dirty-check of the target repo."""
     wd = Path(workdir)
     if not (wd / ".git").exists():
         return None  # not a git repo: no repo-level contention to serialise
-    return try_lock(wd / ".flow_repo.lock")
+    return try_lock(wd / ".git" / "flow_repo.lock")
+
+
+def _task_workdir(message, tid=""):
+    """The repo a dropped task belongs to (EVAL #4/F1): the task payload's workdir (SQLite task
+    table, looked up by the file-stem tid), else FLOW_WORKDIR, else ROOT. Plain file-dropped text
+    carries no workdir, so it falls back — that is the documented behaviour."""
+    if tid:
+        try:
+            with intake.transaction(ROOT) as db:
+                row = db.execute("SELECT payload FROM task WHERE namespace=? AND id=?", (user(), str(tid))).fetchone()
+            if row:
+                wd = json.loads(row[0]).get("workdir")
+                if wd:
+                    return Path(wd)
+        except (sqlite3.Error, ValueError, OSError):
+            pass  # no row / unreadable payload: fall through to the env/ROOT defaults
+    wd = os.environ.get("FLOW_WORKDIR")
+    if wd:
+        return Path(wd)
+    try:
+        payload = json.loads(message)
+        if isinstance(payload, dict) and payload.get("workdir"):
+            return Path(payload["workdir"])
+    except (ValueError, TypeError):
+        pass
+    return Path(ROOT)
 
 
 def _process(path, redis_):
@@ -400,7 +435,7 @@ def _process(path, redis_):
     if message:
         tid = None
         # BR-5: same-repo tasks serialise on one OS lock; the file stays queued while held.
-        wd = Path(os.environ.get("FLOW_WORKDIR") or ROOT)
+        wd = _task_workdir(message, path.stem)
         rl = _repo_lock(wd)
         if rl is None and (wd / ".git").exists():
             return
