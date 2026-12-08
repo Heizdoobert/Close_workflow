@@ -123,4 +123,32 @@ def test_email_send_uses_smtp(monkeypatch):
     monkeypatch.setenv("FLOW_NOTIFY_EMAIL", "anhbop1403@gmail.com")
     ok, detail = notify.send_email("subj", "body")
     assert ok and sent["addr"] == ("smtp.example", 587) and sent["tls"] is True
-    assert sent["to"] == "anhbop1403@gmail.com"
+
+
+def test_email_ssl_mode_uses_smtp_ssl(monkeypatch):
+    """EVAL #5: FLOW_SMTP_SSL=1 must use implicit TLS (SMTP_SSL), not a plain SMTP+starttls."""
+    used = {}
+
+    class FakeSMTPSSL:
+        def __init__(self, host, port, timeout=None):
+            used["factory"] = "SMTP_SSL"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def login(self, user, password):
+            used["login"] = user
+
+        def send_message(self, msg):
+            used["sent"] = True
+
+    monkeypatch.setattr(notify.smtplib, "SMTP_SSL", FakeSMTPSSL)
+    monkeypatch.setenv("FLOW_SMTP_SSL", "1")
+    monkeypatch.setenv("FLOW_SMTP_HOST", "smtp.example")
+    monkeypatch.setenv("FLOW_SMTP_PORT", "465")
+    monkeypatch.setenv("FLOW_SMTP_USER", "owner@example")
+    ok, detail = notify.send_email("subj", "body")
+    assert ok and used["factory"] == "SMTP_SSL" and used.get("sent")

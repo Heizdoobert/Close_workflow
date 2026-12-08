@@ -42,7 +42,16 @@ def snapshot(root=None, keep_files=("intake.sqlite3", "queue.sqlite3")):
     root.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d_%H%M%S")
     snap = root / f"snapshot_{stamp}"
-    snap.mkdir()
+    try:
+        snap.mkdir()
+    except FileExistsError:  # F11: two snapshots in the same wall-clock second — suffix until free
+        for i in range(1, 1000):
+            snap = root / f"snapshot_{stamp}-{i}"
+            try:
+                snap.mkdir()
+                break
+            except FileExistsError:
+                continue
     copied, missing = [], []
     for name in keep_files:
         src = Path(engine_root()) / name
@@ -93,7 +102,10 @@ def verify(snap):
     manifest_path = snap / "manifest.json"
     if not manifest_path.is_file():
         return False, ["no manifest.json"]
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except ValueError:  # F11: a corrupt manifest is a failed verify, not a crash
+        return False, ["manifest.json is not valid JSON"]
     problems = []
     for name, meta in manifest.get("files", {}).items():
         f = snap / name

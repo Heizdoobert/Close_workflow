@@ -57,6 +57,24 @@ def test_execute_stops_at_waiting_approve_when_pool_is_spent(flow_env, monkeypat
         assert rec["attempts"] == 3  # stopped the moment the pool was spent, not after all retries
 
 
+def test_budget_pool_survives_a_resume(flow_env, monkeypatch):
+    """EVAL #2: a resumed task continues the SAME pool — spent is seeded from the durable ledger,
+    not reset to zero, so the $5 cap holds across resumes."""
+    monkeypatch.setenv("FLOW_GATE", "0")
+    _fake_call_result(monkeypatch, cost=2.0)
+    tid = "900002"
+    with intake.transaction(engine.ROOT) as db:
+        intake.store(db, "", {"task_id": tid, "message": "m", "status": "queued", "timestamp": engine.now()})
+    # first run: one attempt costs 2.0, pool now 2.0/5.0
+    engine.execute(tid, "m")
+    with intake.transaction(engine.ROOT) as db:
+        assert intake.settled_spend(db, "", tid) == pytest.approx(2.0)
+    # a resume must NOT start from zero: seed spent=2.0, so one more 2.0 attempt => 4.0, still under cap
+    engine.execute(tid, "m")
+    with intake.transaction(engine.ROOT) as db:
+        assert intake.settled_spend(db, "", tid) == pytest.approx(4.0)
+
+
 def test_budget_raise_needs_a_reason(fake_redis, capsys):
     code = engine_cli(["budget", "42", "--raise", "10"])
     assert code == 1

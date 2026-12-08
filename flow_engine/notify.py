@@ -54,7 +54,7 @@ def smtp_enabled():
 
 def send_email(subject, body, to=None, timeout=15):
     """Owner SMTP relay (STARTTLS or SSL). Returns (ok, detail). Never raises; failures are logged."""
-    to = to or os.environ.get("FLOW_NOTIFY_EMAIL") or "anhbop1403@gmail.com"
+    to = to or os.environ.get("FLOW_NOTIFY_EMAIL") or ""  # F12: no hardcoded personal fallback — unconfigured installs get a clear "not configured" instead of emailing a real person
     host = os.environ.get("FLOW_SMTP_HOST") or ""
     port = int(os.environ.get("FLOW_SMTP_PORT") or 587)
     user = os.environ.get("FLOW_SMTP_USER") or ""
@@ -64,9 +64,13 @@ def send_email(subject, body, to=None, timeout=15):
     msg = EmailMessage()
     msg["From"], msg["To"], msg["Subject"] = user, to, subject
     msg.set_content(body)
+    ssl_mode = os.environ.get("FLOW_SMTP_SSL") == "1"
     try:
-        with smtplib.SMTP(host, port, timeout=timeout) as s:
-            if os.environ.get("FLOW_SMTP_SSL") != "1":
+        # FLOW_SMTP_SSL=1 -> implicit TLS (SMTP_SSL, port 465); otherwise STARTTLS upgrade (port 587).
+        # (EVAL #5: the knob was inverted — SSL=1 skipped starttls but still used a plain connection.)
+        factory = smtplib.SMTP_SSL if ssl_mode else smtplib.SMTP
+        with factory(host, port, timeout=timeout) as s:
+            if not ssl_mode:
                 s.starttls()
             if password:
                 s.login(user, password)
