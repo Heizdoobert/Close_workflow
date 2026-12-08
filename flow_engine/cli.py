@@ -274,6 +274,10 @@ def main(argv=None):
                     raise plan.PlanError("usage: flow-task cleanup [--older-than DAYS] [--apply]")
             print("\n".join(cleanup.run(apply="--apply" in rest, plan_age_days=older)))
             return 0
+        if cmd == "diagnose" and rest:
+            for line in plan.diagnose(rest[0]):
+                print(line)
+            return 0
         if cmd == "recover":
             lines = plan.recover()
             print("\n".join(lines) if lines else "nothing to recover")

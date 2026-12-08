@@ -434,8 +434,9 @@ def listen(poll=2.0):
     for d in (INCOMING / "processed", INCOMING / "failed", LOGS):
         d.mkdir(parents=True, exist_ok=True)
     print(f"listener watching {INCOMING}", flush=True)
-    from flow_engine import plan  # late import: plan needs engine
+    from flow_engine import backup, plan  # late import: plan needs engine
     r = redis()
+    done_since_snapshot = 0
     try:
         while True:
             # ponytail: tasks run one at a time; add a worker pool if queue depth matters
@@ -444,7 +445,32 @@ def listen(poll=2.0):
             plan.auto_revise_awaiting()  # SRS v3.0: 5 min without approval -> auto-draft, owner picks old or new
             for p in sorted(INCOMING.glob("*.txt"), key=lambda p: p.stat().st_mtime):
                 if time.time() - p.stat().st_mtime > 1:  # still being written otherwise
+                    before = _count_terminal()
                     _process(p, r)
+                    if _count_terminal() > before:
+                        done_since_snapshot += 1
+                        if backup.should_snapshot(done_since_snapshot):
+                            _try_snapshot(backup)
             time.sleep(poll)
     except KeyboardInterrupt:
         return 0
+
+
+def _count_terminal():
+    """Rows in task_status whose worker record says done/failed (the backup trigger counter)."""
+    try:
+        with intake.transaction(ROOT) as db:
+            return db.execute("SELECT COUNT(*) FROM task_status WHERE source='worker'").fetchone()[0]
+    except sqlite3.Error:
+        return 0
+
+
+def _try_snapshot(backup):
+    try:
+        snap = backup.snapshot()
+        if snap:
+            log(json.dumps({"ts": now(), "event": "backup", "snapshot": str(snap)}, ensure_ascii=False))
+            print(f"backup snapshot: {snap}", flush=True)
+            backup.prune()  # keep ~1 month of snapshots (owner decision 08/12)
+    except Exception as e:  # a backup failure must never stop the listener
+        log(json.dumps({"ts": now(), "event": "backup_failed", "error": str(e)[:200]}, ensure_ascii=False))

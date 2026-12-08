@@ -1507,6 +1507,50 @@ def _resume_if_dead(d, st, stale):
     return f"resumed {st['id']} ({st['status']}, silent for {round(time.time() - last)}s)" + (f"; killed {killed} orphan agent group(s)" if killed else "")
 
 
+def diagnose(tid):
+    """SRS v3.0 Part 3: `resume` must find the blocked reason itself. Classify a task's state into
+    an actionable diagnosis: budget, CI, triage signature, stale runner, or unknown. Returns one
+    line per finding plus a suggested next action."""
+    import sqlite3 as _sq
+    findings, action = [], "none needed"
+    try:
+        st = engine.status(tid)
+    except Exception as e:
+        return [f"task {tid}: status lookup failed: {type(e).__name__}: {e}", "action: run flow-task doctor"]
+    status = st.get("status", "unknown")
+    findings.append(f"task {tid}: status={status}")
+    err = (st.get("error") or "")
+    if status == "waiting_approve" or "budget pool spent" in err:
+        findings.append("reason: per-task budget pool is spent (BR-4)")
+        action = f"raise it with a reason: flow-task budget {tid} --raise <USD> --reason \"why\""
+    elif status in ("failed", "blocked"):
+        low = err.lower()
+        if "budget" in low:
+            findings.append("reason: budget")
+            action = f"flow-task budget {tid} --raise <USD> --reason \"why\""
+        elif "ci" in low or "check" in low or "workflow" in low:
+            findings.append("reason: CI failure on the PR")
+            action = "inspect the PR checks, fix, then resume"
+        elif err:
+            findings.append(f"reason: {err[:200]}")
+            action = "read the report, fix, then resume"
+        else:
+            findings.append("reason: unknown failure with no error text")
+            action = "re-run the task, or open the worktree and inspect"
+    elif status == "running":
+        findings.append("note: a runner may still be alive; recover() restarts dead ones")
+        action = "flow-task recover (if the runner died) or wait"
+    elif status == "awaiting_approval":
+        findings.append("note: plan is waiting for owner approval")
+        action = "flow-task plans; approve the head plan"
+    elif status in ("done",):
+        action = "nothing: task is done"
+    elif status == "unknown":
+        findings.append("reason: no durable record (expired Redis TTL and no SQLite row?)")
+        action = "flow-task import-history <log> if you have the old execution log"
+    return findings + [f"action: {action}"]
+
+
 def recover():
     """Resume every plan whose runner died, without the listener. Returns one line per plan acted on (and per failed check)."""
     stale = float(os.environ.get("FLOW_STALE", "120"))
