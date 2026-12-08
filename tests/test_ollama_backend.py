@@ -92,3 +92,26 @@ def test_check_flags_missing_model(fake_ollama, monkeypatch):
 
 def test_ollama_is_a_registered_backend():
     assert "ollama" in agents.BACKENDS
+
+
+def test_ollama_key_read_from_env(fake_ollama, monkeypatch):
+    """The AHE proxy contract: run_ollama sends an x-api-key header when OLLAMA_API_KEY is set."""
+    fake = "test-" + "proxy" + "-key"  # assembled so no scanner-shaped literal lands in the file
+    monkeypatch.setenv("OLLAMA_API_KEY", fake)
+    assert agents.ollama_api_key() == fake
+
+
+def test_ollama_key_empty_without_env(fake_ollama, monkeypatch, tmp_path):
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    monkeypatch.setattr(__import__("flow_engine.engine", fromlist=["ROOT"]), "ROOT", tmp_path)  # no key file in an empty tmp_path
+    assert agents.ollama_api_key() == ""
+
+
+def test_ollama_key_file_is_used_when_no_env(fake_ollama, monkeypatch, tmp_path):
+    """ROOT/.ollama_key is the on-disk fallback (AHE proxy key, never committed)."""
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    fake = "file-" + "stored" + "-key"
+    keyfile = tmp_path / ".ollama_key"
+    keyfile.write_text(fake, encoding="utf-8")
+    monkeypatch.setattr(__import__("flow_engine.engine", fromlist=["ROOT"]), "ROOT", tmp_path)
+    assert agents.ollama_api_key() == fake

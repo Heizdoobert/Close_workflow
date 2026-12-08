@@ -492,6 +492,19 @@ def ollama_default_model():
     return os.environ.get("FLOW_OLLAMA_MODEL") or "qwen4:35b-a3b"
 
 
+def ollama_api_key():
+    """AHE proxy (port 11436) requires an `x-api-key` header; raw Ollama (11434) does not.
+    Read from OLLAMA_API_KEY env or ROOT/.ollama_key (never printed, never committed)."""
+    key = os.environ.get("OLLAMA_API_KEY", "").strip()
+    if key:
+        return key
+    from flow_engine import engine  # lazy: engine imports this module at load time
+    f = engine.ROOT / ".ollama_key"
+    if f.is_file():
+        return f.read_text(encoding="utf-8").strip()
+    return ""
+
+
 def run_ollama(model, prompt, o):
     """One chat completion against the local Ollama server. Cost is 0: local inference has no API bill,
     but tokens are still counted so the plan token budget sees the work."""
@@ -502,8 +515,11 @@ def run_ollama(model, prompt, o):
     body = json.dumps({"model": model, "stream": False,
                        "options": {"num_ctx": int(os.environ.get("FLOW_OLLAMA_NUM_CTX", "8192"))},
                        "messages": [{"role": "user", "content": prompt}]}).encode("utf-8")
-    req = urllib.request.Request(ollama_base() + "/api/chat", data=body,
-                                 headers={"Content-Type": "application/json"}, method="POST")
+    headers = {"Content-Type": "application/json"}
+    key = ollama_api_key()
+    if key:
+        headers["x-api-key"] = key  # AHE proxy: Bearer is rejected server-side, x-api-key is the contract
+    req = urllib.request.Request(ollama_base() + "/api/chat", data=body, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=o.timeout) as r:
             data = json.loads(r.read().decode("utf-8", "replace"))

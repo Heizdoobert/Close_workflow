@@ -24,3 +24,4 @@ harness/runs/
 harness/manifest/
 .agent/memory.db
 /intake.sqlite3*
+.ollama_key
