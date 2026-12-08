@@ -49,7 +49,7 @@ def git_repo(path):
 
 
 def test_api_backend_is_registered_next_to_cli_backends():
-    assert set(agents.BACKENDS) == {"claude", "agy", "opencode", "api"}
+    assert set(agents.BACKENDS) == {"claude", "agy", "opencode", "api", "ollama"}
 
 
 def test_anthropic_success_through_chain_maps_usage_and_headers(server, tmp_path):

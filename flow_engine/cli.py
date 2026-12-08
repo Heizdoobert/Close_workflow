@@ -62,6 +62,8 @@ def doctor_checks():
     up = engine.listener_running()
     add("listener", up, "running" if up else "stopped (flow-task listen, or install.py --service)", required=False)
     add("claude", bool(agents.claude_bin()), agents.claude_bin() or "not found (set FLOW_CLAUDE)")
+    ollama_ok, ollama_detail = agents.ollama_check()
+    add("ollama", ollama_ok, ollama_detail, required=False)
     sb = sandbox.available()
     add("sandbox", sb is not None, sb or "none: sub-agent writes only checked after each step", required=False)
     gl = shutil.which("gitleaks")
@@ -118,6 +120,11 @@ def main(argv=None):
         if cmd == "route" and rest:
             request = _goal(rest)
             decisions, exports = orchestrator.route_and_export(request)
+            # BR-8 (SRS v3.0): the routing table is this machine's policy — the owner must confirm
+            # which models the orchestrator may use before any work runs on them.
+            models = sorted({d.model for d in decisions})
+            agents.require_confirm(f"route ({', '.join(models)})", rest)
+            auditlog.audit("orchestrator.route", request[:80], result=",".join(models))
             print(orchestrator.format_routing_decisions(decisions))
             print()
             print(orchestrator.print_shell_exports(exports))
