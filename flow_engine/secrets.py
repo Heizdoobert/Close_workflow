@@ -15,7 +15,7 @@ SECRET_PATTERNS = [
     # keyword-free credential shapes: a value that is itself a known secret (no `key=` next to it). Both have a
     # distinctive fixed form, so they do not match a git SHA, UUID, file path or task id (see tests).
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9]{10,}\b"), "[REDACTED]"),
-    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b"), "[REDACTED]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"), "[REDACTED]"),
 ]
 # one name per SECRET_PATTERNS entry, shown in gate findings
 RULE_NAMES = ["private-key", "sk-key", "aws-key", "github-token", "bearer-token", "assigned-secret", "slack-token", "jwt"]
@@ -51,6 +51,14 @@ def redact_obj(o):
     if isinstance(o, (list, tuple)):
         return [redact_obj(v) for v in o]
     return redact(o) if isinstance(o, str) else o
+
+
+def redact_deep(o):
+    """Recursive redaction of a JSON-able value: every string value AND every dict key goes through
+    redact(); the shape is preserved (dict stays dict, list stays list, scalars pass through) and the
+    input is never mutated. Same traversal as redact_obj, exposed as the documented deep-walk entry
+    point for callers that must redact nested structures key-by-key."""
+    return redact_obj(o)
 
 
 def detect_secrets(text):

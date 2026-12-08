@@ -32,6 +32,10 @@ CREATE TABLE IF NOT EXISTS hashes (
     PRIMARY KEY(key, field)
 );
 CREATE INDEX IF NOT EXISTS hashes_key ON hashes(key);
+CREATE TABLE IF NOT EXISTS lists (
+    key TEXT NOT NULL, rank REAL NOT NULL, value TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS lists_key ON lists(key, rank);
 """
 
 
@@ -68,6 +72,7 @@ class SqliteQueue:
                        (key, time.time()))
             if expired:
                 db.execute("DELETE FROM hashes WHERE key=?", (key,))
+                db.execute("DELETE FROM lists WHERE key=?", (key,))
                 db.execute("DELETE FROM kv WHERE key=?", (_TTL_PREFIX + key,))
         else:
             dead = [r[0] for r in db.execute(
@@ -76,6 +81,7 @@ class SqliteQueue:
             db.execute("DELETE FROM kv WHERE expires_at IS NOT NULL AND expires_at < ?", (time.time(),))
             if dead:
                 db.execute(f"DELETE FROM hashes WHERE key IN ({','.join('?' * len(dead))})", dead)
+                db.execute(f"DELETE FROM lists WHERE key IN ({','.join('?' * len(dead))})", dead)
 
     def _ttl(self, db, key, ttl):
         db.execute("UPDATE kv SET expires_at=? WHERE key=? AND (expires_at IS NULL OR expires_at < ?)",
@@ -185,6 +191,81 @@ class SqliteQueue:
                 # also drop the TTL companion row (F4): otherwise a re-created key inherits a stale expiry
                 db.execute("DELETE FROM kv WHERE key=?", (_TTL_PREFIX + key,))
         return removed
+
+    # -- bench: queue-ttl-ops ------------------------------------------------
+
+    def _cmd_SETNX(self, key, value, *rest):
+        ttl = None
+        for i, a in enumerate(rest):
+            if str(a).upper() == "EX" and i + 1 < len(rest):
+                ttl = float(rest[i + 1])
+        with _tx(self.db_path) as db:
+            self._prune(db, key)
+            if self._live(db, key):
+                return None  # a live key is never overwritten by SETNX
+            db.execute("INSERT OR REPLACE INTO kv(key, value, kind, expires_at) VALUES (?, ?, 'str', ?)",
+                       (key, value if isinstance(value, str) else str(value),
+                        time.time() + ttl if ttl else None))
+        return "OK"
+
+    def _cmd_HSETNX(self, key, field, value):
+        with _tx(self.db_path) as db:
+            self._prune(db)
+            cur = db.execute("INSERT OR IGNORE INTO hashes(key, field, value) VALUES (?, ?, ?)",
+                             (key, str(field), str(value)))
+            return cur.rowcount  # 1 = field was new, 0 = it already existed
+
+    def _list_items(self, db, key):
+        """List members head-first: LPUSH prepends (lower rank), RPUSH appends (higher rank).
+        ORDER BY rank ASC = head-first, matching Redis LRANGE 0 -1."""
+        rows = db.execute("SELECT value FROM lists WHERE key=? ORDER BY rank ASC", (key,)).fetchall()
+        return [r[0] for r in rows]
+
+    def _cmd_LPUSH(self, key, *values):
+        # LPUSH pushes each value to the HEAD one at a time (Redis: LPUSH k a b -> [b, a]).
+        # 'rank' is a float ordering key: head insert = min_rank - 1, tail insert = max_rank + 1.
+        # Reading ORDER BY rank ASC gives head-first order, matching Redis LRANGE 0 -1.
+        with _tx(self.db_path) as db:
+            self._prune(db, key)
+            cur = db.execute("SELECT MIN(rank), MAX(rank) FROM lists WHERE key=?", (key,)).fetchone()
+            head = (cur[0] if cur[0] is not None else 0.0)
+            for v in values:
+                head -= 1.0
+                db.execute("INSERT INTO lists(key, rank, value) VALUES (?, ?, ?)", (key, head, str(v)))
+        return self._cmd_LLEN(key)
+
+    def _cmd_RPUSH(self, key, *values):
+        # RPUSH appends each value to the TAIL (highest rank).
+        with _tx(self.db_path) as db:
+            self._prune(db, key)
+            cur = db.execute("SELECT MIN(rank), MAX(rank) FROM lists WHERE key=?", (key,)).fetchone()
+            tail = (cur[1] if cur[1] is not None else 0.0)
+            for v in values:
+                tail += 1.0
+                db.execute("INSERT INTO lists(key, rank, value) VALUES (?, ?, ?)", (key, tail, str(v)))
+        return self._cmd_LLEN(key)
+
+    def _cmd_LLEN(self, key):
+        with _tx(self.db_path) as db:
+            self._prune(db, key)
+            return db.execute("SELECT COUNT(*) FROM lists WHERE key=?", (key,)).fetchone()[0]
+
+    def _cmd_LPOP(self, key):
+        with _tx(self.db_path) as db:
+            self._prune(db, key)
+            row = db.execute("SELECT rank, value FROM lists WHERE key=? ORDER BY rank ASC LIMIT 1", (key,)).fetchone()
+            if row is None:
+                return None
+            db.execute("DELETE FROM lists WHERE key=? AND rank=?", (key, row[0]))
+        return row[1]
+
+    def _cmd_LRANGE(self, key, start=0, stop=-1):
+        with _tx(self.db_path) as db:
+            self._prune(db, key)
+            items = self._list_items(db, key)
+        if stop == -1:
+            stop = len(items) - 1
+        return items[start:stop + 1]
 
     def close(self):
         pass  # connections are per-command; nothing to release

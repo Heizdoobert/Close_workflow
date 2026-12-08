@@ -299,6 +299,24 @@ def main(argv=None):
             print("\n".join(lines) if lines else "nothing to recover")
             return 0
         if cmd == "plans":
+            want_status = _opt(rest, "--status")
+            as_json = "--json" in rest
+            limit_raw = _opt(rest, "--limit")
+            limit = None
+            if limit_raw is not None:
+                try:
+                    limit = int(limit_raw)
+                except ValueError:
+                    raise ValueError("usage: flow-task plans [--status <status>] [--json] [--limit N] (N must be a positive integer)")
+                if limit <= 0:
+                    raise ValueError("--limit must be a positive integer")
+            known = {"--status", "--json", "--limit"}
+            unknown = [r for i, r in enumerate(rest)
+                       if r.startswith("--") and r.split("=")[0] not in known
+                       and not (rest[i - 1:i] and rest[i - 1] in ("--status", "--limit"))]
+            if unknown:
+                raise ValueError(f"unknown flag(s) for plans: {', '.join(sorted(set(unknown)))}")
+            rows = []
             for sf in sorted(plan.plans_dir().glob("*/state.json")):
                 st = json.loads(sf.read_text(encoding="utf-8"))
                 if st.get("task_id"):
@@ -306,6 +324,16 @@ def main(argv=None):
                         st = plan.load(sf.parent.name)[2]
                     except plan.PlanError:
                         continue  # Unpublished or owned by another namespace.
+                if want_status is not None and st.get("status") != want_status:
+                    continue
+                rows.append(st)
+            rows.sort(key=lambda s: s["id"])
+            if limit is not None:
+                rows = rows[:limit]
+            if as_json:
+                print(json.dumps([{"id": s["id"], "status": s.get("status", ""), "goal": s.get("goal", "")} for s in rows]))
+                return 0
+            for st in rows:
                 print(f"{st['id']}  {st['status']:<18} {st['goal'][:70]}")
             return 0
         if cmd == "import-history":

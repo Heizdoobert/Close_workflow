@@ -115,8 +115,8 @@ def test_planted_credential_shapes_are_detected_and_redacted():
     """(i) planted secrets must be flagged (fail closed) and redacted, including the keyword-free shapes."""
     cases = {
         "slack-token": "".join(["xoxb-", "abcdef0123456789"]),
-        # a 2-segment JWT (header.payload.signature); built from parts (even the eyJ prefix split) so this source never holds a JWT-shaped literal
-        "jwt": "".join(["ey", "J", "abcdefghij", ".", "defg", "hijk"]),
+        # a 3-segment JWT (header.payload.signature); built from parts (even the eyJ prefix split) so this source never holds a JWT-shaped literal
+        "jwt": "".join(["ey", "J", "abcdefghij", ".", "defg", "hijk", ".", "MNOPqrst"]),
         "sk-key": CANARY_SK,
         "aws-key": CANARY_AWS,
         "github-token": "".join(["ghp_", "aB3cD4eF5gH6iJ7kL8mNoP"]),

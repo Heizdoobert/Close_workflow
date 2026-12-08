@@ -63,7 +63,7 @@ def test_ping(q):
 
 def test_unknown_command_raises(q):
     with pytest.raises(queue_store.QueueError):
-        q.call("LPUSH", "k", "v")
+        q.call("NOSUCHCMD", "k", "v")
 
 
 def test_unicode_values_survive(q):
