@@ -1,55 +1,71 @@
 # Close_workflow — Kiến trúc thực thi
 
-Phiên bản 2.0 · 2026-12-07 · Mục tiêu thiết kế theo [SRS](SRS.md). Bản lịch sử nằm tại `f9a8c27:docs/ARCHITECTURE.md`.
+Phiên bản 3.0 · 2026-12-08 · Phản chiếu [SRS v3.0](SRS.md). Bản tiền nhiệm v2.0 tại `a45934d:docs/ARCHITECTURE.md`.
 
-## Hiện trạng và phần cần xây
+## Ranh giới mốc reliability này
 
-| Ranh giới | Hiện có | Đích triển khai |
+| Hạng mục | Hiện có (đã verify 08/12) | Đích mốc này |
 |---|---|---|
-| Nhận việc | Python CLI, tệp incoming, Redis RESP2, listener có khóa đơn instance | Giữ entry point, lưu bền task trước khi trả ID, khôi phục queue từ task chưa kết thúc |
-| Plan | plan.json, state.json, hash duyệt, worktree Git, acceptance, journal và recover | Nối task với chuỗi phiên bản plan, duyệt đúng head và tiếp tục theo task ID |
-| Model | Adapter Claude, AGY, OpenCode và HTTP. AGY thu JSON cuối lượt. API hiện phục vụ vai trò chỉ cần prompt | Adapter Ollama có vòng tool do engine điều khiển, kiểm tra local-only và lịch dùng chung một slot |
-| Bàn giao | Gate, báo cáo, log JSON và số liệu chi phí | Đối chiếu SHA, PR, CI, deploy policy; checkpoint cho hiệu ứng remote và sổ giữ chỗ ngân sách |
-| Lưu trữ | Redis có TTL, plan trên đĩa, bộ nhớ ngoài qua Agent_system | Chỉ mục SQLite bền của engine, snapshot có manifest và khôi phục kiểm chứng được |
+| Queue | Redis RESP2 + docker-compose + file-drop | **SQLite WAL thay Redis**; giữ file-drop + CLI entry; `resp.py`/docker-compose ra khỏi đường chạy chính |
+| Budget | `FLOW_MAX_USD` per-attempt trong `engine.py` | **Pool per-task qua mọi plan/retry/resume**, gate `waiting_approve`, nâng trần qua confirmation prompt + lý do |
+| Model backend | claude / agy / opencode(treo) / api | Thêm **Ollama adapter** (10.69.0.217, `qwen4:35b-a3b`, 1 slot FIFO, local-only check trong doctor) |
+| Notification | log JSON local | **Telegram webhook** (task_id/status/price/SHA/PR) + **email SMTP owner** (fail → ghi log) |
+| Backup | chưa có | **Snapshot mỗi 10 task → /mnt/second_drive/storage**, giữ 1 tháng |
+| Orchestrator | hard-code routing NVIDIA/z-ai/mistral, wire qua cli.py | Giữ; **hỏi owner model trước khi làm** (BR-8) |
+| RBAC | 4 chủ thể mơ hồ | **2 vai trò: owner / worker engine** |
 
 ## Kiến trúc mục tiêu
 
 ```mermaid
 flowchart LR
-    U[Chủ hoặc script] --> CLI[flow-task]
-    CLI --> IDX[(SQLite task và head)]
-    CLI --> Q[Redis và incoming]
-    Q --> L[Listener]
-    L --> P[Plan và kiểm tra phê duyệt]
-    P --> W[Worker trong repo được giao]
-    W --> O[Ollama local-only]
-    W --> C[Claude hoặc AGY theo chính sách]
-    W --> G[Nghiệm thu và kiểm tra diff]
-    G --> H[Git local hoặc GitHub PR và CI]
-    H --> R[Báo cáo bàn giao]
-    P --> F[Plan và journal trên đĩa]
+    U[Owner: CLI + script] --> CLI[flow-task]
+    CLI --> IDX[(SQLite WAL: task/delivery/task_status/plan_version + cost_entry/approval)]
+    CLI --> DROP[incoming_tasks file-drop]
+    DROP --> L[Listener: single lock]
+    L --> Q[SQLite queue: serialize per repo]
+    Q --> P[Planner: plan versions, hash approve]
+    P --> W[Worker trong git worktree]
+    W --> M[Backend chain: cloud default → Ollama local khi cần]
+    W --> G[Gates + claims + acceptance]
+    G --> GIT[Git local/GitHub PR + CI]
+    G --> R[Báo cáo bàn giao: SHA/PR/cost]
     R --> IDX
-    W --> M[Agent_system tùy cấu hình]
+    IDX --> B[Snapshot每10 task → /mnt/second_drive/storage]
+    IDX --> N[Notifier: Telegram webhook + SMTP email]
+    W --> AUD[(logs/flow_engine.log JSON lines: events + audit credential)]
 ```
 
-## Đường thực thi và ranh giới quyền
+## Luồng thực thi và điểm thay đổi chính
 
-1. CLI nhận yêu cầu và repo, chuẩn hóa đường dẫn, tạo task ID bền rồi phát tín hiệu cho listener. Tệp được gửi trực tiếp qua script cũ cũng phải qua bước nhận dạng và lưu bền. Khi Redis hoặc tiến trình gián đoạn, listener đối chiếu tác vụ đang chờ và khử trùng theo ID.
-2. Planner chạy ở chế độ khảo sát. CLI hiển thị mục tiêu, tệp xóa nếu có, điều kiện nghiệm thu, giới hạn chi phí và plan ID/hash. Chỉ worker nhận đủ quyền khi phiên bản đã duyệt vẫn là head. Worker có thể tự điều chỉnh cách làm rồi ghi vào journal.
-3. Runner cô lập quyền ghi vào worktree và thư mục tạm được cấp. Đường dẫn vượt repo hoặc phụ thuộc vào repo khác chuyển thành lỗi có thể hành động. Với cấu hình Linux yêu cầu sandbox, thiếu cơ chế cô lập phải được phát hiện trước bước ghi. Secret chỉ được cấp tại adapter cần nó.
-4. Engine điều phối tool Ollama qua tên tool, đối số và kết quả. Tính dấu vết nội bộ sau khi loại secret, đối chiếu với tiến triển thực trước cách xử lý tại BR-1. Backend chỉ trả kết quả cuối được giới hạn theo lượt và timeout; không công bố khả năng ngắt giữa lượt cho adapter đó. [Ollama tool calling](https://docs.ollama.com/capabilities/tool-calling)
-5. Git adapter ghi ý định trước thao tác remote, dùng nhánh ổn định theo task/plan và đối chiếu repo, nhánh, SHA, base cùng PR trước khi thử lại. Khi trạng thái còn mơ hồ, giữ checkpoint để điều tra. Khi đổi SHA, kiểm tra lại CI. Sự kiện review độc lập với hoàn thành bàn giao. [AWS về retry an toàn](https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-APIs/) · [GitHub về kiểm tra bắt buộc](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)
+1. **Nhận việc:** CLI tạo task ID bền trong SQLite (transaction: task + event nhận cùng lúc). File-drop vẫn đi qua bước nhận dạng. Listener khử trùng theo ID. **Bỏ phụ thuộc Redis ở đường chạy chính** — queue là bảng SQLite, worker giành quyền bằng conditional update (`UPDATE ... WHERE status='queued'`), giữ nguyên hợp đồng JSON output của `flow-task status` cho script cũ.
 
-## Năm quyết định vận hành
+2. **Queue per-repo serialize (BR-5):** mỗi repo có một hàng đợi tuần tự. Task mới chạm repo đang có task khác queued/running/blocked → xếp sau, **merge to base first, confirm update rồi mới làm**. Không cho 2 worker cùng ghi 1 repo.
 
-| Quyết định | Cách áp dụng và xác minh |
-|---|---|
-| Linux đầu cuối, Windows ở lớp CLI | Linux kiểm tra listener, Git worktree, sandbox, local inference và phục hồi. CI giữ matrix Python/OS theo repo, kiểm tra lệnh, mã thoát và JSON trên Windows. Đây là phạm vi hỗ trợ dự án chọn. [GitHub Actions matrix](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/run-job-variations) |
-| Một slot suy luận local toàn instance, thứ tự FIFO | Slot nằm ở engine để áp dụng xuyên model và qua retry. Đặt mức song song mỗi model trên Ollama bằng một. Công việc đang chờ người không chiếm slot. Trước khi thay đổi phải đo peak RAM/VRAM, thời gian chờ, lỗi hết bộ nhớ và tỷ lệ nghiệm thu. [Ollama FAQ](https://docs.ollama.com/faq) |
-| Tự phục hồi và backup ngoài máy | Linux dùng systemd với Restart=on-failure và giới hạn restart. Sau crash, đối chiếu checkpoint trước tác vụ có hiệu ứng ngoài. Cho phép xuất snapshot sang đích do chủ chọn, mã hóa và giữ một bản offline. Kiểm tra phục hồi vào thư mục trống trước khi cam kết chịu mất ổ đĩa. [systemd](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html) · [CISA về kiểm thử bản sao](https://www.cisa.gov/sites/default/files/2023-10/StopRansomware-Guide-508C-v3_1.pdf) |
-| Một chủ, dịch vụ nội bộ trên loopback | CLI qua SSH khi điều khiển từ xa. Redis yêu cầu mật khẩu. Ollama bind loopback, tắt cloud ở server bằng OLLAMA_NO_CLOUD=1 hoặc cấu hình tương đương. Doctor xác minh cấu hình, model cục bộ và inference thử. AGY chạy thành công không xác minh Ollama. [Ollama FAQ](https://docs.ollama.com/faq) |
-| Nghiệm thu bằng hành vi | Chạy các kịch bản trong SRS trên repo thử, lưu task ID, SHA, kết quả, backend thật, số PR và chi phí. Dùng CI với backend giả cho tính lặp lại và ít nhất một lần chạy thật cho đường local. Phục hồi và bàn giao phải kiểm chứng được từ CLI. [Hợp đồng nghiệm thu](SRS.md) |
+3. **Budget gate per-task (BR-4):** tổng chi theo task_id qua mọi plan/retry/resume, lưu trong `cost_entry`. Chạm trần $5 → task dừng **tại checkpoint** (không gọi API mới), state `waiting_approve`. Nâng trần chỉ qua confirmation prompt: owner nhập **lý do + số tiền mới**, ghi vào bảng `approval` (có actor, scope, ts) rồi trần mới áp cho phần còn lại. Attempt đang chạy dở lúc chạm trần vẫn được quyết toán vào spend.
 
-## Theo dõi và phát hành
+4. **Plan auto-revision (5 phút):** `awaiting_approval` quá 5 phút không duyệt → engine tự draft lại plan mới (revision mới, head đổi, plan cũ superseded) rồi hỏi owner: mở plan cũ hay plan mới. Reopen giữ hash cũ.
 
-CLI polling là giao diện quan sát chính. Mỗi task cần hiển thị bước hiện tại, nguyên nhân chờ, backend, chi phí và hành động tiếp theo. Theo dõi số task đạt nghiệm thu không cần can thiệp sau duyệt, chi phí mỗi task thành công, thời gian xếp hàng và thời gian đến bàn giao. Dùng các kết quả làm baseline trên máy đích. Bản triển khai đầu tiên phải kiểm tra tương thích của script cũ và khả năng khôi phục snapshot trước khi chuyển sang chỉ mục mới. [Thiết kế dữ liệu](DATABASE_DESIGN.md)
+5. **Resume tự diagnose:** `resume <task_id>` chạy chuỗi diagnose trước khi làm: kiểm tra SQLite status + event trail → phân loại nguyên nhân (budget chạm trần / CI fail / triage signature đã biết / TTL data thiếu) → map sang hành động (xin nâng trần, resume, requeue, hoặc báo owner). Kết quả diagnose ghi vào event trail.
+
+6. **Model backend:**
+   - Default: cloud (claude/agy theo config hiện tại của máy này).
+   - **Ollama adapter mới:** trỏ `http://10.69.0.217:11434` (hoặc qua AHE proxy :11436 — cần xác nhận endpoint thật khi implement), model `qwen4:35b-a3b`. **1 slot FIFO toàn instance** đặt ở engine层. `flow-task doctor` kiểm tra local-only (server tắt cloud) + inference thử.
+   - Orchestrator (`orchestrator.py`): giữ routing table, nhưng **CLI phải hỏi owner "dùng model nào cho orchestrator?" trước khi bắt đầu làm việc** — đáp án lưu session-only, không sửa `.env`/config.toml.
+   - Adapter interface mở: người dùng ngoài tự thêm/đổi backend của họ.
+
+7. **Cancel:** engine **commit trước khi làm** → force-close PR + revert commit local. Task `awaiting_approval` cancel chỉ hủy local. Spend đã tiêu không hoàn.
+
+8. **Xóa:** plans/ không bao giờ tự xóa. Engine chỉ xóa tmp task sau khi giữ evidence + kiểm tra thay đổi chưa lưu. Dữ liệu người dùng/DB cần approval riêng (BR-2).
+
+## Vận hành
+
+- **Listener:** chạy trên PC này như hiện tại (systemd/units hiện có giữ nguyên cách chạy — chủ chốt "this PC is good"). CI giữ matrix Windows + Linux.
+- **Release:** semver tag, đóng gói Windows + Linux, CHANGELOG mỗi release.
+- **Backup:** mỗi 10 task, snapshot SQLite (Online Backup API) + plans/ + logs liên quan → `/mnt/second_drive/storage`, giữ 1 tháng, manifest gồm checksum. Không mã hóa ở mốc này (ổ local second drive), ghi rõ để chốt lại nếu cần.
+- **Log rotation:** giữ tối đa 1 tháng; rotation theo thời gian, không giới hạn dung lượng vĩnh viễn.
+- **Audit credential:** ghi cùng `logs/flow_engine.log`, JSON line: `{event:"cred_use", ts, backend, task_id, key_type}` — không giá trị.
+
+## Theo dõi và nghiệm thu
+
+- Metrics: tỷ lệ task đạt nghiệm thu không cần can thiệp sau duyệt, chi phí/task thành công, thời gian xếp hàng → bàn giao. Baseline đo trên máy đích sau khi bật.
+- Nghiệm thu bằng hành vi: kịch bản trên repo thử (task đơn giản, task cần plan duyệt, task chạm budget, task conflict repo), lưu task ID/SHA/PR/chi phí/backend thật; một lần chạy thật Ollama local trước khi cam kết mốc.
