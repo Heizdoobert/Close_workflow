@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from flow_engine import engine, plan
+from flow_engine import engine, intake, plan
 from test_plan import env, step  # noqa: F401  (fixture + helper)
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="test_plan fake executables require POSIX")
@@ -65,3 +65,20 @@ def test_reopen_keeps_the_old_hash(env, fake_redis, monkeypatch):
     reopened = plan.reopen(pid)  # reopen the old plan
     assert plan.status(pid)["status"] == "approved"
     assert plan.load(pid)[2]["review_hash"] == head["review_hash"]
+
+def test_failed_auto_revision_does_not_burn_the_budget(env, fake_redis, monkeypatch):
+    """F7: when create() fails (planner error), the revision count must NOT be recorded —
+    otherwise the owner loses revision budget with no new draft to show for it."""
+    env.script([step("s", files=["note.md"])], {})
+    tid = engine.submit("add a note", workdir=str(env.repo))
+    plan.create("add note", None, None, task_id=tid)
+    _age_state(env, 301)
+
+    def boom(*a, **k):
+        raise plan.PlanError("planner failed on purpose")
+
+    monkeypatch.setattr(plan, "create", boom)
+    assert plan.auto_revise_awaiting(seconds=300, max_per_task=2) == []
+    # budget untouched: the plan is still awaiting and can be revised once create() works again
+    with intake.transaction(engine.ROOT) as db:
+        assert plan._auto_revision_count(db, engine.user(), tid) == 0

@@ -268,7 +268,8 @@ def load(pid):
                 if namespace != engine.user():
                     raise PlanError(f"no such plan {pid}")
                 state.update(task_id=tid, revision=revision, review_hash=digest)
-                if intake.plan_head(db, namespace, tid)[0] != pid:
+                head = intake.plan_head(db, namespace, tid)
+                if head is None or head[0] != pid:  # F5: no head row (lost flag) must not crash load()
                     state["status"] = "superseded"
                     state["superseded_by_head"] = True
             elif state.get("task_id") or proposal.get("task_id"):
@@ -571,13 +572,16 @@ def cancel(pid):
         _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
     _mirror(pid, status="cancelled")
     auditlog.audit("plan.cancel", pid, result="cancelled")
-    _cancel_remote(state, pid)
+    _cancel_remote(plan, state, pid)
 
 
-def _cancel_remote(state, pid):
+def _cancel_remote(plan, state, pid):
     """Owner decision (Part 4 Q3): commit first, then force-close the PR and revert the local commits.
-    Best-effort: a remote failure is recorded in the audit log, never raises into the CLI."""
-    repo = state.get("repo") or ""
+    repo/base live in plan.json (not state.json — EVAL #1 BLOCKER); the PR number lives in state.json
+    under "pr" whenever a PR was opened for the plan (F8: written by the PR-opening path; absent
+    today, so the close step is a no-op by design, not dead code). Best-effort: a remote failure
+    is recorded in the audit log."""
+    repo = plan.get("repo") or ""
     if not repo:
         return
     try:
@@ -585,14 +589,15 @@ def _cancel_remote(state, pid):
         git(repo, "add", "-A", check=False)
         git(repo, "-c", "user.name=flow-engine", "-c", "user.email=flow@engine.local",
             "commit", "-q", "-m", f"flow cancel: WIP before revert ({pid})", check=False)
-        base = state.get("base") or ""
+        base = plan.get("base") or ""
         if base:
             git(repo, "reset", "--hard", base, check=False)  # revert local commits back to the plan base
         gh = shutil.which("gh")
-        if gh and state.get("pr"):
-            subprocess.run([gh, "pr", "close", str(state["pr"]), "--repo", repo],
+        pr = state.get("pr") or plan.get("pr") or ""
+        if gh and pr:
+            subprocess.run([gh, "pr", "close", str(pr), "--repo", repo],
                            capture_output=True, text=True, timeout=60, check=False)
-        auditlog.audit("plan.cancel_remote", pid, result=f"base={base[:10]} pr={state.get('pr', '')}")
+        auditlog.audit("plan.cancel_remote", pid, result=f"base={base[:10]} pr={pr}")
     except (OSError, subprocess.SubprocessError) as e:
         auditlog.audit("plan.cancel_remote_failed", pid, result=str(e)[:200])
 
@@ -649,18 +654,23 @@ def auto_revise_awaiting(seconds=None, max_per_task=2):
             with intake.transaction(engine.ROOT) as db:
                 if _auto_revision_count(db, engine.user(), tid) >= max_per_task:
                     continue  # revision budget spent: leave it for the owner
+            # F7: draft the new version BEFORE recording the revision, and OUTSIDE the count
+            # transaction — create() opens its own SQLite connection; nesting it inside an
+            # open BEGIN IMMEDIATE write-lock would deadlock (same process, second connection).
+            try:
+                old = state.get("id") or d.name
+                new_pid = create(state.get("goal", ""), state.get("parent_model") or None, None, task_id=tid)
+            except (PlanError, OSError, ValueError) as e:
+                auditlog.audit("plan.auto_revise_failed", d.name, result=str(e)[:200])
+                continue
+            with intake.transaction(engine.ROOT) as db:
                 db.execute("INSERT INTO approval VALUES (?, ?, 'plan_auto_revise', ?, NULL, '', NULL, '', ?)",
                            (engine.user(), f"{time.time_ns()}-rev", tid, engine.now()))
-        try:
-            old = state.get("id") or d.name
-            new_pid = create(state.get("goal", ""), state.get("parent_model") or None, None, task_id=tid)
             state.update(status="superseded", error=f"auto-revised after {age:.0f}s of no approval (FLOW_PLAN_AUTO_REVISE_SECS)", finished=engine.now())
             _atomic(sf, json.dumps(state, indent=2, ensure_ascii=False))
             _mirror(old, status="superseded")
             auditlog.audit("plan.auto_revise", old, result=f"revised to {new_pid}")
             out.append((old, new_pid))
-        except (PlanError, OSError, ValueError) as e:
-            auditlog.audit("plan.auto_revise_failed", d.name, result=str(e)[:200])
     return out
 
 
