@@ -3,6 +3,7 @@
 The gate is the default: enqueue/approve/exec/submit are refused without --confirm or FLOW_ASK_USER=0.
 The model defaults are env-overridable (FLOW_CODE_MODEL / FLOW_GENERAL_MODEL / FLOW_AGY_MODEL / FLOW_POLICY).
 """
+import io
 import os
 import subprocess
 import sys
@@ -12,6 +13,39 @@ import pytest
 from flow_engine import agents, cli, engine
 
 posix = pytest.mark.skipif(sys.platform == "win32", reason="piped stdin simulation is POSIX")
+
+
+def test_model_approval_blocks_headless_even_with_action_confirmation(monkeypatch, tmp_path):
+    monkeypatch.setattr(engine, "ROOT", tmp_path)
+    (tmp_path / "config.toml").write_text('[models]\nconfirm_model = "1"\n')
+    monkeypatch.setenv("FLOW_CONFIRM_MODEL", "0")
+    monkeypatch.setenv("FLOW_ASK_USER", "0")
+    engine.load_config()
+    agents.require_confirm("exec", ["--confirm"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO("yes\n"))
+    monkeypatch.setitem(agents.BACKENDS, "claude", lambda *args: pytest.fail("dispatched"))
+    result, cost, _ = agents.call(["claude:first"], "task", agents.Opts())
+    assert not result.ok and "interactive terminal" in result.error and cost == 0
+
+
+def test_each_fallback_requires_separate_model_approval(monkeypatch, capsys):
+    monkeypatch.setenv("FLOW_CONFIRM_MODEL", "1")
+    answers = io.StringIO("first\ny\nn\n")
+    monkeypatch.setattr(answers, "isatty", lambda: True)
+    monkeypatch.setattr(sys, "stdin", answers)
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    dispatched = []
+
+    def backend(model, prompt, opts):
+        dispatched.append(model)
+        return agents.Result(False, cost=0.1, error="unknown model")
+
+    monkeypatch.setitem(agents.BACKENDS, "opencode", backend)
+    result, cost, _ = agents.call(["opencode", "opencode:second"], "task", agents.Opts())
+    assert dispatched == ["first"] and cost == 0.1
+    assert not result.ok and "declined" in result.error
+    prompts = capsys.readouterr().err
+    assert "Allow opencode:first" in prompts and "Allow opencode:second" in prompts
 
 
 def test_require_confirm_refuses_without_any_confirmation(monkeypatch):

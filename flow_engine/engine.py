@@ -42,8 +42,10 @@ def load_env():
 
 # config.toml [models] key -> the env var the engine already reads
 CONFIG_KEYS = {"task": "FLOW_MODEL", "default": "FLOW_DEFAULT_BACKEND", "bench": "FLOW_BENCH_BACKENDS", "backends": "FLOW_BACKENDS", "parent": "FLOW_PARENT_MODEL",
+               "ollama_base_url": "OLLAMA_BASE_URL", "ollama_model": "FLOW_OLLAMA_MODEL", "claude_model": "FLOW_CLAUDE_MODEL",
+               "route_prefix": "FLOW_ROUTE_PREFIX", "pinned_parent": "FLOW_PINNED_PARENT", "code_backends": "FLOW_CODE_BACKENDS", "explorer_backends": "FLOW_EXPLORER_BACKENDS",
                "code_model": "FLOW_CODE_MODEL", "general_model": "FLOW_GENERAL_MODEL", "agy_model": "FLOW_AGY_MODEL", "policy": "FLOW_POLICY", "ask_user": "FLOW_ASK_USER",
-               "sandbox": "FLOW_SANDBOX", "kiri_image": "FLOW_KIRI_IMAGE"}
+               "confirm_model": "FLOW_CONFIRM_MODEL", "sandbox": "FLOW_SANDBOX", "kiri_image": "FLOW_KIRI_IMAGE"}
 
 
 def load_config():
@@ -60,15 +62,27 @@ def load_config():
         except ImportError:
             raise RuntimeError(f"{f} needs Python 3.11+ or the 'tomli' backport; remove it or set the FLOW_* env vars instead")
     try:
-        models = tomllib.loads(f.read_text(encoding="utf-8")).get("models", {})
+        config = tomllib.loads(f.read_text(encoding="utf-8"))
+        models = config.get("models", {})
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
         raise RuntimeError(f"bad {f}: {e}")
+    from flow_engine.backend_config import DEFAULTS
+    routes = config.get("routing", {})
+    if not isinstance(routes, dict):
+        raise RuntimeError(f"bad {f}: [routing] must be a table")
+    for task, spec in routes.items():
+        if task not in DEFAULTS["routes"] or not isinstance(spec, str):
+            raise RuntimeError(f"bad {f}: invalid routing.{task}")
+        if spec.strip():
+            os.environ.setdefault(f"FLOW_ROUTE_{task.upper()}", spec.strip())
     if not isinstance(models, dict):
         raise RuntimeError(f"bad {f}: [models] must be a table")
     for key, value in models.items():
         if key not in CONFIG_KEYS or not isinstance(value, str):
             raise RuntimeError(f"bad {f}: models.{key} (known keys: {', '.join(CONFIG_KEYS)}; values are strings)")
-        if value.strip():
+        if key == "confirm_model" and value.strip() == "1":
+            os.environ["FLOW_CONFIRM_MODEL"] = "1"  # local human approval also applies to automation
+        elif value.strip():
             os.environ.setdefault(CONFIG_KEYS[key], value.strip())
 
 
@@ -239,10 +253,8 @@ def _execute(tid, message):
     workdir = task.get("workdir") or os.environ.get("FLOW_WORKDIR", str(ROOT))
     if not os.path.isdir(workdir):
         raise OSError(f"workdir {workdir} does not exist")
-    chain = agents.chain_from_env(f"claude:{model}" if model else "", parent)  # a task is hands-on work: role "code"
-    if not chain:
-        chain = ["claude:haiku"]  # no model configured: safe default so a task never fails with "no backend"
-    if parent:
+    chain = agents.chain_from_env((model if ":" in model else f"claude:{model}") if model else None, parent)  # a task is hands-on work: role "code"
+    if parent and chain:
         model = chain[0]
 
     _save_status(tid, status="running", started=now(), model=model)

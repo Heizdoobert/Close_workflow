@@ -57,3 +57,20 @@ def test_unknown_models_key_is_rejected(config_root, monkeypatch):
     (config_root / "config.toml").write_text('[models]\nmystery = "x"\n', encoding="utf-8")
     with pytest.raises(RuntimeError, match="mystery"):
         engine.load_config()
+
+
+def test_custom_route_and_ollama_settings(tmp_path, monkeypatch):
+    from flow_engine import orchestrator
+
+    monkeypatch.setattr(engine, "ROOT", tmp_path)
+    for key in ("FLOW_ROUTE_CODING", "FLOW_OLLAMA_MODEL", "OLLAMA_BASE_URL"):
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key)
+    (tmp_path / "config.toml").write_text(
+        '[models]\nollama_base_url = "http://localhost:9999/"\nollama_model = "local-v2"\n'
+        '[routing]\ncoding = "ollama:local-v2"\n', encoding="utf-8")
+    engine.load_config()
+    _, exports = orchestrator.route_and_export("write code")
+    assert exports["FLOW_CODE_BACKENDS"] == "ollama:local-v2"
+    assert agents.ollama_base() == "http://localhost:9999"
+    assert agents.ollama_default_model() == "local-v2"
