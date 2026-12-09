@@ -1,4 +1,4 @@
-"""Token budget and token totals: plan.billable, the plan-level token budget, the per-call token cap in api.run_api, and the report section.
+"""Token budget and token totals: cost.TokenCounter, the plan-level token budget, the per-call token cap in api.run_api, and the report section.
 
 The plan tests use the fake-agent fixture of test_plan.py (POSIX shell launchers); the API tests use the fake server of test_api_backend.py. No real key."""
 
@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from flow_engine import agents, api, plan
+from flow_engine import agents, api, cost, plan
 from test_api_backend import server  # the shared fake API server fixture
 from test_plan import env, step  # the shared fake-agent fixture
 
@@ -16,13 +16,15 @@ REFUSED = "invalid argument: token budget too small for this call"
 
 def test_billable_counts_billed_kinds_and_cache_reads_only_on_flag(monkeypatch):
     t = {"input_tokens": 10, "cache_read": 100, "cache_create": 5, "output_tokens": 7, "thinking": 3}
+    counter = cost.TokenCounter(t)
     monkeypatch.delenv("FLOW_BUDGET_CACHE_READ", raising=False)
-    assert plan.billable(t) == 25
+    assert counter.billable_tokens() == 25
     monkeypatch.setenv("FLOW_BUDGET_CACHE_READ", "0")
-    assert plan.billable(t) == 25
+    assert counter.billable_tokens() == 25
     monkeypatch.setenv("FLOW_BUDGET_CACHE_READ", "1")
-    assert plan.billable(t) == 125
-    assert plan.billable({}) == 0
+    assert counter.billable_tokens() == 125
+    assert cost.TokenCounter({}).billable_tokens() == 0
+    assert counter.cache_read_tokens() == 100 and counter.total() == 125
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="fake binaries are POSIX scripts")

@@ -23,7 +23,8 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
-from flow_engine import agents, audit, bridge, claims, claims_llm, engine, gate, interview, journal, method, sandbox
+from flow_engine import agents, audit, bridge, claims, claims_llm, cost, engine, gate, interview, journal, method, sandbox
+from flow_engine.cost import CostEstimator, TokenCounter
 # SECRET_PATTERNS and redact live in secrets.py; they stay importable from here
 from flow_engine.secrets import SECRET_PATTERNS, no_secret_env, redact, redact_obj, redact_shapes
 
@@ -250,12 +251,7 @@ def _mirror(pid, **kv):
 
 def _sum_tokens(calls):
     """Per-counter total of the ledger rows. state["tokens"] starts from the planning calls (map, planner) so it agrees with state["calls"]."""
-    t = {}
-    for c in calls:
-        for k, v in c.items():
-            if isinstance(v, (int, float)):
-                t[k] = t.get(k, 0) + v
-    return t
+    return cost.sum_tokens(calls)
 
 
 def create(goal, parent_model=None, brief=None):
@@ -486,25 +482,7 @@ def clean(older_than_days=None, result_branches=False):
 
 
 TOKEN_SPENT = "plan token budget used up"
-BILLED_TOKENS = ("input_tokens", "cache_create", "output_tokens", "thinking")  # always billed; cache_read only with FLOW_BUDGET_CACHE_READ=1
-
-
-def _token_budget():
-    """FLOW_PLAN_MAX_TOKENS: billable tokens one plan may spend. 0 (the default) means no token budget."""
-    return int(os.environ.get("FLOW_PLAN_MAX_TOKENS") or 0)
-
-
-def billable(tokens):
-    """Tokens the budget counts: fresh input, cache writes, output and thinking. Cache reads are billed at a fraction, so they count only when FLOW_BUDGET_CACHE_READ=1."""
-    n = sum(tokens.get(k, 0) for k in BILLED_TOKENS)
-    return n + (tokens.get("cache_read", 0) if os.environ.get("FLOW_BUDGET_CACHE_READ") == "1" else 0)
-
-
-def _token_summary(st):
-    """The plan's token totals as plan.status and the report show them. budget and left are None when no token budget is set."""
-    t, budget = st.get("tokens", {}), _token_budget()
-    used = billable(t)
-    return {"billable": used, "cache_read": t.get("cache_read", 0), "budget": budget or None, "left": budget - used if budget else None}
+BILLED_TOKENS = cost.BILLED_TOKENS  # defined in cost.py with TokenCounter; kept importable from here
 
 
 def status(pid):
@@ -512,7 +490,7 @@ def status(pid):
     hb = state.get("heartbeat")
     return {"id": pid, "status": state["status"], "steps": {k: v["status"] for k, v in state["steps"].items()},
             "cost_usd": round(state.get("cost_usd", 0) + state.get("plan_cost_usd", 0), 6),
-            "tokens": _token_summary(state),
+            "tokens": cost.token_summary(state),
             "heartbeat_age_s": round(time.time() - hb) if hb and state["status"] == "running" else None,
             "report": str(d / "report.md") if (d / "report.md").is_file() else None}
 
@@ -529,7 +507,7 @@ class Ctx:
         self.budget = float(os.environ.get("FLOW_PLAN_MAX_USD", "3.0"))
         self.step_usd = float(os.environ.get("FLOW_STEP_USD", "0.40"))  # per-step estimate: what a launch reserves from the budget
         self.reserved = {}  # sid -> USD still reserved for that running step (spent is taken off it as the step pays)
-        self.token_budget = _token_budget()  # 0 = off
+        self.token_budget = TokenCounter.token_budget()  # 0 = off
 
     def save(self):
         for _ in range(5):
@@ -541,16 +519,20 @@ class Ctx:
                 time.sleep(0.05)
 
     def add_cost(self, cost, tokens, sid=None, role="", backend=""):
-        """role + backend put the call in state["calls"]: who spent which tokens on which model."""
+        """role + backend put the call in state["calls"]: who spent which tokens on which model.
+        An agy call booked with no USD (its backend reports tokens, not dollars) is estimated through
+        CostEstimator in cost.py; a cost a backend did report is booked as-is, never overwritten."""
+        if not cost and tokens and (backend or "").startswith("agy:"):
+            cost = CostEstimator().estimate(backend, tokens)
         with self.slock:
             if role:
                 self.state.setdefault("calls", []).append({"role": role, "backend": backend, **tokens})
             self.state["cost_usd"] = self.state.get("cost_usd", 0) + cost
             if sid in self.reserved:
                 self.reserved[sid] = max(0.0, self.reserved[sid] - cost)
-            t = self.state.setdefault("tokens", {})
-            for k, v in tokens.items():
-                t[k] = t.get(k, 0) + v
+            counter = TokenCounter(self.state.setdefault("tokens", {}))
+            counter.add(tokens)
+            self.state["tokens"] = counter.tokens
 
     def cap(self, sid):
         """USD this running step may still spend."""
@@ -565,7 +547,7 @@ class Ctx:
         """Billable tokens the plan may still spend; None when no token budget is set. Caller holds slock."""
         if not self.token_budget:
             return None
-        return self.token_budget - billable(self.state.get("tokens", {}))
+        return self.token_budget - TokenCounter(self.state.get("tokens", {})).billable_tokens()
 
     def tokens_left(self):
         with self.slock:
@@ -1302,11 +1284,11 @@ def report(pid):
 
 def _token_md(st):
     """## Token tổng: the total the budget counts, the cache reads, and the billable split per backend."""
-    s = _token_summary(st)
+    s = cost.token_summary(st)
     per = {}
     for c in st.get("calls", []):
         b = c.get("backend") or "(không rõ)"
-        per[b] = per.get(b, 0) + billable(c)
+        per[b] = per.get(b, 0) + TokenCounter(c).billable_tokens()
     L = ["", "## Token tổng", "", f"- billable (input + ghi cache + output + suy nghĩ{' + đọc cache' if os.environ.get('FLOW_BUDGET_CACHE_READ') == '1' else ''}): {s['billable']}",
          f"- đọc cache: {s['cache_read']}"]
     L += [f"- backend `{b}`: {n}" for b, n in per.items()]

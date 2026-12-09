@@ -23,6 +23,9 @@ code_model = ""
 general_model = ""
 # agy backend's model when none is specified.                              -> FLOW_AGY_MODEL
 agy_model = ""
+# USD pricing (input,output per million tokens) lives in flow_engine/cost.py: gpt-oss-120b, gemini-flash and
+# gemini-4-hydrogen (0.10, 0.40) have built-in estimates; override any model with FLOW_PRICE_<MODEL> in the env,
+# e.g. FLOW_PRICE_GEMINI_4_HYDROGEN="0.10,0.40" (or the 4-part input,cache_read,cache_create,output form).
 # off/0/false disables the parent-model policy (callers keep their model). -> FLOW_POLICY
 policy = ""
 # on by default: ask the user before flow-task acts; 0 = automation escape. -> FLOW_ASK_USER

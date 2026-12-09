@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -79,6 +80,8 @@ def test_run_task_refused_without_sandbox(bench_dir, monkeypatch):
 def test_run_allowed_with_bwrap(bench_dir, monkeypatch):
     monkeypatch.delenv('FLOW_BENCH_UNSANDBOXED', raising=False)
     monkeypatch.setattr(bench.sandbox, 'available', lambda: 'bwrap')
+    if shutil.which('bwrap') is None:  # host without the binary: exercise the allow-check only, accept.sh runs directly
+        monkeypatch.setattr(bench.sandbox, 'wrap', lambda cmd, wd, claude=False: list(cmd))
     assert bench.cmd_run([]) == 0
 
 

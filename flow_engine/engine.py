@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 from flow_engine import agents, bridge, gate
+from flow_engine.cost import CostEstimator
 from flow_engine.resp import Redis, RedisError
 
 ROOT = Path(os.environ.get("FLOW_HOME") or Path(__file__).resolve().parent.parent)
@@ -170,11 +171,16 @@ def _execute(tid, message):
     tok = dict(input_tokens=0, cache_read=0, cache_create=0, output_tokens=0)
     spent, attempt, ok, res, gate_out, first_fail, trace = 0.0, 0, False, agents.Result(False), "", "", []
     prompt = bridge.recall(message) + message
+    estimator = CostEstimator()  # one pricing snapshot for this task's budget (cost.py is the single source of truth)
     while True:
         attempt += 1
         gate_failed = False
         o = agents.Opts(workdir, os.environ.get("FLOW_TOOLS", agents.READ_TOOLS), max(budget - spent, 0.01), int(os.environ.get("FLOW_TIMEOUT", "600")))
         res, cost, tokens = agents.call(chain, prompt, o, trace)
+        if cost == 0 and tokens:
+            who = res.backend or (chain[0].rstrip("!+") if chain else "")
+            if who.startswith("agy:"):  # agy reports tokens, not dollars: estimate its spend so the budget below still binds
+                cost = estimator.estimate(who, tokens)
         spent += cost
         for k, v in tokens.items():
             tok[k] = tok.get(k, 0) + v
