@@ -27,3 +27,7 @@ agy_model = ""
 policy = ""
 # on by default: ask the user before flow-task acts; 0 = automation escape. -> FLOW_ASK_USER
 ask_user = ""
+# OS sandbox backend: auto/bwrap/kiri/none (empty = unset).               -> FLOW_SANDBOX
+sandbox = ""
+# Local image for the kiri backend; required when sandbox = "kiri".        -> FLOW_KIRI_IMAGE
+kiri_image = ""
