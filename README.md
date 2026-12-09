@@ -10,6 +10,8 @@ flow-task enqueue "task text"  ->  Redis task:<id>  ->  listener  ->  claude -p 
 
 ## Layout
 - `flow_engine/` stdlib Python core: `resp.py` (Redis client), `engine.py` (tasks, runner, listener), `gate.py` (0-token gates), `bridge.py` (Agent_system recall/learn), `cli.py` (`flow-task`).
+- `flow_engine/sandbox.py` pluggable OS sandbox: `bwrap` (bubblewrap) or `kiri` (local container image via `FLOW_KIRI_IMAGE`). Selected by `FLOW_SANDBOX` / `config.toml [models] sandbox`. No usable backend → runs unsandboxed with the `escaping_paths` post-check as the only write guard.
+- `flow_engine/backend_config.py` + `backend_defaults.json` packaged model defaults: `config.toml [models]` keys map to `FLOW_*` env vars (empty value = use packaged default). Real env vars win over `.env`, which wins over `config.toml`.
 - `install.py` + `install.sh` / `install.ps1` cross-OS installer. `run_task.sh`, `listener.sh` are shims kept for existing `/usr/local/bin/flow-task` and units.
 - `docker-compose.yml` Redis (password from `.env`).
 - `tests/` pytest with a fake Redis: `pip install -e . pytest && pytest`. `flow-task selftest` runs the real plan flow once in a throwaway repo (about 0.03 USD).
@@ -22,6 +24,12 @@ flow-task status <id>                        # status, cost, tokens, result
 ```
 New here? Start with [examples/quickstart.md](examples/quickstart.md) — install to first plan in five minutes.
 Task ids and state: Redis `task:<id>` (queued payload, 30-day TTL) and `taskstate:<id>` (status running/done/failed, cost, tokens, attempts, result). Failed files go to `incoming_tasks/failed/`.
+
+## Configuration (`config.toml`)
+Copy `config.toml.example` next to the engine and edit. All keys are optional; empty means "use the packaged default or the env var". Order of precedence: real env var → `.env` → `config.toml`.
+- `[models]` — model chains per role: `task`, `default`, `bench`, `backends`, `parent`, plus the flexible keys (`code_model`, `general_model`, `agy_model`, `policy`, `ask_user`, `confirm_model`) and the sandbox keys (`sandbox` = auto/bwrap/kiri/none, `kiri_image`).
+- `[routing]` — per-task model routes (planning, coding, math, …); env override `FLOW_ROUTE_<TASK>`.
+- Backend spec syntax: `claude:<model>`, `agy:<model-id>`, `opencode[:provider/model]`, `api:<provider>/<model>`. Suffix `!` pins a model (never falls back), `+` retries it longer before falling back.
 
 ## Logs
 `logs/flow_engine.log`, one JSON object per line. Cost per task: `grep '"event": "exec"' logs/flow_engine.log | jq .cost_usd`. A plan's state: `flow-task where <plan>`.
