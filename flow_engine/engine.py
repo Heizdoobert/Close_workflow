@@ -45,7 +45,7 @@ CONFIG_KEYS = {"task": "FLOW_MODEL", "default": "FLOW_DEFAULT_BACKEND", "bench":
                "ollama_base_url": "OLLAMA_BASE_URL", "ollama_model": "FLOW_OLLAMA_MODEL", "claude_model": "FLOW_CLAUDE_MODEL",
                "route_prefix": "FLOW_ROUTE_PREFIX", "pinned_parent": "FLOW_PINNED_PARENT", "code_backends": "FLOW_CODE_BACKENDS", "explorer_backends": "FLOW_EXPLORER_BACKENDS",
                "code_model": "FLOW_CODE_MODEL", "general_model": "FLOW_GENERAL_MODEL", "agy_model": "FLOW_AGY_MODEL", "policy": "FLOW_POLICY", "ask_user": "FLOW_ASK_USER",
-               "confirm_model": "FLOW_CONFIRM_MODEL"}
+               "confirm_model": "FLOW_CONFIRM_MODEL", "sandbox": "FLOW_SANDBOX", "kiri_image": "FLOW_KIRI_IMAGE"}
 
 
 def load_config():

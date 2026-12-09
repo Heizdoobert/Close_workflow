@@ -15,6 +15,36 @@ HERE = Path(__file__).parent
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fake binaries and bwrap are POSIX only")
 
 
+def _real_bwrap_usable():
+    """True when the REAL bwrap binary can create a sandbox here. The autouse fixture
+    fakes which/_probe, so this check bypasses them and runs the real probe itself."""
+    import shutil as _shutil
+    import subprocess as _sp
+    exe = _shutil.which("bwrap")
+    if not exe:
+        return False
+    try:
+        p = _sp.run([exe, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "true"],
+                    capture_output=True, timeout=10)
+        return p.returncode == 0
+    except (OSError, _sp.TimeoutExpired):
+        return False
+
+
+@pytest.fixture(autouse=True)
+def pin_bwrap_backend(monkeypatch):
+    """These tests assert the bwrap flag construction. Pin the backend so they run on every
+    host, even where user namespaces are blocked and the real bwrap probe would fail.
+    Tests that need a REAL sandbox check `_real_bwrap_usable()` and skip when it is False."""
+    real_probe = sandbox._probe
+    real_probe.cache_clear()
+    monkeypatch.setenv("FLOW_SANDBOX", "bwrap")
+    monkeypatch.setattr(sandbox.shutil, "which", lambda name: "/bin/" + name)
+    monkeypatch.setattr(sandbox, "_probe", lambda want, os_name, exe_path, image=None: "bwrap")
+    yield
+    real_probe.cache_clear()
+
+
 def launcher(d, script):
     w = Path(d) / (Path(script).stem + ".sh")
     w.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
@@ -111,10 +141,8 @@ def test_no_sandbox_logs_one_warning_and_fake_claude_still_runs(fakes, log_file,
 
 
 def test_real_bwrap_allows_worktree_write_and_blocks_parent_write(tmp_path):
-    if sandbox.available() != "bwrap":
-        # no working bwrap here: the no-sandbox path above covers this host
-        assert sandbox.available() is None
-        return
+    if not _real_bwrap_usable():
+        pytest.skip("bwrap cannot create a sandbox here (user namespaces blocked?)")
     # /tmp is writable inside the sandbox by design, so the probe tree lives in /var/tmp to test the plans dir
     root = Path(tempfile.mkdtemp(prefix="flow-sandbox-", dir="/var/tmp"))
     try:
@@ -200,10 +228,8 @@ def test_wrap_does_not_hide_secret_paths_inside_the_worktree(tmp_path, monkeypat
 
 
 def test_real_bwrap_hides_engine_env_file(monkeypatch):
-    if sandbox.available() != "bwrap":
-        # no working bwrap here: the no-sandbox path above covers this host
-        assert sandbox.available() is None
-        return
+    if not _real_bwrap_usable():
+        pytest.skip("bwrap cannot create a sandbox here (user namespaces blocked?)")
     # /tmp is writable inside the sandbox by design, so the probe tree lives in /var/tmp
     root = Path(tempfile.mkdtemp(prefix="flow-sandbox-", dir="/var/tmp"))
     try:
@@ -269,10 +295,8 @@ def test_no_signing_returns_nothing_without_a_git_config(tmp_path, monkeypatch):
 
 
 def test_real_bwrap_signed_commit_works_only_with_signing_off(tmp_path, monkeypatch):
-    if sandbox.available() != "bwrap":
-        # no working bwrap here: the no-sandbox path above covers this host
-        assert sandbox.available() is None
-        return
+    if not _real_bwrap_usable():
+        pytest.skip("bwrap cannot create a sandbox here (user namespaces blocked?)")
     home = tmp_path / "home"
     (home / ".ssh").mkdir(parents=True)
     key = home / ".ssh" / "key.pub"
