@@ -375,7 +375,7 @@ def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None)
 
     code_chain = agents.chain_from_env(None, parent_model, "code")
     if os.environ.get("FLOW_MAP", "1") == "1" and code_chain[:1] != chain[:1]:  # the hands search the repo, the head plans from their quoted facts
-        res, c, tok = agents.call(code_chain, method.map_prompt(goal), agents.Opts(wd, agents.READ_TOOLS, float(os.environ.get("FLOW_MAP_USD", "0.10")), 300, budget_exhausted=planning_budget_exhausted), trace)
+        res, c, tok = agents.call(code_chain, method.map_prompt(goal), agents.Opts(wd, agents.READ_TOOLS, float(os.environ.get("FLOW_MAP_USD", "0.10")), int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=planning_budget_exhausted), trace)
         cost += c
         calls.append({"role": "map", "backend": res.backend, **tok})
         if not res.ok:  # Gemini must get its hands from GPT-OSS: no GPT-OSS, no plan
@@ -387,7 +387,7 @@ def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None)
     base, trace, cost, plan, why, calls = PLAN_PROMPT.format(max=os.environ.get("FLOW_MAX_STEPS", "8"), shape=method.SHAPE, rules=method.RULES, ctx=ctx, goal=goal), trace, cost, None, "", calls
     for _ in range(max(1, int(os.environ.get("FLOW_PLAN_ROUNDS", "4")))):  # repair rounds when the reply is not a valid plan (weaker models need more than one)
         prompt = base + (f"\n\nYour previous reply was rejected ({why}). Reply with ONLY the corrected JSON object." if why else "")
-        res, c, tok = agents.call(chain, prompt, agents.Opts(wd, agents.READ_TOOLS, float(os.environ.get("FLOW_PLAN_USD", "0.30")), 300, budget_exhausted=planning_budget_exhausted), trace)
+        res, c, tok = agents.call(chain, prompt, agents.Opts(wd, agents.READ_TOOLS, float(os.environ.get("FLOW_PLAN_USD", "0.30")), int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=planning_budget_exhausted), trace)
         cost += c
         calls.append({"role": "planner", "backend": res.backend, **tok})
         if not res.ok:
@@ -1353,7 +1353,7 @@ def scout_pass(ctx):
         return {"status": "not_run", "error": TOKEN_SPENT}
     wt, base = str(ctx.plan_wt), ctx.plan["base"]
     changed = git(wt, "diff", "--name-only", f"{base}..HEAD").stdout.splitlines()
-    res, cost, tok = agents.call(ctx.explorer_chain, method.scout_prompt(ctx.plan["goal"], (ctx.plan.get("analysis") or {}).get("spec", ""), changed), agents.Opts(wt, agents.READ_TOOLS, cap, 300, budget_exhausted=ctx.budget_exhausted), [])
+    res, cost, tok = agents.call(ctx.explorer_chain, method.scout_prompt(ctx.plan["goal"], (ctx.plan.get("analysis") or {}).get("spec", ""), changed), agents.Opts(wt, agents.READ_TOOLS, cap, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted), [])
     ctx.add_cost(cost, tok, role="scout", backend=res.backend)
     if not res.ok:
         return {"status": "not_run", "error": redact(res.error)[:200]}
@@ -1398,7 +1398,7 @@ def review_pass(ctx):
     diff = method.cap_diff(redact_shapes(git(wt, "diff", f"{base}..HEAD").stdout), int(os.environ.get("FLOW_REVIEW_BYTES", "30000")))
     try:
         data = _json_call(ctx, ctx.chain, method.review_prompt(ctx.plan["goal"], (ctx.plan.get("analysis") or {}).get("spec", ""), changed, diff, _facts(ctx)),
-                          agents.Opts(wt, agents.READ_TOOLS, cap, 300, budget_exhausted=ctx.budget_exhausted, prompt_only=True, token_cap=ctx.token_cap()), "review")
+                          agents.Opts(wt, agents.READ_TOOLS, cap, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted, prompt_only=True, token_cap=ctx.token_cap()), "review")
         return method.parse_review(data, set(changed))
     except PlanError as e:
         return {"status": "not_run", "error": f"review reply unusable: {e}"[:500]}
@@ -1449,7 +1449,7 @@ def run_claims(ctx):
         llm = {"status": "not_run", "error": "plan budget used up"}
     else:
         llm = claims_llm.review(ctx.chain, claims.analysis_text(analysis), _claims_text(ctx), mc["rows"], cap,
-                                lambda chain, p, c: agents.call(chain, p, agents.Opts(wt, agents.READ_TOOLS, c, 300, budget_exhausted=ctx.budget_exhausted), []), wt=wt)
+                                lambda chain, p, c: agents.call(chain, p, agents.Opts(wt, agents.READ_TOOLS, c, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted), []), wt=wt)
         ctx.add_cost(llm.get("cost", 0), llm.get("tokens") or {})
     return {"status": "ok", "machine": mc, "llm": llm, "blockers": mc["blockers"]}
 
@@ -1491,7 +1491,7 @@ def ship_pass(ctx):
                 return {"status": "not_run", "error": TOKEN_SPENT}
             try:  # the three personas run at once: each gets a third of what is left, so they cannot together overshoot it
                 data = _json_call(ctx, ctx.chain, method.persona_prompt(name, ctx.plan["goal"], spec, changed, diff, facts),
-                                  agents.Opts(wt, agents.READ_TOOLS, cap, 300, budget_exhausted=ctx.budget_exhausted, prompt_only=True, token_cap=ctx.token_cap(parts=len(method.PERSONAS))), f"ship:{name}")
+                                  agents.Opts(wt, agents.READ_TOOLS, cap, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted, prompt_only=True, token_cap=ctx.token_cap(parts=len(method.PERSONAS))), f"ship:{name}")
                 return method.parse_persona(name, data, set(changed))
             except Exception as e:  # one persona failing must not hide the others
                 return {"status": "not_run", "error": f"{type(e).__name__}: {e}"[:500]}
