@@ -24,6 +24,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from flow_engine import sandbox, secrets
+from flow_engine.cost import CostEstimator
 
 # matched against error text only, never against a successful answer
 TRANSIENT = re.compile(
@@ -60,11 +61,8 @@ def agy_default_model() -> str:
     """agy backend's model when none is specified (env-overridable, default GPT-OSS 120B)."""
     return os.environ.get("FLOW_AGY_MODEL") or _DEFAULT_AGY_MODEL
 
-# USD per million tokens (input, output) for the agy models in use. These are estimates: check them against the provider's price list.
-# Keys are regexes matched against the model id; the longest matching key wins.
-AGY_PRICES = {r"gpt-?oss.*120b": (0.15, 0.60), r"gemini.*flash": (0.30, 2.50)}
-# a model not in the table is billed at this rate, deliberately high so an unknown model cannot overspend silently
-AGY_FALLBACK_RATE = (5.0, 25.0)
+# USD pricing for agy models lives in flow_engine/cost.py (PricingTable there is the single source of truth,
+# including the deliberately high fallback rate for a model not in the table).
 
 
 @dataclass
@@ -384,20 +382,6 @@ def run_claude(model, prompt, o):
     return Result(True, r.get("result") or "", r.get("total_cost_usd", 0), tokens, backend=f"claude:{model}")
 
 
-def agy_rate(model):
-    """(input, output) USD per million tokens for an agy model id."""
-    m = (model or "").lower()
-    keys = [k for k in AGY_PRICES if re.search(k, m)]
-    return AGY_PRICES[max(keys, key=len)] if keys else AGY_FALLBACK_RATE
-
-
-def agy_cost(model, tokens):
-    """Estimated USD for one agy call. Cache reads and writes are billed at the input rate: a conservative estimate."""
-    rate_in, rate_out = agy_rate(model)
-    billed_in = tokens.get("input_tokens", 0) + tokens.get("cache_read", 0) + tokens.get("cache_create", 0)
-    return (billed_in * rate_in + tokens.get("output_tokens", 0) * rate_out) / 1_000_000
-
-
 def run_agy(model, prompt, o):
     exe = os.environ.get("FLOW_AGY") or shutil.which("agy")
     model = model or agy_default_model()
@@ -424,7 +408,7 @@ def run_agy(model, prompt, o):
     tokens = dict(input_tokens=u.get("input_tokens", 0), cache_read=u.get("cache_read_tokens", 0), cache_create=0, output_tokens=u.get("output_tokens", 0),
                   thinking=u.get("thinking_tokens", 0))
     sid = r.get("conversation_id", "") or o.resume
-    cost = agy_cost(model, tokens)  # agy reports tokens, not dollars: the cost is estimated from the price table
+    cost = CostEstimator().estimate(model, tokens)  # agy reports tokens, not dollars: the cost is estimated from the pricing table in cost.py
     if r.get("status") != "SUCCESS":
         res = _fail(f"{r.get('status')}: {r.get('response', '')}", name)
         res.session, res.tokens, res.cost = sid, tokens, cost
