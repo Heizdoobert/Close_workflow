@@ -7,6 +7,19 @@ import os
 from flow_engine import sandbox, secrets
 
 
+@pytest.fixture(autouse=True)
+def pin_bwrap_backend(monkeypatch):
+    """wrap() is fail-closed: pin the bwrap backend so these flag-construction tests run
+    on every host, even where user namespaces are blocked and the real probe would fail."""
+    real_probe = sandbox._probe
+    real_probe.cache_clear()
+    monkeypatch.setenv("FLOW_SANDBOX", "bwrap")
+    monkeypatch.setattr(sandbox.shutil, "which", lambda name: "/bin/" + name)
+    monkeypatch.setattr(sandbox, "_probe", lambda want, os_name, exe_path, image=None: "bwrap")
+    yield
+    real_probe.cache_clear()
+
+
 def test_no_secret_env_drops_secret_names_and_keeps_path(monkeypatch):
     monkeypatch.setenv("REDIS_PASSWORD", "x")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
