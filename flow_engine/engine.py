@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 from flow_engine import agents, bridge, gate, intake
+from flow_engine.cost import CostEstimator
 from flow_engine.resp import Redis, RedisError
 
 ROOT = Path(os.environ.get("FLOW_HOME") or Path(__file__).resolve().parent.parent)
@@ -263,6 +264,7 @@ def _execute(tid, message):
     tok = dict(input_tokens=0, cache_read=0, cache_create=0, output_tokens=0)
     spent, attempt, ok, res, gate_out, first_fail, trace = 0.0, 0, False, agents.Result(False), "", "", []
     prompt = bridge.recall(message) + message
+    estimator = CostEstimator()  # one pricing snapshot for this task's budget (cost.py is the single source of truth)
     budget_hit = False
     with intake.transaction(ROOT) as db:  # BR-4: the cap is the task's pool, raised only via an approval with reason
         budget = intake.task_budget(db, user(), tid)
@@ -275,6 +277,10 @@ def _execute(tid, message):
         remaining = max(budget - spent, 0.01)
         o = agents.Opts(workdir, os.environ.get("FLOW_TOOLS", agents.READ_TOOLS), remaining, int(os.environ.get("FLOW_TIMEOUT", "600")))
         res, cost, tokens = agents.call(chain, prompt, o, trace)
+        if cost == 0 and tokens:
+            who = res.backend or (chain[0].rstrip("!+") if chain else "")
+            if who.startswith("agy:"):  # agy reports tokens, not dollars: estimate its spend so the budget below still binds
+                cost = estimator.estimate(who, tokens)
         spent += cost
         with intake.transaction(ROOT) as db:  # settle this call exactly once: spent survives Redis expiry and resumes
             intake.record_cost(db, user(), tid, f"{tid}:{int(time.time()*1000)}:{attempt}", res.backend or model, cost)

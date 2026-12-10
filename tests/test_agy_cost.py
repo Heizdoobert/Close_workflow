@@ -3,7 +3,7 @@ import sys
 
 import pytest
 
-from flow_engine import agents
+from flow_engine import agents, cost
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fake binaries are POSIX scripts")
 
@@ -47,25 +47,27 @@ def test_known_model_cost_is_nonzero_and_uses_its_rate(fake_agy, monkeypatch):
     set_tokens(monkeypatch, 1_000_000, 1_000_000)
     res = agents.run_agy(HYD, "hello", agents.Opts(str(fake_agy), budget=5.0))
     assert res.ok and res.cost > 0
-    assert res.cost == pytest.approx(0.30 + 2.50)  # 1M input at 0.30 + 1M output at 2.50
+    assert res.cost == pytest.approx(0.10 + 0.40)  # 1M input at 0.10 + 1M output at 0.40 (hydrogen rates in cost.py)
 
 
 def test_unknown_model_uses_fallback_rate(fake_agy, monkeypatch):
     set_tokens(monkeypatch, 1000, 500)
     res = agents.run_agy("mystery-model-9", "hello", agents.Opts(str(fake_agy), budget=5.0))
     assert res.ok
-    assert agents.agy_rate("mystery-model-9") == agents.AGY_FALLBACK_RATE
+    assert cost.PricingTable.from_env().rate_for("mystery-model-9") == cost.AGY_FALLBACK_RATE
     assert res.cost == pytest.approx((1000 * 5.0 + 500 * 25.0) / 1_000_000)
 
 
 def test_gemini_flash_matches_its_family_rate():
-    assert agents.agy_rate("gemini-3.8-flash-low") == (0.30, 2.50)
-    assert agents.agy_rate("gemini-4-hydrogen-xhigh") == (0.30, 2.50)
+    table = cost.PricingTable.from_env()
+    assert table.rate_for("gemini-3.8-flash-low") == (0.30, 2.50)
+    assert table.rate_for("GPT-OSS 120B (Medium)") == (0.15, 0.60)
+    assert table.rate_for("gemini-4-hydrogen") == (0.10, 0.40)
 
 
 def test_cache_tokens_are_billed_at_the_input_rate():
-    cost = agents.agy_cost(HYD, dict(input_tokens=100, cache_read=200, cache_create=300, output_tokens=0))
-    assert cost == pytest.approx(600 * 0.30 / 1_000_000)
+    estimated = cost.CostEstimator().estimate("gpt-oss-120b-medium", dict(input_tokens=100, cache_read=200, cache_create=300, output_tokens=0))
+    assert estimated == pytest.approx(600 * 0.15 / 1_000_000)
 
 
 def test_over_budget_call_fails_without_retry_or_fallback(fake_agy, monkeypatch):

@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from flow_engine import agents, sandbox, secrets
@@ -108,10 +109,12 @@ def run_task(task_dir, n):
         _copy_tracked(repo)
         events = []
         trace = []
+        t0 = time.monotonic()
         res, cost, tok = agents.call(chain(), (task_dir / 'task.md').read_text(encoding='utf-8'),
                                      agents.Opts(workdir=str(repo), tools='Read,Edit,Write,Bash,Glob,Grep',
                                                  budget=float(os.environ.get('FLOW_BENCH_USD', '0.50')), timeout=600, events=events),
                                      trace)
+        latency_ms = int((time.monotonic() - t0) * 1000)
         _relative_events(events, repo)
         accept_path = str((task_dir / 'accept.sh').resolve())
         argv = sandbox.wrap(['bash', accept_path], str(repo), claude=False) if sandbox.available() is not None and os.environ.get('FLOW_GATE_SANDBOX') != '0' else ['bash', accept_path]
@@ -127,7 +130,8 @@ def run_task(task_dir, n):
         shutil.rmtree(tmp, ignore_errors=True)
     return {'reward': 1 if rc == 0 else 0, 'accept_exit': rc, 'cost_usd': round(cost, 6), 'tokens': tok, 'ok': res.ok,
             'error': (res.error or '')[:200], 'backend': res.backend, 'out': out[-2000:], 'trace': trace, 'events': events,
-            'turns': _max_turn(events), 'denied': sum(1 for ev in events if ev.get('denied') is True)}
+            'turns': _max_turn(events), 'denied': sum(1 for ev in events if ev.get('denied') is True),
+            'latency_ms': latency_ms, 'claims_verified': bool(res.ok) == (rc == 0)}
 
 
 def _max_turn(events):
@@ -167,6 +171,8 @@ def cmd_run(rest):
             lines = [{'kind': 'attempt', **item} for item in r['trace']]
             lines += [{'kind': 'tool', **ev} for ev in r['events']]
             lines.append({'kind': 'accept', 'exit': r['accept_exit'], 'out': r['out']})
+            lines.append({'kind': 'metrics', 'latency_ms': r['latency_ms'], 'claims_verified': r['claims_verified'],
+                          'turns': r['turns'], 'denied': r['denied']})
             (trace_dir / (d.name + '.jsonl')).write_text(''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in lines), encoding='utf-8')
             results[d.name] = {k: v for k, v in r.items() if k not in ('trace', 'events', 'out')}
             print(f"task {d.name} reward={r['reward']} cost={r['cost_usd']} accept_exit={r['accept_exit']}")
@@ -525,6 +531,13 @@ def cmd_analyze(rest):
     top = order[0]
     top_file = COMPONENTS[top][0] if top in COMPONENTS else 'FILE'
     predict = ','.join(task for task, _ in groups[top])
+    lat = [v for item in results['tasks'].values() if isinstance((v := item.get('latency_ms')), (int, float))]
+    if lat:
+        lat = sorted(lat)
+        print(f'latency: p50={lat[(len(lat) - 1) // 2]}ms p95={lat[min(len(lat) - 1, int(len(lat) * 0.95))]}ms n={len(lat)}')
+    unmatched = sorted(name for name, item in results['tasks'].items() if item.get('claims_verified') is False)
+    if unmatched:
+        print(f'claims: {len(unmatched)} task(s) claim success the acceptance does not confirm: {", ".join(unmatched)}')
     print(f'NEXT: flow-task bench change --file {top_file} --evidence <E> --root <R> --fix <X> --predict {predict}')
     return 0
 

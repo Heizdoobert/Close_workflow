@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from flow_engine import agents, engine, sandbox
+from flow_engine import agents, engine, gate, sandbox
 
 HERE = Path(__file__).parent
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fake binaries and bwrap are POSIX only")
@@ -126,6 +126,10 @@ def test_run_claude_wraps_command_when_bwrap_available(fakes, monkeypatch):
 
 
 def test_no_sandbox_logs_one_warning_and_fake_claude_still_runs(fakes, log_file, monkeypatch):
+    # Patch both seams: wrap() asks available(), warn_no_sandbox() logs doctor(), which reads the cached
+    # status(). Patching only one left the test host-dependent: on a runner where bwrap really works the
+    # call stayed wrapped and the warning said "sandbox bwrap is available".
+    monkeypatch.setattr(sandbox, "status", lambda: sandbox.SandboxStatus(None, "missing-binary"))
     monkeypatch.setattr(sandbox, "available", lambda: None)
     wt = fakes / "wt"
     wt.mkdir()
@@ -382,3 +386,84 @@ def test_no_signing_from_parallel_threads_gives_one_complete_copy(tmp_path, monk
     assert copy.read_bytes().endswith(b"[tag]\n\tgpgsign = false\n")
     assert stat.S_IMODE(copy.stat().st_mode) == 0o600
     assert [p.name for p in copy.parent.iterdir()] == [copy.name]  # no temp file left behind
+
+
+# --- explicit sandbox status: a silent None is what the audit called out, so the reason must be nameable ---------------
+
+@pytest.fixture
+def fresh_status(monkeypatch):
+    """status() is cached for the process; a test that fakes the probe must clear it."""
+    monkeypatch.setattr(sandbox, "_probe_uncached", lambda: sandbox.SandboxStatus(None, "missing-binary"))
+    sandbox._clear_status_cache()
+    yield
+    sandbox._clear_status_cache()
+
+
+def test_status_ok_makes_doctor_pass(fresh_status, monkeypatch):
+    monkeypatch.setattr(sandbox, "_probe_uncached", lambda: sandbox.SandboxStatus("bwrap", "ok"))
+    sandbox._clear_status_cache()
+    st = sandbox.status()
+    assert st.available and st.kind == "bwrap" and st.reason == "ok"
+    assert sandbox.available() == "bwrap"  # the old string API still holds
+    doc = sandbox.doctor()
+    assert doc["ok"] is True and doc["sandbox"] == "bwrap"
+
+
+def test_status_names_a_missing_bwrap_binary(fresh_status):
+    st = sandbox.status()
+    assert not st.available and st.reason == "missing-binary"
+    doc = sandbox.doctor()
+    assert doc["ok"] is False and "bwrap" in doc["message"]
+
+
+def test_status_names_blocked_user_namespaces_and_the_escape_hatch(fresh_status, monkeypatch):
+    monkeypatch.setattr(sandbox, "_probe_uncached", lambda: sandbox.SandboxStatus(None, "userns-blocked"))
+    monkeypatch.setattr(sandbox, "_probe", lambda want, os_name, exe_path, image=None: None)  # backend probe: no sandbox, the gate must not try to wrap
+    sandbox._clear_status_cache()
+    doc = sandbox.doctor()
+    assert doc["ok"] is False and doc["reason"] == "userns-blocked"
+    assert "user namespace" in doc["message"].lower()
+    assert "FLOW_GATE_SANDBOX=0" in doc["message"]
+
+
+def test_status_names_windows(fresh_status, monkeypatch):
+    monkeypatch.setattr(sandbox, "_probe_uncached", lambda: sandbox.SandboxStatus(None, "windows"))
+    sandbox._clear_status_cache()
+    doc = sandbox.doctor()
+    assert doc["ok"] is False and doc["reason"] == "windows"
+
+
+def test_warn_no_sandbox_uses_the_reason_in_the_log(fakes, log_file, monkeypatch):
+    monkeypatch.setattr(sandbox, "_probe_uncached", lambda: sandbox.SandboxStatus(None, "userns-blocked"))
+    monkeypatch.setattr(sandbox, "_probe", lambda want, os_name, exe_path, image=None: None)  # backend probe: no sandbox, the gate must not try to wrap
+    sandbox._clear_status_cache()
+    sandbox.warn_no_sandbox()
+    lines = [json.loads(l) for l in log_file.read_text().splitlines()]
+    warn = [l for l in lines if l["event"] == "sandbox"][0]
+    assert warn["reason"] == "userns-blocked"
+    assert "FLOW_GATE_SANDBOX=0" in warn["message"]
+
+
+def test_gates_require_a_sandbox_only_when_asked(tmp_path, monkeypatch):
+    import subprocess as sp
+    root = tmp_path / "repo"
+    root.mkdir()
+    sp.run(["git", "init", "-q"], cwd=root, check=True)
+    (root / "a.py").write_text("A = 1\n")
+    sp.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "add", "-A"], cwd=root, check=True)
+    sp.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"], cwd=root, check=True)
+    monkeypatch.setattr(sandbox, "_probe_uncached", lambda: sandbox.SandboxStatus(None, "userns-blocked"))
+    monkeypatch.setattr(sandbox, "_probe", lambda want, os_name, exe_path, image=None: None)  # backend probe: no sandbox, the gate must not try to wrap
+    sandbox._clear_status_cache()
+
+    # the autouse fixture patches shutil.which globally ("/bin/<name>"), which would make the
+    # secrets gate run a gitleaks binary this host does not have: un-lie about gitleaks only.
+    real_which = sandbox.shutil.which
+    monkeypatch.setattr(sandbox.shutil, "which", lambda name: None if name == "gitleaks" else real_which(name))
+    monkeypatch.delenv("FLOW_SANDBOX_REQUIRED", raising=False)
+    assert gate.run_gates(str(root))["ok"] is True  # default: warn, do not block a host without bwrap
+
+    monkeypatch.setenv("FLOW_SANDBOX_REQUIRED", "1")
+    out = gate.run_gates(str(root))
+    assert out["ok"] is False and out["gates"]["sandbox"]["ok"] is False
+    assert "FLOW_GATE_SANDBOX=0" in out["gates"]["sandbox"]["findings"][0]
