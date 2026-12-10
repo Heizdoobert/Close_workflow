@@ -578,6 +578,9 @@ def accept(step, wt):
     cmd = step["acceptance"]
     if not cmd:
         return {"cmd": "", "ok": True, "skipped": True}
+    if os.environ.get("FLOW_SANDBOX_REQUIRED") == "1" and not sandbox.status().available:
+        # opt-in: refuse to run agent code on a host that cannot sandbox it
+        return {"cmd": cmd, "ok": False, "rc": None, "tail": sandbox.doctor()["message"], "sandbox_required": True}
     # output goes to files, not pipes: a grandchild that outlives the kill cannot keep us waiting on an open pipe
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         env = no_secret_env()  # the planner wrote this command: it gets no API keys

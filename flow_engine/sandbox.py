@@ -21,18 +21,71 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import NamedTuple, Optional
+
+
+class SandboxStatus(NamedTuple):
+    """Why the sandbox is or is not there. `kind` is "bwrap" when a sandbox really works, else None;
+    `reason` names the cause so a caller can print an action instead of a bare None."""
+    kind: Optional[str]
+    reason: str
+    detail: str = ""
+
+    @property
+    def available(self) -> bool:
+        return self.kind is not None
+
+
+def _probe_uncached() -> SandboxStatus:
+    """Run bwrap once: on PATH is not enough, user namespaces may be blocked (nested container, some CI)."""
+    if os.name == "nt":
+        return SandboxStatus(None, "windows")
+    if not shutil.which("bwrap"):
+        return SandboxStatus(None, "missing-binary")
+    try:
+        p = subprocess.run(["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "true"], capture_output=True, timeout=10)
+    except subprocess.TimeoutExpired:
+        return SandboxStatus(None, "probe-timeout")
+    except OSError as e:
+        return SandboxStatus(None, "probe-error", str(e)[:200])
+    if p.returncode == 0:
+        return SandboxStatus("bwrap", "ok")
+    return SandboxStatus(None, "userns-blocked", (p.stderr or b"").decode("utf-8", "replace").strip()[:200])
 
 
 @functools.lru_cache(maxsize=None)
+def status() -> SandboxStatus:
+    return _probe_uncached()
+
+
+def _clear_status_cache():
+    status.cache_clear()
+
+
 def available():
-    """'bwrap' when bubblewrap can really create a sandbox here (on PATH is not enough: user namespaces may be blocked), else None."""
-    if os.name == "nt" or not shutil.which("bwrap"):
-        return None
-    try:
-        p = subprocess.run(["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "true"], capture_output=True, timeout=10)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return "bwrap" if p.returncode == 0 else None
+    """'bwrap' when bubblewrap can really create a sandbox here, else None. Kept for callers that only ask yes/no."""
+    return status().kind
+
+
+_ACTIONS = {
+    "windows": "sandbox unavailable on Windows: only the post-step escaping_paths check applies",
+    "missing-binary": "sandbox unavailable: bwrap is not installed, so sub-agent writes are only checked after each step by "
+                      "escaping_paths; install bubblewrap, or set FLOW_GATE_SANDBOX=0 to stop the gate from warning",
+    "userns-blocked": "sandbox unavailable: bwrap cannot start because user namespaces are blocked (nested container or CI); "
+                      "writes are only checked after each step by escaping_paths. Fix user namespaces, or set "
+                      "FLOW_GATE_SANDBOX=0 to run without a sandbox on purpose",
+    "probe-timeout": "sandbox unavailable: the bwrap probe timed out; writes are only checked after each step by escaping_paths",
+    "probe-error": "sandbox unavailable: the bwrap probe failed; writes are only checked after each step by escaping_paths",
+}
+
+
+def doctor() -> dict:
+    """A report a caller can print: ok/sandbox/reason plus an action that names the way out. Never a bare None."""
+    st = status()
+    if st.available:
+        return {"ok": True, "sandbox": st.kind, "reason": st.reason, "message": f"sandbox {st.kind} is available"}
+    return {"ok": False, "sandbox": None, "reason": st.reason,
+            "message": _ACTIONS.get(st.reason, f"sandbox unavailable ({st.reason}); writes are only checked after each step by escaping_paths")}
 
 
 def _claude_homes():
@@ -132,5 +185,6 @@ def warn_no_sandbox():
         return
     _warned = True
     from flow_engine import engine  # lazy: engine imports agents, which imports this module
+    report = doctor()
     engine.log(json.dumps({"ts": engine.now(), "event": "sandbox", "level": "warning", "sandbox": None,
-                           "message": "no bwrap: sub-agent writes are only checked after each step by escaping_paths in plan.py"}))
+                           "reason": report["reason"], "message": report["message"]}))

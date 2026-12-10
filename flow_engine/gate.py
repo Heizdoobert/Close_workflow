@@ -179,6 +179,10 @@ def run_gates(root=".", allowed=None):
 def _run_gates(root, allowed):
     gates = {}
 
+    if os.environ.get("FLOW_SANDBOX_REQUIRED") == "1" and not sandbox.status().available:
+        # opt-in: a host that cannot sandbox must say so out loud instead of silently checking writes after the fact
+        gates["sandbox"] = {"ok": False, "findings": [sandbox.doctor()["message"]]}
+
     if shutil.which("gitleaks"):
         with tempfile.TemporaryDirectory() as td:
             rep = os.path.join(td, "r.json")
