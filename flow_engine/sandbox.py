@@ -69,11 +69,6 @@ def _clear_status_cache():
     status.cache_clear()
 
 
-def available():
-    """'bwrap' when bubblewrap can really create a sandbox here, else None. Kept for callers that only ask yes/no."""
-    return status().kind
-
-
 _ACTIONS = {
     "windows": "sandbox unavailable on Windows: only the post-step escaping_paths check applies",
     "missing-binary": "sandbox unavailable: bwrap is not installed, so sub-agent writes are only checked after each step by "
@@ -111,7 +106,9 @@ def _inside(p, wd_path):
 def _hidden(wd):
     """bwrap flags that hide the secret dirs and files that exist (an empty tmpfs or /dev/null over them); never the worktree.
     bwrap binds are nodev, so a hidden file is not empty but unreadable: opening it fails with "Permission denied"."""
-    from flow_engine import engine  # lazy: engine imports agents, which imports this module
+    from flow_engine import (
+        engine,  # lazy: engine imports agents, which imports this module
+    )
     home = Path.home()
     wd_path = Path(wd).resolve()
 
@@ -133,7 +130,9 @@ def _hidden(wd):
 def _no_signing(wd):
     """bwrap flags that bind a copy of the global git config with commit and tag signing off over the real one.
     The signing keys are hidden in the sandbox, so a signed commit would fail (rc 128)."""
-    from flow_engine import engine  # lazy: engine imports agents, which imports this module
+    from flow_engine import (
+        engine,  # lazy: engine imports agents, which imports this module
+    )
     home = Path.home()
     src = next((p for p in (home / ".gitconfig", home / ".config" / "git" / "config") if p.is_file()), None)
     if src is None:
@@ -296,7 +295,9 @@ def warn_no_sandbox():
     if _warned:
         return
     _warned = True
-    from flow_engine import engine  # lazy: engine imports agents, which imports this module
+    from flow_engine import (
+        engine,  # lazy: engine imports agents, which imports this module
+    )
     report = doctor()
     engine.log(json.dumps({"ts": engine.now(), "event": "sandbox", "level": "warning", "sandbox": None,
                            "reason": report["reason"], "message": report["message"]}))

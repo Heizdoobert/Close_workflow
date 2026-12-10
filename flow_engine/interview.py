@@ -85,7 +85,8 @@ def clean(b, cost=0.0):
 
 def text(b, limit=1400):
     """The brief as the planner and the step agents read it: requirements the user confirmed."""
-    j = lambda k: "; ".join(b[k]) or "-"
+    def j(k):
+        return "; ".join(b[k]) or "-"
     t = (f"Requirements the user confirmed (follow them):\nintent: {b['intent']}\nwhy (root problem): {b['why']}\nwho: {b['who'] or '-'}\nscope: {b['scope']}\nimpact (what else is affected, must not change): {j('impact')}\n"
          f"non-goals: {j('non_goals')}\nconstraints: {j('constraints')}\nsuccess: {b['success']}\nrisks and edge cases: {j('risks')}\nnot confirmed, assumed: {j('assumptions')}\n\n")
     return t.encode()[:limit].decode(errors="ignore")
@@ -101,7 +102,7 @@ def report_md(b):
     if not b:
         return ["_Không phỏng vấn: yêu cầu đi thẳng vào plan, không có brief đã xác nhận._"]
     return ([f"**Ý định:** {b['intent']}", f"**Vì sao (vấn đề gốc):** {b['why']}", f"**Cho ai:** {b['who'] or '-'}", f"**Phạm vi:** {b['scope']}", f"**Ảnh hưởng / không được đổi:** {'; '.join(b['impact'])}",
-             f"**Rủi ro, trường hợp biên:** {'; '.join(b['risks']) or '-'}", f"**Bao phủ 7 mục:** " + ", ".join(f"{k} {v}" for k, v in b["coverage"].items()), f"**Ngoài phạm vi:** {'; '.join(b['non_goals']) or '-'}", f"**Ràng buộc:** {'; '.join(b['constraints']) or '-'}", f"**Thành công là:** {b['success']}",
+             f"**Rủi ro, trường hợp biên:** {'; '.join(b['risks']) or '-'}", "**Bao phủ 7 mục:** " + ", ".join(f"{k} {v}" for k, v in b["coverage"].items()), f"**Ngoài phạm vi:** {'; '.join(b['non_goals']) or '-'}", f"**Ràng buộc:** {'; '.join(b['constraints']) or '-'}", f"**Thành công là:** {b['success']}",
              f"**Chưa xác nhận, đã giả định:** {'; '.join(b['assumptions']) or '-'}", f"**Độ tự tin khi chốt:** {b['confidence']}% sau {len(b['qa'])} câu hỏi"]
             + [f"- hỏi: {x['q']} → đáp: {x['a']}" for x in b["qa"]])
 
@@ -128,7 +129,7 @@ def step(goal, qa, chain, wd, rounds=None, trace=None):
 
 
 def _parse(reply, wrap):
-    from flow_engine.plan import extract_json, PlanError
+    from flow_engine.plan import PlanError, extract_json
     try:
         o = extract_json(reply)
     except PlanError as e:

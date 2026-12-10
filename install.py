@@ -95,7 +95,7 @@ def write_env():
         except OSError:
             pass
         say(f"wrote {env}")
-    return {k: v for k, _, v in (l.partition("=") for l in env.read_text(encoding="utf-8").splitlines()) if k}
+    return {k: v for k, _, v in (line.partition("=") for line in env.read_text(encoding="utf-8").splitlines()) if k}
 
 
 def compose_cmd():

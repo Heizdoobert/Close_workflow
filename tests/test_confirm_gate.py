@@ -4,8 +4,6 @@ The gate is the default: enqueue/approve/exec/submit are refused without --confi
 The model defaults are env-overridable (FLOW_CODE_MODEL / FLOW_GENERAL_MODEL / FLOW_AGY_MODEL / FLOW_POLICY).
 """
 import io
-import os
-import subprocess
 import sys
 
 import pytest

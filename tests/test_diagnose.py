@@ -1,8 +1,6 @@
 """SRS v3.0 Part 3 Q6: resume/diagnose finds the blocked reason itself."""
 
-import json
 
-import pytest
 
 from flow_engine import engine, intake, plan
 

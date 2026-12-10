@@ -40,7 +40,7 @@ def test_contributing_covers_test_command_test_rule_and_acceptance_rule():
 def test_pyproject_declares_apache_license_in_project_table():
     # tomllib is 3.11+ and CI runs 3.10, so read the [project] table as text
     text = _read("pyproject.toml")
-    project = re.search(r"^\[project\]\n(.*?)(?=^\[)", text, re.M | re.S)
+    project = re.search(r"^\[project\]\n(.*?)(?=^\[)", text, re.MULTILINE | re.DOTALL)
     assert project, "pyproject.toml has no [project] table"
-    assert re.search(r'^license = \{text = "Apache-2.0"\}$', project.group(1), re.M)
-    assert re.search(r'^name = "flow-engine"$', project.group(1), re.M)
+    assert re.search(r'^license = \{text = "Apache-2.0"\}$', project.group(1), re.MULTILINE)
+    assert re.search(r'^name = "flow-engine"$', project.group(1), re.MULTILINE)

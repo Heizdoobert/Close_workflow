@@ -1,14 +1,13 @@
 """SRS v3.0: an awaiting_approval plan nobody confirms for 5 minutes is auto-revised, and the
 owner then chooses between reopening the old plan (same hash) and approving the new head."""
 
-import json
 import os
 import time
 
 import pytest
+from test_plan import env, step  # noqa: F401  (fixture + helper)
 
 from flow_engine import engine, intake, plan
-from test_plan import env, step  # noqa: F401  (fixture + helper)
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="test_plan fake executables require POSIX")
 
@@ -62,7 +61,7 @@ def test_reopen_keeps_the_old_hash(env, fake_redis, monkeypatch):
     head = plan.load(pid)[2]
     _age_state(env, 301)
     plan.auto_revise_awaiting(seconds=300, max_per_task=2)
-    reopened = plan.reopen(pid)  # reopen the old plan
+    plan.reopen(pid)  # reopen the old plan
     assert plan.status(pid)["status"] == "approved"
     assert plan.load(pid)[2]["review_hash"] == head["review_hash"]
 

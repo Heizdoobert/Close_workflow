@@ -1,10 +1,9 @@
 import sys
 
 import pytest
+from test_plan import env, sh, step  # noqa: F401  (env is the shared fake-agent fixture)
 
 from flow_engine import cli, patch_approval, plan
-from test_plan import env, sh, step
-
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fake binaries and symlink fixtures require POSIX")
 

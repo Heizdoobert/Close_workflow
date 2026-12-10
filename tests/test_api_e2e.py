@@ -7,11 +7,11 @@ reaches no file under the plan directory. Fake binaries and helpers come from te
 import json
 import sys
 
-import pytest
-
 import fake_api
+import pytest
+from test_plan import env, step  # noqa: F401  (env is the shared fake-agent fixture)
+
 from flow_engine import api, method, plan
-from test_plan import env, step
 
 API_SPEC = "api:openai/example-model"
 DUMMY_KEY = "dummy-openai-key-not-real"

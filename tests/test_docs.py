@@ -13,7 +13,7 @@ CLAUDE = REPO / "CLAUDE.md"
 def _defined_tests():
     names = set()
     for f in (REPO / "tests").glob("test_*.py"):
-        names.update(re.findall(r"^def (test_\w+)\(", f.read_text(encoding="utf-8"), re.M))
+        names.update(re.findall(r"^def (test_\w+)\(", f.read_text(encoding="utf-8"), re.MULTILINE))
     return names
 
 

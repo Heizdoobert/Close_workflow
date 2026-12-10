@@ -2,9 +2,9 @@ import json
 import sys
 
 import pytest
+from test_plan import env, step  # noqa: F401  (env is the shared fake-agent fixture)
 
 from flow_engine import cli, engine, plan
-from test_plan import env, step
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="test_plan fake executables require POSIX")
 

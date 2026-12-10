@@ -4,9 +4,9 @@ import stat
 import sys
 from pathlib import Path
 
+import fake_api
 import pytest
 
-import fake_api
 from flow_engine import agents, api, interview
 
 HERE = Path(__file__).parent

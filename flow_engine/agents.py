@@ -30,7 +30,7 @@ from flow_engine.cost import CostEstimator
 # matched against error text only, never against a successful answer
 TRANSIENT = re.compile(
     r"\b(429|500|502|503|504|529)\b|overload|rate.?limit|capacity|temporar|time[sd]?[ -]?out|ECONNRESET|ECONNREFUSED|"
-    r"connection (reset|closed|error|refused)|try again|unavailable|high demand|stream (closed|ended)", re.I)
+    r"connection (reset|closed|error|refused)|try again|unavailable|high demand|stream (closed|ended)", re.IGNORECASE)
 
 READ_TOOLS = "Read,Grep,Glob"
 WRITE_TOOLS = "Read,Grep,Glob,Edit,Write,Bash"
@@ -39,7 +39,7 @@ BASH_ALLOW = os.environ.get("FLOW_BASH_ALLOW", "Bash(python3:*) Bash(python:*) B
 
 # errors no retry can fix: fail loudly instead of looping forever
 PERMANENT = re.compile(r"\b(401|403)\b|api key|unauthori[sz]ed|forbidden|expired|invalid (model|argument)|(model|command) .{0,40}not found|unknown model|unsupported model|billing|"
-                       r"OCI runtime|no such file or directory|exec failed|permission denied|docker daemon|not found in \$PATH", re.I)
+                       r"OCI runtime|no such file or directory|exec failed|permission denied|docker daemon|not found in \$PATH", re.IGNORECASE)
 def code_model() -> str:
     return backend_setting("FLOW_CODE_MODEL", "code_model")
 
@@ -368,8 +368,8 @@ def run_claude(model, prompt, o):
         if not isinstance(r, dict):
             return _fail(p.stderr or p.stdout or f"exit {p.returncode}", f"claude:{model}")
     u = r.get("usage") if isinstance(r.get("usage"), dict) else {}
-    tokens = dict(input_tokens=u.get("input_tokens", 0), cache_read=u.get("cache_read_input_tokens", 0),
-                  cache_create=u.get("cache_creation_input_tokens", 0), output_tokens=u.get("output_tokens", 0))
+    tokens = {"input_tokens": u.get("input_tokens", 0), "cache_read": u.get("cache_read_input_tokens", 0),
+                  "cache_create": u.get("cache_creation_input_tokens", 0), "output_tokens": u.get("output_tokens", 0)}
     if p.returncode != 0 or r.get("is_error"):
         res = _fail(r.get("result") or p.stderr or f"exit {p.returncode}", f"claude:{model}")
         res.cost, res.tokens = r.get("total_cost_usd", 0), tokens
@@ -400,8 +400,8 @@ def run_agy(model, prompt, o):
     except Exception:
         return _fail(p.stderr or p.stdout or f"exit {p.returncode}", name)
     u = r.get("usage", {})
-    tokens = dict(input_tokens=u.get("input_tokens", 0), cache_read=u.get("cache_read_tokens", 0), cache_create=0, output_tokens=u.get("output_tokens", 0),
-                  thinking=u.get("thinking_tokens", 0))
+    tokens = {"input_tokens": u.get("input_tokens", 0), "cache_read": u.get("cache_read_tokens", 0), "cache_create": 0, "output_tokens": u.get("output_tokens", 0),
+                  "thinking": u.get("thinking_tokens", 0)}
     sid = r.get("conversation_id", "") or o.resume
     cost = CostEstimator().estimate(model, tokens)  # agy reports tokens, not dollars: the cost is estimated from the pricing table in cost.py
     if r.get("status") != "SUCCESS":
@@ -425,7 +425,7 @@ def run_opencode(model, prompt, o):
         return _fail(f"timeout after {o.timeout}s", "opencode", True)
     except OSError as e:
         return _fail(str(e), "opencode", False)
-    texts, err, cost, tok = [], None, 0.0, dict(input_tokens=0, cache_read=0, cache_create=0, output_tokens=0)
+    texts, err, cost, tok = [], None, 0.0, {"input_tokens": 0, "cache_read": 0, "cache_create": 0, "output_tokens": 0}
     permanent = False
     for line in p.stdout.splitlines():
         try:

@@ -154,6 +154,7 @@ def test_fail_closed_predicate_is_the_single_source():
 def test_redacting_state_never_breaks_the_json():
     """A scout quote such as `f"Unexpected token: {tok}"` matches the assigned-secret rule; masking the serialised text ate a closing quote and left state.json unparsable (live bench, 2026-11-12)."""
     import json
+
     from flow_engine import secrets
     state = {"scout": {"facts": [{"quote": 'raise ValueError(f"Unexpected token: {tok}")', "note": "x"}]}, "k": 'password = "hunter2hunter2"'}
     assert not _parses(secrets.redact(json.dumps(state, indent=2)))  # the old way: the mask swallows the closing quote

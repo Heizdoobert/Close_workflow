@@ -1,5 +1,7 @@
 """Check .listener.lock holder and report; optionally start listener if free."""
-import os, sys, fcntl
+import fcntl
+import os
+import sys
 from pathlib import Path
 
 ROOT = Path("/home/alexheiz/Pixi Projects/Close_workflow")

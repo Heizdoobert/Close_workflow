@@ -5,9 +5,9 @@ import subprocess
 import sys
 
 import pytest
+from test_plan import env, step  # noqa: F401  (env is the shared fake-agent fixture)
 
 from flow_engine import audit, gate, plan
-from test_plan import env, step  # noqa: F401  (env is the shared fake-agent fixture)
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fake binaries are POSIX scripts")
 
@@ -57,7 +57,7 @@ def _verify(tmp_path, name, src, declared=(), deleted=()):
     added = [(name, i, t) for i, t in enumerate(src.splitlines(), 1)]
     # SRS BR-2: a test file the step did not declare is itself a hard finding; these tests check the
     # other findings, so the file is declared here (the undeclared-test-file gate has its own test below).
-    return audit.verify(str(tmp_path), added, set(declared) | ({name} if name.startswith("tests/") or "/test" in name or name.startswith("test_") else set()), set(deleted))
+    return audit.verify(str(tmp_path), added, set(declared) | ({name} if name.startswith(("tests/", "test_")) or "/test" in name else set()), set(deleted))
 
 
 def test_stub_function_is_a_hard_finding(tmp_path):

@@ -1,7 +1,6 @@
 """SRS v3.0 notifications: Telegram webhook + owner SMTP email, best-effort with log on failure."""
 
 import json
-import os
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -75,7 +74,7 @@ def test_notify_writes_the_log_line(fake_telegram, fake_redis, monkeypatch):
     outcomes = notify.notify("done", "77", detail="all good", cost_usd=0.25)
     assert outcomes.get("telegram", {}).get("ok") is True
     lines = engine.LOG.read_text(encoding="utf-8").splitlines() if engine.LOG.exists() else []
-    recs = [json.loads(l) for l in lines if '"notify"' in l]
+    recs = [json.loads(line) for line in lines if '"notify"' in line]
     assert recs and recs[-1]["task_id"] == "77" and recs[-1]["status"] == "done"
 
 

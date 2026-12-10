@@ -6,8 +6,8 @@ import sys
 from types import SimpleNamespace
 
 import pytest
-
 import test_plan
+
 from flow_engine import claims, method, plan
 
 step = test_plan.step

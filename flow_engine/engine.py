@@ -261,7 +261,7 @@ def _execute(tid, message):
     _save_status(tid, status="running", started=now(), model=model)
     t0 = time.time()
     rec = {"event": "exec", "task_id": tid, "model": model}
-    tok = dict(input_tokens=0, cache_read=0, cache_create=0, output_tokens=0)
+    tok = {"input_tokens": 0, "cache_read": 0, "cache_create": 0, "output_tokens": 0}
     spent, attempt, ok, res, gate_out, first_fail, trace = 0.0, 0, False, agents.Result(False), "", "", []
     prompt = bridge.recall(message) + message
     estimator = CostEstimator()  # one pricing snapshot for this task's budget (cost.py is the single source of truth)

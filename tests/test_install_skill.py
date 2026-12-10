@@ -1,6 +1,8 @@
 """install.py copies the task:[...] skill to ~/.claude/skills, only when Claude Code's dir exists, keeping a different old copy."""
 
 import importlib.util
+import sys
+import types
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -42,9 +44,6 @@ def test_a_different_existing_skill_is_backed_up_not_lost(tmp_path):
 
 
 # --- --full: rules blocks, Claude Code MCP, Windows PATH -------------------------------------------------------------
-
-import sys
-import types
 
 
 def _fake_env(monkeypatch, tmp_path, claude_listing, claude_on_path=True):

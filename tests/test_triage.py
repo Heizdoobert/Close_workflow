@@ -3,7 +3,6 @@
 import json
 import os
 import time
-from pathlib import Path
 
 import pytest
 
@@ -118,8 +117,8 @@ def test_cleanup_archives_only_old_done_rejected(fake_root):
     _old_plan(fake_root, "p-partial", "partial", 40)           # never touched
     _old_plan(fake_root, "p-await", "awaiting_approval", 40)   # never touched
     lines = cleanup.run(apply=False)
-    assert any("p-done" in l for l in lines) and any("p-failed" not in l for l in lines)
-    assert any("DRY-RUN" in l for l in lines)
+    assert any("p-done" in line for line in lines) and any("p-failed" not in line for line in lines)
+    assert any("DRY-RUN" in line for line in lines)
     assert old_done.is_dir()                                     # dry-run moved nothing
     lines = cleanup.run(apply=True)
     assert not old_done.exists() and not old_rej.exists()          # archived (moved into tar.gz)
@@ -142,7 +141,7 @@ def test_cleanup_archives_old_logs_and_journals(fake_root):
     j.parent.mkdir(parents=True)
     j.write_text("{}\n", encoding="utf-8")
     os.utime(j, (old, old))
-    lines = cleanup.run(apply=True)
+    cleanup.run(apply=True)
     assert not log.exists() and not j.exists()
     assert list((fake_root / "logs_archive").glob("logs-*.tar.gz"))
 

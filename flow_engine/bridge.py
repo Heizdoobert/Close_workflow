@@ -89,7 +89,7 @@ def _mcp_parse(headers: dict, body: bytes, req_id: int):
             ctype = (v or "").lower()
     text = body.decode("utf-8")
     stripped = text.lstrip()
-    if "text/event-stream" in ctype or stripped.startswith("event:") or stripped.startswith("data:"):
+    if "text/event-stream" in ctype or stripped.startswith(("event:", "data:")):
         for event in text.replace("\r\n", "\n").replace("\r", "\n").split("\n\n"):
             chunk = "\n".join(line[5:] for line in event.split("\n") if line.startswith("data:"))
             try:

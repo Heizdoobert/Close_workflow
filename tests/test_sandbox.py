@@ -137,8 +137,8 @@ def test_no_sandbox_logs_one_warning_and_fake_claude_still_runs(fakes, log_file,
     res2, _, _ = agents.call(["claude:haiku"], "planning agent hello", agents.Opts(str(wt)), [])
 
     assert res.ok and res2.ok
-    lines = [json.loads(l) for l in log_file.read_text().splitlines()]
-    warnings = [l for l in lines if l["event"] == "sandbox"]
+    lines = [json.loads(line) for line in log_file.read_text().splitlines()]
+    warnings = [line for line in lines if line["event"] == "sandbox"]
     assert len(warnings) == 1
     assert "escaping_paths" in warnings[0]["message"]
     assert len([c for c in (fakes / "calls.log").read_text().splitlines() if c.startswith("claude")]) == 2
@@ -438,8 +438,8 @@ def test_warn_no_sandbox_uses_the_reason_in_the_log(fakes, log_file, monkeypatch
     monkeypatch.setattr(sandbox, "_probe", lambda want, os_name, exe_path, image=None: None)  # backend probe: no sandbox, the gate must not try to wrap
     sandbox._clear_status_cache()
     sandbox.warn_no_sandbox()
-    lines = [json.loads(l) for l in log_file.read_text().splitlines()]
-    warn = [l for l in lines if l["event"] == "sandbox"][0]
+    lines = [json.loads(line) for line in log_file.read_text().splitlines()]
+    warn = [line for line in lines if line["event"] == "sandbox"][0]
     assert warn["reason"] == "userns-blocked"
     assert "FLOW_GATE_SANDBOX=0" in warn["message"]
 

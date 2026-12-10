@@ -24,3 +24,30 @@ flow_engine = ["backend_defaults.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+# Audit 2026-12-10 (C1): repo-pinned lint config. Overrides any user-level ruff.toml
+# for files under this repo. target-version follows requires-python (>=3.9): no
+# version-gated fixes that would emit 3.10+ syntax.
+target-version = "py39"
+line-length = 88
+
+[tool.ruff.lint]
+# Baseline-then-tighten: rules the repo passes 100% after the C1 fixes.
+# Deliberately NOT selected (documented, deferred — see audit report):
+#   BLE001/PLW1510/S110/SIM115: broad except + unchecked subprocess are intentional
+#   engine patterns (fail-soft design); TRY004: changing exception type = behavior change;
+#   UP*: pyupgrade would emit 3.10+ syntax against the py39 floor.
+select = [
+    "E4", "E7", "E9",   # ruff defaults: syntax/error level
+    "F",                 # pyflakes (F811 ignored in tests: fixture imports)
+    "I",                 # import sorting
+    "RUF100",            # unused noqa must not survive
+    "F541", "C408", "F841", "PLW0127", "SIM102", "PIE810", "FURB167", "B023",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests import the shared fake-agent fixture from test_plan
+# (`from test_plan import env, step`); pytest discovers fixtures by name, so the
+# import is load-bearing even when a same-named parameter shadows it -> F811 noise.
+"tests/**" = ["F811"]

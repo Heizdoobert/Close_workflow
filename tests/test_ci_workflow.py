@@ -13,13 +13,13 @@ def _ci_text():
 
 
 def test_top_level_permissions_are_read_only():
-    assert re.search(r"^permissions:\s*\n\s+contents:\s*read\s*$", _ci_text(), re.M)
+    assert re.search(r"^permissions:\s*\n\s+contents:\s*read\s*$", _ci_text(), re.MULTILINE)
 
 
 def test_concurrency_group_cancels_in_progress():
     text = _ci_text()
-    assert re.search(r"^concurrency:\s*\n\s+group:\s*.*github\.ref", text, re.M)
-    assert re.search(r"^\s+cancel-in-progress:\s*true\s*$", text, re.M)
+    assert re.search(r"^concurrency:\s*\n\s+group:\s*.*github\.ref", text, re.MULTILINE)
+    assert re.search(r"^\s+cancel-in-progress:\s*true\s*$", text, re.MULTILINE)
 
 
 def test_no_ubuntu_latest_leg_uses_python_39():
@@ -35,7 +35,7 @@ def test_no_ubuntu_latest_leg_uses_python_39():
 
 def test_secrets_job_runs_gitleaks_action():
     text = _ci_text()
-    assert re.search(r"^  secrets:\s*$", text, re.M)
+    assert re.search(r"^  secrets:\s*$", text, re.MULTILINE)
     assert "gitleaks/gitleaks-action@v3" in text
 
 

@@ -6,9 +6,9 @@ import subprocess
 import sys
 
 import pytest
+from test_plan import env, step  # noqa: F401  (env is the shared fake-agent fixture)
 
 from flow_engine import gate, method, plan
-from test_plan import env, step  # noqa: F401  (env is the shared fake-agent fixture)
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fake binaries are POSIX scripts")
 GOOD = {"research": [{"file": "README.md", "finding": "the repo only holds a readme"}], "root_cause": "nothing implements the goal yet",
@@ -199,9 +199,9 @@ def test_the_diff_sent_to_review_and_ship_has_its_key_shaped_secrets_masked(env,
 
 def test_all_sixteen_steps_appear_in_the_coverage_table(env, monkeypatch):
     pid = _run_plan(env, monkeypatch)
-    rows = [l for l in _read(env, pid, "report.md").splitlines() if l.startswith("| ") and l.split("|")[1].strip().isdigit()]
-    assert [l.split("|")[1].strip() for l in rows] == [str(i) for i in range(1, 17)]
-    assert "THIẾU" in rows[0] and all("THIẾU" not in l for l in rows[1:])  # no interview was done here, everything else ran
+    rows = [line for line in _read(env, pid, "report.md").splitlines() if line.startswith("| ") and line.split("|")[1].strip().isdigit()]
+    assert [line.split("|")[1].strip() for line in rows] == [str(i) for i in range(1, 17)]
+    assert "THIẾU" in rows[0] and all("THIẾU" not in line for line in rows[1:])  # no interview was done here, everything else ran
 
 
 def test_an_unusable_review_reply_does_not_change_the_plan_result(env, monkeypatch):
@@ -210,7 +210,7 @@ def test_an_unusable_review_reply_does_not_change_the_plan_result(env, monkeypat
     assert st["status"] == "done" and st["review"]["status"] == "not_run"
     assert "reply tail: 'not json at all'" in st["review"]["error"]  # the failure can be read afterwards
     assert len([c for c in env.calls() if c[0] == "review"]) == 2  # one retry for an unparsable reply
-    rows = [l for l in _read(env, pid, "report.md").splitlines() if l.startswith("| 12 ") or l.startswith("| 13 ")]  # review and simplify
+    rows = [line for line in _read(env, pid, "report.md").splitlines() if line.startswith(("| 12 ", "| 13 "))]  # review and simplify
     assert len(rows) == 2 and all("THIẾU" in r for r in rows)  # the report says the step did not run
 
 

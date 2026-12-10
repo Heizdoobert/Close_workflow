@@ -22,11 +22,11 @@ NEEDS_HUMAN = "NEEDS_HUMAN"
 
 # signature -> (category, requeue?) — order matters: first match wins
 SIGNATURES = [
-    (re.compile(r"opencode cli not found", re.I), "transient:config", True),
-    (re.compile(r"time[sd]?[ -]?out|timeout", re.I), "transient:timeout", True),
+    (re.compile(r"opencode cli not found", re.IGNORECASE), "transient:config", True),
+    (re.compile(r"time[sd]?[ -]?out|timeout", re.IGNORECASE), "transient:timeout", True),
     (re.compile(r"\b(429|503)\b"), "transient:rate-limit", True),
-    (re.compile(r"docker|buildkit|kiri-build", re.I), "infra:docker", False),
-    (re.compile(r"permission requested|auto-reject|sandbox", re.I), "policy:sandbox", False),
+    (re.compile(r"docker|buildkit|kiri-build", re.IGNORECASE), "infra:docker", False),
+    (re.compile(r"permission requested|auto-reject|sandbox", re.IGNORECASE), "policy:sandbox", False),
     (re.compile(r"^\s*ERROR:\s*$|^$"), "logic:empty-error", False),
 ]
 UNKNOWN = ("logic:unknown", False)

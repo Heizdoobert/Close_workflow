@@ -1,5 +1,7 @@
 """Deeper pass: per-plan token distribution, duration, gate fields, rejected/partial reasons."""
-import json, glob, collections, statistics
+import collections
+import glob
+import json
 
 rows = []
 for f in sorted(glob.glob('plans/*/state.json')):

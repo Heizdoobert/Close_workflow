@@ -14,7 +14,6 @@ import os
 import re
 import secrets
 import shutil
-import signal
 import sqlite3
 import subprocess
 import sys
@@ -24,9 +23,31 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
-from flow_engine import agents, audit, auditlog, bridge, claims, claims_llm, engine, gate, intake, interview, journal, method, patch_approval, sandbox
+from flow_engine import (
+    agents,
+    audit,
+    auditlog,
+    bridge,
+    claims,
+    claims_llm,
+    engine,
+    gate,
+    intake,
+    interview,
+    journal,
+    method,
+    patch_approval,
+    sandbox,
+)
+
 # SECRET_PATTERNS and redact live in secrets.py; they stay importable from here
-from flow_engine.secrets import SECRET_PATTERNS, no_secret_env, redact, redact_obj, redact_shapes
+from flow_engine.secrets import (  # noqa: F401  (SECRET_PATTERNS re-exported: callers import it from here)
+    SECRET_PATTERNS,
+    no_secret_env,
+    redact,
+    redact_obj,
+    redact_shapes,
+)
 
 ID = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 IDENT = ["-c", "user.name=flow-engine", "-c", "user.email=flow@localhost"]
@@ -384,7 +405,9 @@ def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None)
             ctx += method.scout_text(method.parse_scout(extract_json(res.text), wd).get("facts"), 5000).replace("read the merged result", "searched the repository for this goal")
         except PlanError:
             pass  # unusable reply: the planner explores by itself
-    base, trace, cost, plan, why, calls = PLAN_PROMPT.format(max=os.environ.get("FLOW_MAX_STEPS", "8"), shape=method.SHAPE, rules=method.RULES, ctx=ctx, goal=goal), trace, cost, None, "", calls
+    base = PLAN_PROMPT.format(max=os.environ.get("FLOW_MAX_STEPS", "8"), shape=method.SHAPE, rules=method.RULES, ctx=ctx, goal=goal)
+    plan = None
+    why = ""
     for _ in range(max(1, int(os.environ.get("FLOW_PLAN_ROUNDS", "4")))):  # repair rounds when the reply is not a valid plan (weaker models need more than one)
         prompt = base + (f"\n\nYour previous reply was rejected ({why}). Reply with ONLY the corrected JSON object." if why else "")
         res, c, tok = agents.call(chain, prompt, agents.Opts(wd, agents.READ_TOOLS, float(os.environ.get("FLOW_PLAN_USD", "0.30")), int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=planning_budget_exhausted), trace)
@@ -950,13 +973,13 @@ def _drift(step, paths):
 
 def _reflection(text):
     """The 'REFLECTION: ...' line an agent opened its reply with, redacted and cut to 300 chars, or ''."""
-    m = re.search(r"^[ \t]*REFLECTION:.*$", text or "", re.M)
+    m = re.search(r"^[ \t]*REFLECTION:.*$", text or "", re.MULTILINE)
     return redact(m.group(0).strip())[:300] if m else ""
 
 
 def _claim(text):
     """The PASS/FAIL the agent claimed in its last 'CLAIM:' line, or None when it claimed nothing."""
-    found = re.findall(r"^[ \t]*CLAIM:[ \t]*(PASS|FAIL)[ \t]*$", text or "", re.M)
+    found = re.findall(r"^[ \t]*CLAIM:[ \t]*(PASS|FAIL)[ \t]*$", text or "", re.MULTILINE)
     return found[-1] if found else None
 
 
@@ -1125,7 +1148,7 @@ def do_step(ctx, step, rescues_used=0):
             error = TOKEN_SPENT
             break
         started = []  # agent process groups this call starts: dropped from state once the call returns
-        o = agents.Opts(str(wt), agents.WRITE_TOOLS, cap, int(os.environ.get("FLOW_TIMEOUT", "600")), budget_exhausted=ctx.budget_exhausted, on_group=lambda g: _track_group(ctx, ev, g, started))
+        o = agents.Opts(str(wt), agents.WRITE_TOOLS, cap, int(os.environ.get("FLOW_TIMEOUT", "600")), budget_exhausted=ctx.budget_exhausted, on_group=lambda g, _started=started: _track_group(ctx, ev, g, _started))
         res, cost, tok = agents.call(ctx.code_chain, prompt, o, ev["api"])
         with ctx.slock:
             ev["agent_pgids"] = [g for g in ev.get("agent_pgids", []) if g not in started]
@@ -1188,10 +1211,10 @@ def do_step(ctx, step, rescues_used=0):
         git(str(wt), *IDENT, "commit", "-q", "-m", f"step {sid}: {step['title']}")
     sha = git(str(wt), "rev-parse", "HEAD").stdout.strip()
     ns = git(str(wt), "diff", "--name-status", f"{base_sha}..{sha}").stdout.strip().splitlines()
-    num = {l.split("\t")[2]: (l.split("\t")[0], l.split("\t")[1]) for l in git(str(wt), "diff", "--numstat", f"{base_sha}..{sha}").stdout.strip().splitlines()}
+    num = {line.split("\t")[2]: (line.split("\t")[0], line.split("\t")[1]) for line in git(str(wt), "diff", "--numstat", f"{base_sha}..{sha}").stdout.strip().splitlines()}
     files = []
-    for l in ns:
-        st, path = l.split("\t", 1)[0], l.split("\t")[-1]
+    for line in ns:
+        st, path = line.split("\t", 1)[0], line.split("\t")[-1]
         files.append({"status": st, "path": path, "added": num.get(path, ("?", "?"))[0], "removed": num.get(path, ("?", "?"))[1]})
     bad_links = escaping_paths(str(wt), [f["path"] for f in files])  # a symlink to outside the worktree must not be merged
     if bad_links:
@@ -1539,7 +1562,7 @@ def ship_pass(ctx):
         return {"decision": "off"}
     wt, base, st = str(ctx.plan_wt), ctx.plan["base"], ctx.state
     changed = git(wt, "diff", "--name-only", "--no-renames", f"{base}..HEAD").stdout.splitlines()  # a rename lists both the old and the new path
-    nums = [l.split("\t")[:2] for l in git(wt, "diff", "--numstat", "--no-renames", f"{base}..HEAD").stdout.splitlines()]
+    nums = [line.split("\t")[:2] for line in git(wt, "diff", "--numstat", "--no-renames", f"{base}..HEAD").stdout.splitlines()]
     lines = sum(int(a) + int(b) for a, b in nums if a.isdigit() and b.isdigit())
     full = git(wt, "diff", f"{base}..HEAD").stdout
     small = method.is_small(changed, lines, full)

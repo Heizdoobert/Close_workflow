@@ -8,7 +8,6 @@ import pytest
 
 from flow_engine import bridge
 
-
 SEARCH_RESULTS = [
     {"content": "insight about local work in this repo", "score": 0.91},
     {"content": "note citing /home/other/secret-file for a different machine", "score": 0.52},

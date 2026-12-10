@@ -131,7 +131,7 @@ def parse_scout(obj, wt):
             continue
         if f not in cache:
             cache[f] = path.read_text(errors="ignore").splitlines()
-        hits = [n for n, l in enumerate(cache[f], 1) if quote in l]
+        hits = [n for n, line in enumerate(cache[f], 1) if quote in line]
         if hits:
             want = int(i["line"]) if str(i.get("line", "")).isdigit() else 0
             facts.append({"file": f, "line": min(hits, key=lambda n: abs(n - want)), "quote": quote, "note": _s(i.get("note"), 200)})
@@ -246,7 +246,7 @@ SEV = ("critical", "high", "important", "medium", "low", "suggestion")
 def is_small(changed, lines, diff):
     """ship rule 5: the fan-out may be skipped only for <=2 files, <50 changed lines and nothing touching auth, payments, data access or config."""
     return len(changed) <= 2 and lines < 50 and not any(SENSITIVE_PATH.search(f) for f in changed) and not SENSITIVE_TEXT.search(
-        "\n".join(l for l in diff.splitlines() if l[:1] in "+-" and not l.startswith(("+++", "---"))))  # removed lines too: dropping a guard is a change to it
+        "\n".join(line for line in diff.splitlines() if line[:1] in "+-" and not line.startswith(("+++", "---"))))  # removed lines too: dropping a guard is a change to it
 
 
 def persona_prompt(name, goal, spec, changed, diff, facts=""):
@@ -277,7 +277,7 @@ def rollback(pid, base, head, files, triggers):
     """Mandatory before any GO: when to roll back, the exact commands, and an honest recovery estimate."""
     risky = [f for f in files if INFRA_PATH.search(f)]
     return {"triggers": (triggers or []) + ["test hoặc acceptance của plan fail sau khi merge", "lỗi mới trong logs/flow_engine.log liên quan tới file đã đổi"],
-            "procedure": [f"chưa merge: `git branch -D flow/{pid}` (nhánh của bạn chưa bị đụng)", f"đã merge bằng merge commit: `git revert -m 1 <merge-commit>`",
+            "procedure": [f"chưa merge: `git branch -D flow/{pid}` (nhánh của bạn chưa bị đụng)", "đã merge bằng merge commit: `git revert -m 1 <merge-commit>`",
                           f"đã fast-forward: `git revert --no-edit {base[:10]}..{head or 'flow/' + pid}`"],
             "rto": "vài phút: chỉ cần lệnh git" if not risky else f"git không đủ: {', '.join(risky[:4])} là cấu hình, hạ tầng hoặc dữ liệu, phải hoàn tác tay thêm"}
 

@@ -1,5 +1,7 @@
 """Pass 3: step status/merged/drift, cost_usd fields, duration, reflection recipes."""
-import json, glob, collections
+import collections
+import glob
+import json
 
 rows = []
 for f in sorted(glob.glob('plans/*/state.json')):

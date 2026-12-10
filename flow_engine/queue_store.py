@@ -6,7 +6,6 @@ command; WAL mode + busy_timeout matches the Agent_system convention. TTLs are s
 expiry epochs and pruned lazily on read (the 30-day window makes eager cleanup pointless).
 """
 
-import json
 import os
 import sqlite3
 import time

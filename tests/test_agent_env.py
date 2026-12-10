@@ -1,6 +1,6 @@
-import sys
 import shlex
 import stat
+import sys
 
 import pytest
 
