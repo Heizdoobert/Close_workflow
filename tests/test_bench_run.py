@@ -44,6 +44,19 @@ def test_run_writes_results_and_trace(bench_dir, capsys):
     assert capsys.readouterr().out.splitlines()[-1] == 'NEXT: flow-task bench compare'
 
 
+def test_run_records_latency_and_claim_verification(bench_dir):
+    assert bench.cmd_run([]) == 0
+    res = json.loads((bench_dir / 'harness' / 'runs' / '1' / 'results.json').read_text(encoding='utf-8'))
+    t1, t2 = res['tasks']['t1'], res['tasks']['t2']
+    assert t1['latency_ms'] >= 0 and t2['latency_ms'] >= 0
+    # the fake agent claims success in both tasks: t1's accept passes, t2's does not
+    assert t1['claims_verified'] is True
+    assert t2['claims_verified'] is False
+    lines = [json.loads(x) for x in (bench_dir / 'harness' / 'runs' / '1' / 'trace' / 't1.jsonl').read_text(encoding='utf-8').splitlines()]
+    metrics = [x for x in lines if x['kind'] == 'metrics']
+    assert len(metrics) == 1 and metrics[0]['latency_ms'] == t1['latency_ms']
+
+
 def test_second_run_writes_next_number(bench_dir):
     bench.cmd_run([])
     bench.cmd_run([])
