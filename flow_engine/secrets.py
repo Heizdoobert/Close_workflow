@@ -12,10 +12,14 @@ SECRET_PATTERNS = [
     (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"), "[REDACTED]"),
     (re.compile(r"(?i)(\bbearer\s+)[A-Za-z0-9._~+/\-]{8,}=*"), r"\1[REDACTED]"),
     (re.compile(r"(?i)((?:api[_-]?key|access[_-]?key|secret[_-]?key|token|secret|password|passwd)[\"']?\s*[:=]\s*[\"']?)[^\s\"',;]{6,}"), r"\1[REDACTED]"),
+    # keyword-free credential shapes: a value that is itself a known secret (no `key=` next to it). Both have a
+    # distinctive fixed form, so they do not match a git SHA, UUID, file path or task id (see tests).
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "[REDACTED]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"), "[REDACTED]"),
 ]
 # one name per SECRET_PATTERNS entry, shown in gate findings
-RULE_NAMES = ["private-key", "sk-key", "aws-key", "github-token", "bearer-token", "assigned-secret"]
-SHAPE_RULES = {"private-key", "sk-key", "aws-key", "github-token"}
+RULE_NAMES = ["private-key", "sk-key", "aws-key", "github-token", "bearer-token", "assigned-secret", "slack-token", "jwt"]
+SHAPE_RULES = {"private-key", "sk-key", "aws-key", "github-token", "slack-token", "jwt"}
 # file names that look like secrets; .env.example and friends are templates, not secrets
 SECRET_FILE_GLOBS = [".env", ".env.*", "*.pem", "*.key", "id_rsa", "id_ed25519", "credentials.json"]
 SECRET_FILE_SAFE = [".env.example", ".env.sample", ".env.template"]
@@ -49,9 +53,29 @@ def redact_obj(o):
     return redact(o) if isinstance(o, str) else o
 
 
+def redact_deep(o):
+    """Recursive redaction of a JSON-able value: every string value AND every dict key goes through
+    redact(); the shape is preserved (dict stays dict, list stays list, scalars pass through) and the
+    input is never mutated. Same traversal as redact_obj, exposed as the documented deep-walk entry
+    point for callers that must redact nested structures key-by-key."""
+    return redact_obj(o)
+
+
+def detect_secrets(text):
+    """Rule names that match in a text (order of SECRET_PATTERNS). The single fail-closed primitive:
+    `scan_line` is its one-line view, `has_secret` its boolean. A non-empty result means 'treat as a secret'."""
+    line = "" if text is None else str(text)
+    return [name for (rx, _), name in zip(SECRET_PATTERNS, RULE_NAMES) if rx.search(line)]
+
+
 def scan_line(line):
     """Names of the secret rules that match one line of text. Never returns the matched text."""
-    return [name for (rx, _), name in zip(SECRET_PATTERNS, RULE_NAMES) if rx.search(line)]
+    return detect_secrets(line)
+
+
+def has_secret(text):
+    """True when any secret shape is present in the text. Gate and writers use this to fail closed instead of guess."""
+    return bool(detect_secrets(text))
 
 
 def secret_file_name(path):

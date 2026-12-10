@@ -316,12 +316,16 @@ def test_no_regression_prints_no_regression_line(compare_dir, capsys):
     assert 'regressions:' not in capsys.readouterr().out
 
 
-def test_regression_line_absent_without_manifest(compare_dir, capsys):
+def test_regression_line_shown_without_manifest_warns(compare_dir, capsys):
+    """bench-todo item 3: without a manifest every regression is unexpected; compare must
+    show the line AND say why (no manifest to judge risk with), not hide it."""
     write_run(compare_dir, 1, {'t1': 1})
     write_run(compare_dir, 2, {'t1': 0})
     assert bench.cmd_compare([]) == 0
     out = capsys.readouterr().out
-    assert 'regressions:' not in out
+    assert 'regressions: 0 expected (in --risk), 1 unexpected' in out
+    assert 'unexpected: t1' in out
+    assert 'no manifest for run N: every regression is counted unexpected' in out
     assert 'no manifest for run 2: nothing to keep or restore' in out
     ev = read_eval(compare_dir, 2)
     assert ev['regressions_expected'] == []

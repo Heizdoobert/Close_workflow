@@ -100,10 +100,31 @@ def test_a_file_outside_the_plan_is_drift_but_its_test_file_is_not(env):
     env.script([step("s1", files=["a.py"], acc="test -f a.py")],
                {"s1": {"files": {"a.py": "1\n", "extra.txt": "x\n", "tests/test_a.py": "def test_x():\n    assert 1\n"}}})
     pid = plan.create("g")
-    assert plan.approve(pid, wait_for=True) == "done"  # drift never blocks the merge
-    assert _state(env, pid)["steps"]["s1"]["drift"] == ["extra.txt"]
-    assert [r["drift"] for r in journal.read(pid, "s1") if r["status"] == "drift"] == [["extra.txt"]]
-    assert "drift: extra.txt" in (env.home / "plans" / pid / "report.md").read_text(encoding="utf-8")
+    # SRS BR-2: the step wrote tests/test_a.py without declaring it -> the code_verify gate fails the step (hard finding)
+    assert plan.approve(pid, wait_for=True) == "failed"
+    st = _state(env, pid)["steps"]["s1"]
+    assert st["status"] == "failed"
+    assert any("code_verify:FAIL" in str(a.get("gates", "")) for a in st.get("attempts", []))
+
+
+def test_allow_outside_path_is_not_flagged_outside_plan(env):
+    """Opt-in: a path listed in the step's allow_outside is expected, so touching it is not an outside-plan warning."""
+    s = step("s1", files=["a.py"], acc="test -f a.py")
+    s["allow_outside"] = ["extra.txt"]
+    env.script([s], {"s1": {"files": {"a.py": "1\n", "extra.txt": "x\n", "tests/test_a.py": "def test_x():\n    assert 1\n"}}})
+    pid = plan.create("g")
+    # SRS BR-2: tests/test_a.py is not declared and not in allow_outside -> the step fails (hard finding)
+    assert plan.approve(pid, wait_for=True) == "failed"
+    st = _state(env, pid)["steps"]["s1"]
+    assert st["status"] == "failed"
+
+
+def test_untouched_by_default_plan_has_empty_allow_outside(env):
+    """A plan written without the key still runs and has no allow_outside behaviour (backward compatible)."""
+    env.script([step("s1", files=["a.py"], acc="test -f a.py")], {"s1": {"files": {"a.py": "1\n"}}})
+    pid = plan.create("g")
+    assert plan.approve(pid, wait_for=True) == "done"
+    assert _state(env, pid)["steps"]["s1"].get("outside_plan", []) == []
 
 
 def test_where_from_another_folder_names_the_next_action_and_writes_status_md(env, monkeypatch, tmp_path, capsys):

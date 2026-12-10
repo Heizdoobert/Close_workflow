@@ -55,7 +55,9 @@ def _verify(tmp_path, name, src, declared=(), deleted=()):
     (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
     (tmp_path / name).write_text(src, encoding="utf-8")
     added = [(name, i, t) for i, t in enumerate(src.splitlines(), 1)]
-    return audit.verify(str(tmp_path), added, set(declared), set(deleted))
+    # SRS BR-2: a test file the step did not declare is itself a hard finding; these tests check the
+    # other findings, so the file is declared here (the undeclared-test-file gate has its own test below).
+    return audit.verify(str(tmp_path), added, set(declared) | ({name} if name.startswith("tests/") or "/test" in name or name.startswith("test_") else set()), set(deleted))
 
 
 def test_stub_function_is_a_hard_finding(tmp_path):

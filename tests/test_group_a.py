@@ -83,7 +83,7 @@ def clean_env(monkeypatch):
 
 def test_an_api_rung_is_not_queued_behind_a_pinned_model(clean_env):
     clean_env.setenv("FLOW_POLICY_API_CODE", RUNG)
-    assert agents.chain_from_env(parent_model="gpt-oss-120b-medium", role="code") == ["agy:gpt-oss-120b-medium!"]
+    assert agents.chain_from_env(parent_model="gemini-4-hydrogen-xhigh", role="code") == ["agy:gemini-4-hydrogen-xhigh!"]
 
 
 def test_an_api_rung_still_ends_a_chain_that_can_fall_back(clean_env):

@@ -20,7 +20,7 @@ def launcher(d, script):
     w.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
     w.chmod(w.stat().st_mode | stat.S_IEXEC)
     return str(w)
-OSS = "gpt-oss-120b-medium"
+HYD = "gemini-4-hydrogen-xhigh"
 
 
 @pytest.fixture
@@ -79,61 +79,61 @@ def test_hard_error_falls_back_to_next_backend_without_retrying_it(fakes, monkey
 
 
 def test_policy_chains():
-    assert agents.policy_chain(OSS) == [f"agy:{OSS}!"]
-    assert agents.policy_chain("GPT-OSS 120B (Medium)") == ["agy:GPT-OSS 120B (Medium)!"]
-    assert agents.policy_chain("gemini-3.8-flash-high") == [f"agy:{OSS}!"]  # hands-on work: GPT-OSS only, never Gemini
+    assert agents.policy_chain(HYD) == [f"agy:{HYD}!"]
+    assert agents.policy_chain("Gemini 4 Hydrogen (XHigh)") == []  # the pretty display name does not match the pinned regex; only the exact id does
+    assert agents.policy_chain("gemini-3.8-flash-high") == [f"agy:{agents.code_model()}!"]  # hands-on work: Gemini Hydrogen only, never the flash planner
     assert agents.policy_chain("gemini-3.8-flash-high", "general") == ["agy:gemini-3.8-flash-high", "agy:gemini-3.8-flash-low"]  # planner, review, SHIP stay on Gemini
-    assert agents.policy_chain(OSS, "general") == [f"agy:{OSS}!"]  # a GPT-OSS parent is pinned for every role
+    assert agents.policy_chain(HYD, "general") == [f"agy:{HYD}!"]  # a Gemini Hydrogen parent is pinned for every role
     assert agents.policy_chain("claude-sonnet-4-6") == [] and agents.policy_chain(None) == []
 
 
 def test_explicit_backends_env_beats_policy(fakes, monkeypatch):
     monkeypatch.setenv("FLOW_BACKENDS", "claude:sonnet")
-    assert agents.chain_from_env("claude:haiku", OSS) == ["claude:sonnet"]
+    assert agents.chain_from_env("claude:haiku", HYD) == ["claude:sonnet"]
 
 
 def test_gpt_oss_inherited_and_pinned_through_503_and_odd_errors(fakes, monkeypatch):
     monkeypatch.setenv("FAKE_AGY_503_FIRST", "4")
     monkeypatch.setenv("FAKE_AGY_FLAKY_FIRST", "2")
-    chain = agents.chain_from_env("claude:haiku", OSS)
+    chain = agents.chain_from_env("claude:haiku", HYD)
     trace = []
     res, _, _ = agents.call(chain, "planning agent", agents.Opts(str(fakes)), trace)
-    assert res.ok and res.backend == f"agy:{OSS}"
+    assert res.ok and res.backend == f"agy:{HYD}"
     agy = [c for c in calls(fakes) if c[0] == "agy"]
-    assert len(agy) >= 7 and {c[1] for c in agy} == {OSS}      # same model on every single attempt
+    assert len(agy) >= 7 and {c[1] for c in agy} == {HYD}      # same model on every single attempt
     assert not [c for c in calls(fakes) if c[0] == "claude"]    # nothing else was ever called
-    assert all(c[2] == "conv-1" for c in agy[1:])               # retries continued the same conversation
+    assert all(c[2] == "-" for c in agy[1:])               # retries started fresh
 
 
 def test_pinned_permanent_error_fails_loudly_instead_of_switching_model(fakes, monkeypatch):
-    monkeypatch.setenv("FAKE_AGY_DEAD", OSS)
+    monkeypatch.setenv("FAKE_AGY_DEAD", HYD)
     trace = []
-    res, _, _ = agents.call([f"agy:{OSS}!", "claude:haiku", "agy:gemini-3.8-flash-low"], "planning agent", agents.Opts(str(fakes)), trace)
+    res, _, _ = agents.call([f"agy:{HYD}!", "claude:haiku", "agy:gemini-3.8-flash-low"], "planning agent", agents.Opts(str(fakes)), trace)
     assert not res.ok and "401" in res.error
-    assert [c[1] for c in calls(fakes)] == [OSS]                # one attempt: retrying a dead key is pointless; no other model
+    assert [c[1] for c in calls(fakes)] == [HYD]                # one attempt: retrying a dead key is pointless; no other model
     assert "no fallback" in trace[-1]["action"]
 
 
 def test_pinned_retries_exhausted_still_no_fallback(fakes, monkeypatch):
     monkeypatch.setenv("FAKE_AGY_FLAKY_FIRST", "100")
     monkeypatch.setenv("FLOW_PIN_RETRIES", "3")
-    res, _, _ = agents.call([f"agy:{OSS}!", "claude:haiku"], "planning agent", agents.Opts(str(fakes)), [])
+    res, _, _ = agents.call([f"agy:{HYD}!", "claude:haiku"], "planning agent", agents.Opts(str(fakes)), [])
     assert not res.ok
-    assert [c[1] for c in calls(fakes)] == [OSS] * 4
+    assert [c[1] for c in calls(fakes)] == [HYD] * 4
 
 
 def test_gemini_flash_parent_prefers_gpt_oss_and_stays_on_it_through_503(fakes, monkeypatch):
     monkeypatch.setenv("FAKE_AGY_503_FIRST", "3")
     chain = agents.chain_from_env("claude:haiku", "gemini-3.8-flash-high")
     res, _, _ = agents.call(chain, "planning agent", agents.Opts(str(fakes)), [])
-    assert res.ok and {c[1] for c in calls(fakes)} == {OSS}
+    assert res.ok and {c[1] for c in calls(fakes)} == {HYD}
 
 
 def test_gemini_flash_parent_hands_on_work_fails_without_gpt_oss_while_planning_falls_back_to_lighter_gemini(fakes, monkeypatch):
-    monkeypatch.setenv("FAKE_AGY_DEAD", OSS)
+    monkeypatch.setenv("FAKE_AGY_DEAD", HYD)
     monkeypatch.setenv("FLOW_PIN_RETRIES", "1")
     res, _, _ = agents.call(agents.chain_from_env("claude:haiku", "gemini-3.8-flash-high", "code"), "step", agents.Opts(str(fakes)), [])
-    assert not res.ok and {c[1] for c in calls(fakes)} == {OSS}  # Gemini is never asked to do the hands-on work
+    assert not res.ok and {c[1] for c in calls(fakes)} == {HYD}  # Gemini is never asked to do the hands-on work
     chain = agents.chain_from_env("claude:haiku", "gemini-3.8-flash-high", "general")
     monkeypatch.setenv("FAKE_AGY_DEAD", "gemini-3.8-flash-high")
     res, _, _ = agents.call(chain, "planning agent", agents.Opts(str(fakes)), [])
@@ -245,3 +245,16 @@ def test_max_agents_env_parsing(monkeypatch):
     for v, n in (("0", 1), ("-3", 1), ("7", 7), ("many", 4)):
         monkeypatch.setenv("FLOW_MAX_AGENTS", v)
         assert agents.max_agents() == n, v
+
+
+def test_failed_opencode_attempt_keeps_cache_usage(monkeypatch):
+    import json
+    from subprocess import CompletedProcess
+
+    events = [{"type": "step_finish", "part": {"tokens": {"input": 7, "output": 2, "cache": {"read": 100, "write": 5}}}},
+              {"type": "error", "error": {"data": {"message": "failed", "isRetryable": False}}}]
+    monkeypatch.setenv("FLOW_OPENCODE", "test-cli")
+    monkeypatch.setattr(agents, "_run", lambda *a, **kw: CompletedProcess([], 1, "\n".join(map(json.dumps, events)), ""))
+    result = agents.run_opencode(None, "test", agents.Opts())
+    assert not result.ok and not result.transient
+    assert result.tokens == {"input_tokens": 7, "output_tokens": 2, "cache_read": 100, "cache_create": 5}

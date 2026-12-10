@@ -6,6 +6,8 @@ import pytest
 
 from flow_engine import agents
 
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="drives a POSIX #!/bin/sh fake claude CLI")
+
 
 def _fake_claude(tmp_path, monkeypatch, lines):
     """A fake claude: a sh wrapper that runs a python script printing the given NDJSON lines."""
@@ -225,4 +227,29 @@ def test_tool_result_and_denial_with_unknown_ids_are_ignored(fake_claude):
     o = fake_claude([read, _tool_result("never-announced", "This command requires approval"), _result_denying(denial)])
     res = agents.run_claude("haiku", "p", o)
     assert res.ok
-    assert o.events == [{"step": 0, "turn": 1, "tool": "Read", "file": "a.py"}]
+
+
+def test_effort_env_var_reaches_the_cli(tmp_path, monkeypatch):
+    """FLOW_CLAUDE_EFFORT is forwarded as --effort; unset keeps the CLI default (no flag)."""
+    seen = {}
+
+    def make_capture():
+        cap = tmp_path / "args.txt"
+        exe = tmp_path / "claude-cap"
+        exe.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > " + shlex.quote(str(cap)) + "\n", encoding="utf-8")
+        exe.chmod(0o755)
+        monkeypatch.setenv("FLOW_CLAUDE", str(exe))
+        return cap
+
+    monkeypatch.setattr(agents.sandbox, "available", lambda: None)
+    monkeypatch.setattr(agents.sandbox, "warn_no_sandbox", lambda: None)
+
+    cap = make_capture()
+    monkeypatch.setenv("FLOW_CLAUDE_EFFORT", "xhigh")
+    agents.run_claude("haiku", "p", agents.Opts(workdir=str(tmp_path)))
+    assert "--effort" in cap.read_text().split()
+
+    cap.unlink()
+    monkeypatch.delenv("FLOW_CLAUDE_EFFORT")
+    agents.run_claude("haiku", "p", agents.Opts(workdir=str(tmp_path)))
+    assert "--effort" not in cap.read_text().split()

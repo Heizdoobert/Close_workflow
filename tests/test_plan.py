@@ -21,7 +21,7 @@ def launcher(d, script):
     w.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
     w.chmod(w.stat().st_mode | stat.S_IEXEC)
     return str(w)
-OSS = "gpt-oss-120b-medium"
+HYD = "gemini-4-hydrogen-xhigh"
 
 
 def sh(cwd, *a):
@@ -77,6 +77,54 @@ def test_validate_rejects_bad_plans():
         with pytest.raises(plan.PlanError):
             plan.validate(bad)
     assert plan.validate({"steps": [step("a"), step("b", ["a"])]})
+
+
+def test_validate_allow_outside_optin():
+    """allow_outside is an opt-in list of extra paths a step may touch; default (absent) is an empty list, and unsafe values are rejected like files."""
+    good = step("a", files=["a.py"], acc="test -f a.py")
+    good["allow_outside"] = ["notes.txt"]
+    out = plan.validate({"steps": [good]})
+    assert out["steps"][0]["allow_outside"] == ["notes.txt"]
+
+    default = plan.validate({"steps": [step("a", files=["a.py"], acc="test -f a.py")]})
+    assert default["steps"][0]["allow_outside"] == []  # absent key -> empty list, no behaviour change
+
+    for bad in ({"allow_outside": "notes.txt"},          # not a list
+                {"allow_outside": ["../x"]},             # path traversal
+                {"allow_outside": ["/etc/passwd"]},      # absolute
+                {"allow_outside": ["  "]}):              # blank
+        with pytest.raises(plan.PlanError):
+            plan.validate({"steps": [dict(step("a", files=["a.py"], acc="test -f a.py"), **{k: v for k, v in bad.items()})]})
+
+
+def test_max_rescues_env(monkeypatch):
+    monkeypatch.delenv("FLOW_MAX_RESCUES", raising=False)
+    assert plan.max_rescues() == 1  # default: one rescue
+    monkeypatch.setenv("FLOW_MAX_RESCUES", "3")
+    assert plan.max_rescues() == 3
+    monkeypatch.setenv("FLOW_MAX_RESCUES", "0")
+    assert plan.max_rescues() == 0  # 0 = fail on the first conflict
+    monkeypatch.setenv("FLOW_MAX_RESCUES", "-4")
+    assert plan.max_rescues() == 0  # negative clamps to 0, never negative
+
+
+def test_decide_rescue_budget(monkeypatch):
+    """decide_rescue returns True (retry) while budget remains and False (fail) once exhausted; it records a note each way."""
+    ctx = type("C", (), {"save": lambda self: None})()
+    monkeypatch.setenv("FLOW_MAX_RESCUES", "2")
+    ev = {}
+    assert plan.decide_rescue(ctx, "s1", ev, 0) is True and ev["rescues"] == ["merge conflict with an earlier step (1/2 rescue)"]
+    assert plan.decide_rescue(ctx, "s1", ev, 1) is True and ev["rescues"][1].endswith("2/2 rescue)")
+    assert plan.decide_rescue(ctx, "s1", ev, 2) is False and ev["status"] == "failed" and "FLOW_MAX_RESCUES=2" in ev["error"]
+
+
+def test_decide_rescue_default_allows_one_then_fails(monkeypatch):
+    ctx = type("C", (), {"save": lambda self: None})()
+    monkeypatch.delenv("FLOW_MAX_RESCUES", raising=False)
+    ev = {}
+    assert plan.decide_rescue(ctx, "s1", ev, 0) is True          # the one (default) rescue
+    assert plan.decide_rescue(ctx, "s1", ev, 1) is False          # a second conflict fails by default
+    assert ev["status"] == "failed"
 
 
 def test_end_to_end_parallel_steps_merge_and_evidence(env):
@@ -147,13 +195,13 @@ def test_gpt_oss_parent_runs_the_whole_plan_on_that_model_only(env, monkeypatch)
     monkeypatch.setenv("FAKE_AGY_503_FIRST", "5")  # hits the planner and the first step
     env.script([step("s1", files=["a.py"], acc="test -f a.py"), step("s2", deps=["s1"], files=["b.py"], acc="test -f b.py")],
                {"s1": {"files": {"a.py": "1\n"}}, "s2": {"files": {"b.py": "2\n"}}})
-    pid = plan.create("g", parent_model=OSS)
+    pid = plan.create("g", parent_model=HYD)
     assert plan.approve(pid, wait_for=True) == "done"
     calls = env.calls()
-    assert {c[1] for c in calls if c[0] == "agy"} == {OSS}
+    assert {c[1] for c in calls if c[0] == "agy"} == {HYD}
     assert not [c for c in calls if c[0] == "claude"]
     rep = (env.home / "plans" / pid / "report.md").read_text()
-    assert OSS in rep and "same conversation" in rep
+    assert HYD in rep and "fresh session" in rep
 
 
 def test_gemini_parent_only_plans_and_decides_every_hands_on_call_runs_on_gpt_oss(env, monkeypatch):
@@ -165,13 +213,13 @@ def test_gemini_parent_only_plans_and_decides_every_hands_on_call_runs_on_gpt_os
                {"s1": {"files": {"a.py": "value = 1\n"}}, "s2": {"files": {"notes.md": "n\n"}}})
     pid = plan.create("g", parent_model=gem)
     assert plan.approve(pid, wait_for=True) == "done"
-    # map of the repo (GPT-OSS), planner, both steps (GPT-OSS, even the one marked general), then the scout (GPT-OSS) and the review that decides on its facts, then the claims pass (the fake answers it with a non-claims reply, so it tries the next Gemini)
-    assert [c[1] for c in env.calls() if c[0] == "agy"] == [OSS, gem, OSS, OSS, OSS, gem, gem, "gemini-3.8-flash-low"]
+    # map of the repo (Gemini Hydrogen), planner, both steps (Gemini Hydrogen, even the one marked general), then the scout (Gemini Hydrogen) and the review that decides on its facts, then the claims pass (the fake answers it with a non-claims reply, so it tries the next Gemini)
+    assert [c[1] for c in env.calls() if c[0] == "agy"] == [HYD, gem, HYD, HYD, HYD, gem, gem, "gemini-3.8-flash-low"]
     assert [c for c in env.calls() if c[0] == "review"] == [["review", "scouted"]]
     st = json.loads((env.home / "plans" / pid / "state.json").read_text())
     assert st["scout"] == {"status": "ok", "facts": [{"file": "a.py", "line": 1, "quote": "value = 1", "note": "the constant"}], "dropped": 2}  # only the quote that is really in the file
-    assert [(c["role"], c["backend"]) for c in st["calls"]] == [("map", f"agy:{OSS}"), ("planner", f"agy:{gem}"), ("step:s1", f"agy:{OSS}"), ("step:s2", f"agy:{OSS}"), ("scout", f"agy:{OSS}"), ("review", f"agy:{gem}")]
-    assert "| scout | agy:gpt-oss-120b-medium | 1 | 7 |" in (env.home / "plans" / pid / "report.md").read_text()
+    assert [(c["role"], c["backend"]) for c in st["calls"]] == [("map", f"agy:{HYD}"), ("planner", f"agy:{gem}"), ("step:s1", f"agy:{HYD}"), ("step:s2", f"agy:{HYD}"), ("scout", f"agy:{HYD}"), ("review", f"agy:{gem}")]
+    assert "| scout | agy:gemini-4-hydrogen-xhigh | 1 | 7 |" in (env.home / "plans" / pid / "report.md").read_text()
     for k, v in st["tokens"].items():  # the totals count the map and planner calls too: they agree with the ledger rows
         assert v == sum(c.get(k, 0) for c in st["calls"]), k
     assert st["tokens"]["input_tokens"] > 0
@@ -179,11 +227,11 @@ def test_gemini_parent_only_plans_and_decides_every_hands_on_call_runs_on_gpt_os
 
 
 def test_gpt_oss_dead_key_fails_the_plan_but_never_switches_model(env, monkeypatch):
-    monkeypatch.setenv("FAKE_AGY_DEAD", OSS)
+    monkeypatch.setenv("FAKE_AGY_DEAD", HYD)
     env.script([step("s1")], {"s1": {}})
     with pytest.raises(plan.PlanError, match="planner failed"):
-        plan.create("g", parent_model=OSS)
-    assert {c[1] for c in env.calls()} == {OSS} and len(env.calls()) == 1
+        plan.create("g", parent_model=HYD)
+    assert {c[1] for c in env.calls()} == {HYD} and len(env.calls()) == 1
 
 
 def test_runner_killed_mid_step_is_resumed_by_the_listener_check(env):

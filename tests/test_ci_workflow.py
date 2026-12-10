@@ -36,7 +36,7 @@ def test_no_ubuntu_latest_leg_uses_python_39():
 def test_secrets_job_runs_gitleaks_action():
     text = _ci_text()
     assert re.search(r"^  secrets:\s*$", text, re.M)
-    assert "gitleaks/gitleaks-action@v2" in text
+    assert "gitleaks/gitleaks-action@v3" in text
 
 
 def test_dependabot_covers_actions_weekly():

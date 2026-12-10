@@ -2,16 +2,16 @@
 # Order: a real env var wins, then .env, then this file. An empty value means "not set".
 # A backend spec is "claude:<model>", "agy:<model-id>", "opencode[:provider/model]" or "api:<provider>/<model>".
 # Suffix "!" pins a model (never falls back), "+" retries it longer before falling back.
-# opencode is not in use on this machine: its API key has expired (401, checked 2026-11-17). Keep it out of
-# every chain until a new key is set; it also runs without the bwrap sandbox and without a hard budget.
-
 [models]
-# Single tasks (flow-task enqueue / exec): a claude model name.            -> FLOW_MODEL
-task = "haiku"
+# Require interactive approval before each model call and fallback, including automated runs.
+# When enabled here, this setting takes precedence over the environment.
+confirm_model = "1"
+# Single tasks (flow-task enqueue / exec): a backend spec or a bare Claude model name.            -> FLOW_MODEL
+task = ""
 # Plans, interview: used when the caller passes no --model. Comma-separated chain allowed. -> FLOW_DEFAULT_BACKEND
-default = "claude:haiku"
+default = ""
 # flow-task bench run.                                                     -> FLOW_BENCH_BACKENDS
-bench = "claude:haiku"
+bench = ""
 # Explicit chain for EVERY call; overrides --model and the two lines above (not bench). -> FLOW_BACKENDS
 backends = ""
 # Pretend every caller is this model (applies the parent-model policy).    -> FLOW_PARENT_MODEL
@@ -30,3 +30,25 @@ agy_model = ""
 policy = ""
 # on by default: ask the user before flow-task acts; 0 = automation escape. -> FLOW_ASK_USER
 ask_user = ""
+
+# Optional backend settings. Empty values use packaged defaults.
+claude_model = ""
+pinned_parent = ""
+code_backends = ""
+explorer_backends = ""
+# Ollama defaults to localhost. Select an installed model before using it.
+ollama_base_url = ""
+ollama_model = ""
+
+# Prefix for bare model IDs in routing decisions.
+route_prefix = ""
+
+# OS sandbox backend: auto/bwrap/kiri/none (empty = unset).               -> FLOW_SANDBOX
+sandbox = ""
+# Local image for the kiri backend; required when sandbox = "kiri".        -> FLOW_KIRI_IMAGE
+kiri_image = ""
+
+[routing]
+# Per-task overrides accept full backend specs. Environment: FLOW_ROUTE_<TASK>.
+# planning = "claude:sonnet"
+# coding = "ollama:my-installed-model"

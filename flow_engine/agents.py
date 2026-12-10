@@ -1,7 +1,7 @@
 """Sub-agent backends (claude, agy, opencode) behind one call with retry, backoff and fallback.
 
 A backend spec is "claude:haiku", "claude:sonnet", "agy[:model-id]", "opencode[:provider/model]" or "api:<provider>/<model>" (HTTP, see api.py).
-Suffix "!" pins the model: persistent retries, resume of the same conversation, and NEVER a fallback to another model.
+Suffix "!" pins the model: persistent retries in fresh sessions, and NEVER a fallback to another model.
 Suffix "+" prefers the model with persistent retries, then (only if it truly cannot be called) the next spec runs.
 Transient failures (503/529/429/timeouts/connection resets) are retried with exponential backoff;
 a hard failure (auth, bad request, exhausted retries) falls through to the next backend in the chain.
@@ -24,6 +24,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from flow_engine import sandbox, secrets
+from flow_engine.backend_config import backend_setting
 from flow_engine.cost import CostEstimator
 
 # matched against error text only, never against a successful answer
@@ -39,27 +40,17 @@ BASH_ALLOW = os.environ.get("FLOW_BASH_ALLOW", "Bash(python3:*) Bash(python:*) B
 # errors no retry can fix: fail loudly instead of looping forever
 PERMANENT = re.compile(r"\b(401|403)\b|api key|unauthori[sz]ed|forbidden|expired|invalid (model|argument)|(model|command) .{0,40}not found|unknown model|unsupported model|billing|"
                        r"OCI runtime|no such file or directory|exec failed|permission denied|docker daemon|not found in \$PATH", re.I)
-GPT_OSS = "gpt-oss-120b-medium"  # the model id `agy models` lists for GPT-OSS 120B
-# Flexible model selection: each default below is only a backward-compatible fallback.
-# Override at runtime without a code change: FLOW_CODE_MODEL, FLOW_GENERAL_MODEL, FLOW_AGY_MODEL.
-_DEFAULT_CODE_MODEL = "gpt-oss-120b-medium"      # hands-on work when the caller is a Gemini Flash parent -> FLOW_CODE_MODEL
-_DEFAULT_GENERAL_MODEL = "gemini-3.8-flash-low"  # planner/review/SHIP fallback when the caller is a Gemini Flash parent -> FLOW_GENERAL_MODEL
-_DEFAULT_AGY_MODEL = "gpt-oss-120b-medium"       # agy backend default when no model is given -> FLOW_AGY_MODEL
-
-
 def code_model() -> str:
-    """Model for hands-on sub-agent work (env-overridable, default GPT-OSS 120B)."""
-    return os.environ.get("FLOW_CODE_MODEL") or _DEFAULT_CODE_MODEL
+    return backend_setting("FLOW_CODE_MODEL", "code_model")
 
 
 def general_model() -> str:
-    """Fallback model for planner/review/SHIP sub-agent work (env-overridable, default gemini-3.8-flash-low)."""
-    return os.environ.get("FLOW_GENERAL_MODEL") or _DEFAULT_GENERAL_MODEL
+    return backend_setting("FLOW_GENERAL_MODEL", "general_model")
 
 
 def agy_default_model() -> str:
-    """agy backend's model when none is specified (env-overridable, default GPT-OSS 120B)."""
-    return os.environ.get("FLOW_AGY_MODEL") or _DEFAULT_AGY_MODEL
+    return backend_setting("FLOW_AGY_MODEL", "agy_model")
+
 
 # USD pricing for agy models lives in flow_engine/cost.py (PricingTable there is the single source of truth,
 # including the deliberately high fallback rate for a model not in the table).
@@ -74,7 +65,7 @@ class Result:
     error: str = ""
     transient: bool = False
     backend: str = ""
-    session: str = ""  # agy conversation id, lets a retry continue instead of restart
+    session: str = ""  # agy conversation id, for explicit caller-requested continuation
     over_budget: bool = False  # the call's cost exceeded its budget: never retried, never handed to another backend
     retry_after: float = 0.0  # seconds the server asked us to wait (HTTP Retry-After); call() waits at least this long, still under its ceiling
     budget: bool = False  # the plan's token budget refused this call: no later backend may take it over, a CLI call cannot be capped
@@ -92,6 +83,7 @@ class Opts:
     token_cap: int = 0  # api only: most tokens this call may spend (estimated input + max_tokens). 0 = no cap. CLI backends cannot be capped mid-call, so one running call can overshoot a plan's token budget
     events: object = None  # a list: claude runs with stream-json and appends each tool call as {step, turn, tool, file}. None: the json path, no events
     step: int = 0  # stamped on each recorded tool event
+    budget_exhausted: object = None  # callback checks unrecorded usage against current plan balance
 
 
 def claude_bin():
@@ -292,18 +284,21 @@ def _tool_result_text(content):
 
 
 def run_claude(model, prompt, o):
-    exe = claude_bin()
+    backend = sandbox.available()
+    exe = "claude" if backend == "kiri" else claude_bin()
     if not exe:
         return _fail("claude CLI not found (install it or set FLOW_CLAUDE)", f"claude:{model}", False)
     # ponytail: --setting-sources project + strict MCP + no slash commands cuts a ~125k-token session preamble to ~7k
     cmd = [exe, "-p", "--model", model, "--output-format", "json", "--no-session-persistence", "--max-budget-usd", f"{o.budget:.2f}",
            "--setting-sources", "project", "--strict-mcp-config", "--disable-slash-commands", "--tools", o.tools]
+    if os.environ.get("FLOW_CLAUDE_EFFORT"):  # low|medium|high|xhigh|max; unset = the CLI default
+        cmd += ["--effort", os.environ["FLOW_CLAUDE_EFFORT"]]
     if "Edit" in o.tools or "Write" in o.tools or "Bash" in o.tools:
         cmd += ["--permission-mode", "acceptEdits", "--allowedTools", BASH_ALLOW]
     if isinstance(o.events, list):
         i = cmd.index("--output-format")
         cmd[i + 1:i + 2] = ["stream-json", "--verbose"]
-    if sandbox.available() == "bwrap":
+    if backend is not None:
         cmd = sandbox.wrap(cmd, o.workdir)
     else:
         sandbox.warn_no_sandbox()
@@ -431,6 +426,7 @@ def run_opencode(model, prompt, o):
     except OSError as e:
         return _fail(str(e), "opencode", False)
     texts, err, cost, tok = [], None, 0.0, dict(input_tokens=0, cache_read=0, cache_create=0, output_tokens=0)
+    permanent = False
     for line in p.stdout.splitlines():
         try:
             ev = json.loads(line)
@@ -440,7 +436,7 @@ def run_opencode(model, prompt, o):
             d = (ev.get("error") or {}).get("data") or {}
             err = f"{d.get('statusCode', '')} {d.get('message') or ev.get('error')}"
             if d.get("isRetryable") is False and not TRANSIENT.search(str(d.get("statusCode", ""))):
-                return _fail(err, "opencode", False)
+                permanent = True
         elif ev.get("type") == "text":
             texts.append((ev.get("part") or {}).get("text") or ev.get("text") or "")
         elif ev.get("type") == "step_finish":
@@ -449,10 +445,12 @@ def run_opencode(model, prompt, o):
             t = pt.get("tokens") or {}
             tok["input_tokens"] += t.get("input", 0)
             tok["output_tokens"] += t.get("output", 0)
-    if err:
-        return _fail(err, "opencode")
-    if p.returncode != 0 or not texts:
-        return _fail(p.stderr or "no text in opencode output", "opencode")
+            cache = t.get("cache") or {}
+            tok["cache_read"] += cache.get("read", 0)
+            tok["cache_create"] += cache.get("write", 0)
+    if err or p.returncode != 0 or not texts:
+        result = _fail(err or p.stderr or "no text in opencode output", "opencode", False if permanent else None)
+        return replace(result, cost=cost, tokens=tok)
     return Result(True, "".join(texts).strip(), cost, tok, backend="opencode")
 
 
@@ -461,18 +459,92 @@ def run_api(model, prompt, o):
     return api.run_api(model, prompt, o)
 
 
-BACKENDS = {"claude": run_claude, "agy": run_agy, "opencode": run_opencode, "api": run_api}
+# --- Ollama local backend (SRS v3.0 §5): data stays on the owner's server, one slot instance-wide ---
+
+def ollama_base():
+    return backend_setting("OLLAMA_BASE_URL", "ollama_base_url").rstrip("/")
+
+
+def ollama_default_model():
+    return backend_setting("FLOW_OLLAMA_MODEL", "ollama_model")
+
+
+def ollama_api_key():
+    """AHE proxy (port 11436) requires an `x-api-key` header; raw Ollama (11434) does not.
+    Read from OLLAMA_API_KEY env or ROOT/.ollama_key (never printed, never committed)."""
+    key = os.environ.get("OLLAMA_API_KEY", "").strip()
+    if key:
+        return key
+    from flow_engine import engine  # lazy: engine imports this module at load time
+    f = engine.ROOT / ".ollama_key"
+    if f.is_file():
+        return f.read_text(encoding="utf-8").strip()
+    return ""
+
+
+def run_ollama(model, prompt, o):
+    """One chat completion against the local Ollama server. Cost is 0: local inference has no API bill,
+    but tokens are still counted so the plan token budget sees the work."""
+    import urllib.error
+    import urllib.request
+    model = model or ollama_default_model()
+    if not model:
+        return _fail("Set FLOW_OLLAMA_MODEL or pass ollama:<model>", "ollama", False)
+    name = f"ollama:{model}"
+    body = json.dumps({"model": model, "stream": False,
+                       "options": {"num_ctx": int(os.environ.get("FLOW_OLLAMA_NUM_CTX", "8192"))},
+                       "messages": [{"role": "user", "content": prompt}]}).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    key = ollama_api_key()
+    if key:
+        headers["x-api-key"] = key  # AHE proxy: Bearer is rejected server-side, x-api-key is the contract
+    req = urllib.request.Request(ollama_base() + "/api/chat", data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=o.timeout) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:200]
+        return _fail(f"ollama HTTP {e.code}: {detail}", name, e.code in (429, 500, 502, 503, 504))
+    except (urllib.error.URLError, OSError, TimeoutError) as e:
+        return _fail(f"ollama unreachable at {ollama_base()}: {e}", name, True)
+    text = ((data.get("message") or {}).get("content") or "").strip()
+    tok = {"input_tokens": int(data.get("prompt_eval_count") or 0),
+           "output_tokens": int(data.get("eval_count") or 0)}
+    if not text:
+        return _fail("ollama returned no text", name, False)
+    return Result(True, text, 0.0, tok, backend=name)
+
+
+def ollama_check():
+    """`flow-task doctor`: is the local server up and is the model present? (data-not-leave-storage check)"""
+    import urllib.error
+    import urllib.request
+    want = ollama_default_model()
+    if not want:
+        return False, "Set FLOW_OLLAMA_MODEL to check model availability"
+    try:
+        with urllib.request.urlopen(ollama_base() + "/api/tags", timeout=5) as r:
+            tags = json.loads(r.read().decode("utf-8", "replace"))
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError) as e:
+        return False, f"ollama unreachable at {ollama_base()}: {e}"
+    have = {m.get("name", "") for m in tags.get("models", [])}
+    if want not in have:
+        return False, f"model {want} is not on the server (has: {', '.join(sorted(have)) or 'none'})"
+    return True, f"ollama at {ollama_base()} serves {want}"
+
+
+BACKENDS = {"claude": run_claude, "agy": run_agy, "opencode": run_opencode, "api": run_api, "ollama": run_ollama}
 
 
 def policy_chain(parent_model, role="code"):
     """Sub-agent model policy from the model of the agent that handed us the work (its own id, e.g. from `agy models`).
-    GPT-OSS 120B parent  -> inherit it, pinned: no other model, ever.
-    Gemini Flash parent  -> role "code" (map, steps, scout: all hands-on work): GPT-OSS 120B pinned, persistent retries, never Gemini: if it cannot be called the work fails.
+    Gemini Hydrogen XHigh parent  -> inherit it, pinned: no other model, ever.
+    Gemini Flash parent  -> role "code" (map, steps, scout: all hands-on work): Gemini Hydrogen XHigh pinned, persistent retries, never the flash planner: if it cannot be called the work fails.
                             role "general" (planner, review, SHIP): Gemini itself, then the lighter one."""
     m = (parent_model or "").lower()
     if os.environ.get("FLOW_POLICY", "").strip().lower() in ("off", "0", "false"):
         return []  # policy disabled: never rewrite the caller's model choice
-    if re.search(r"gpt-?oss.*120b", m):
+    if m == backend_setting("FLOW_PINNED_PARENT", "pinned_parent").lower():
         return [f"agy:{parent_model}!"]
     if "gemini" in m and "flash" in m:
         return [f"agy:{code_model()}!"] if role in ("code", "explorer") else [f"agy:{parent_model}", f"agy:{general_model()}"]
@@ -508,7 +580,7 @@ def require_model(parent_model):
 
 
 def chain_from_env(default=None, parent_model=None, role="code"):
-    """default None = FLOW_DEFAULT_BACKEND (config.toml models.default, a comma-separated chain), else claude:haiku.
+    """default None = FLOW_DEFAULT_BACKEND (config.toml models.default, a comma-separated chain), else the packaged default.
     Per-role overrides win first: FLOW_CODE_BACKENDS (hands: map, steps), FLOW_EXPLORER_BACKENDS (scout)."""
     role_env = {"code": "FLOW_CODE_BACKENDS", "explorer": "FLOW_EXPLORER_BACKENDS"}.get(role)
     if role_env and os.environ.get(role_env):
@@ -517,7 +589,7 @@ def chain_from_env(default=None, parent_model=None, role="code"):
         return [s.strip() for s in os.environ["FLOW_BACKENDS"].split(",") if s.strip()]
     chain = policy_chain(parent_model or os.environ.get("FLOW_PARENT_MODEL"), role)
     out = []
-    for s in chain or [x.strip() for x in (default or os.environ.get("FLOW_DEFAULT_BACKEND") or "claude:haiku").split(",") if x.strip()]:
+    for s in chain or [x.strip() for x in (default or backend_setting("FLOW_DEFAULT_BACKEND", "default")).split(",") if x.strip()]:
         if s not in out:
             out.append(s)
     api_rung = os.environ.get(f"FLOW_POLICY_API_{role.upper()}")  # optional last rung per role; unset = no change
@@ -525,6 +597,29 @@ def chain_from_env(default=None, parent_model=None, role="code"):
     if api_rung and api_rung.strip() not in out and not pinned:
         out.append(api_rung.strip())
     return out
+
+
+_model_prompt_lock = threading.Lock()
+
+
+def _confirm_model(name, model):
+    """Return the explicit model approved for this dispatch, including same-model retries."""
+    if not model and name == "agy":
+        model = agy_default_model()
+    if not model and name == "ollama":
+        model = ollama_default_model()
+    with _model_prompt_lock:
+        if not sys.stdin or not sys.stdin.isatty() or not sys.stderr or not sys.stderr.isatty():
+            raise ValueError("Model approval requires an interactive terminal.")
+        if not model:
+            print(f"Enter model ID for {name} (blank cancels): ", end="", file=sys.stderr, flush=True)
+            model = sys.stdin.readline().strip()
+            if not model:
+                raise ValueError("Model selection cancelled.")
+        print(f"Allow {name}:{model} for this call and its retries? [y/N] ", end="", file=sys.stderr, flush=True)
+        if sys.stdin.readline().strip().lower() not in ("y", "yes"):
+            raise ValueError("Model approval declined.")
+    return model
 
 
 def call(chain, prompt, o, trace=None, sleep=time.sleep):
@@ -547,9 +642,22 @@ def call(chain, prompt, o, trace=None, sleep=time.sleep):
         n, limit, ceiling = retries, retries, cap
         if pinned or prefer:
             n, limit, ceiling = persist, persist, pin_cap
-        oo, prompt_now = o, prompt
+        oo, prompt_now = (replace(o, resume="") if i else o), prompt
         for attempt in range(n + 1):
-            res = fn(model or ("haiku" if name == "claude" else None), prompt_now, oo)
+            if o.budget_exhausted and o.budget_exhausted(tokens):
+                trace.append({"t": time.time(), "backend": spec, "attempt": attempt + 1, "ok": False, "transient": False,
+                              "action": "token budget exhausted", "error": "plan token budget used up"})
+                return Result(False, error="plan token budget used up", backend=spec, budget=True), spent, tokens
+            if attempt == 0:
+                if name == "claude" and not model:
+                    model = backend_setting("FLOW_CLAUDE_MODEL", "claude_model")
+                if os.environ.get("FLOW_CONFIRM_MODEL") == "1":
+                    try:
+                        model = _confirm_model(name, model)
+                    except (ValueError, EOFError, OSError) as exc:
+                        return Result(False, error=str(exc), backend=spec), spent, tokens
+                    spec = f"{name}:{model}"
+            res = fn(model or None, prompt_now, oo)
             spent += res.cost
             for k, v in res.tokens.items():
                 tokens[k] = tokens.get(k, 0) + v
@@ -567,11 +675,13 @@ def call(chain, prompt, o, trace=None, sleep=time.sleep):
             if retryable and attempt < limit:
                 backoff = min(ceiling, base * 2 ** attempt) * (0.5 + random.random() / 2)
                 delay = min(ceiling, max(backoff, res.retry_after))
-                if res.session:  # agy: continue the same conversation instead of starting over
-                    oo = replace(o, resume=res.session)
-                    prompt_now = "Your previous turn was interrupted by an error. Continue exactly where you stopped and finish the task."
-                trace.append({**ev, "action": f"retry in {delay:.1f}s" + (" (same conversation)" if res.session else "")})
-                sleep(delay)
+                oo = replace(o, resume="")
+                if name == "agy":
+                    kind = "transient error" if res.transient else "backend error"
+                    prompt_now = f"{prompt}\n\nThe previous attempt ended with a {kind}. Check the current worktree before continuing."
+                trace.append({**ev, "action": f"retry in {delay:.1f}s (fresh session)"})
+                if not o.budget_exhausted or not o.budget_exhausted(tokens):
+                    sleep(delay)
                 continue
             if res.budget:
                 trace.append({**ev, "action": "token budget used up: no fallback to a backend that cannot be capped"})

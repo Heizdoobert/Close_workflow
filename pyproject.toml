@@ -7,8 +7,8 @@ name = "flow-engine"
 version = "0.5.0"
 description = "Closed-loop task engine: Redis queue, cheap claude -p worker, scripted gates, JSON-line logs"
 requires-python = ">=3.9"
-license = {text = "MIT"}
-dependencies = []
+license = {text = "Apache-2.0"}
+dependencies = ["tomli; python_version < '3.11'"]
 
 [project.optional-dependencies]
 test = ["pytest"]
@@ -18,6 +18,9 @@ flow-task = "flow_engine.cli:main"
 
 [tool.setuptools]
 packages = ["flow_engine"]
+
+[tool.setuptools.package-data]
+flow_engine = ["backend_defaults.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

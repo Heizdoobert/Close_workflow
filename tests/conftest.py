@@ -102,6 +102,9 @@ def isolated_agent_slots(monkeypatch, tmp_path_factory):
 
 @pytest.fixture
 def fake_redis(monkeypatch, tmp_path):
+    # These tests assert on the fake RESP server's dict directly, so they pin the
+    # opt-in Redis broker path; the SQLite default has its own tests (test_queue_store.py).
+    monkeypatch.setenv("FLOW_QUEUE", "redis")
     srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _Handler)
     srv.daemon_threads, srv.db, srv.password = True, {}, "s3cret"
     threading.Thread(target=srv.serve_forever, daemon=True).start()

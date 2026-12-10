@@ -75,7 +75,7 @@ def test_unknown_model_uses_the_fallback_rate():
 def test_over_budget_agy_call_fails_without_retry_or_fallback(fake_agy, monkeypatch):
     set_tokens(monkeypatch, 2_000_000, 0)  # 0.30 USD estimated on the 0.15 input rate, over a 0.10 budget
     trace = []
-    chain = [f"agy:{agents.GPT_OSS}!", "claude:haiku"]
+    chain = ["agy:gpt-oss-120b-medium!", "claude:haiku"]  # pinned: a transient error would be retried persistently
     res, spent, _ = agents.call(chain, "hello", agents.Opts(str(fake_agy), budget=0.10), trace, sleep=lambda s: None)
     assert not res.ok and res.over_budget and not res.transient
     assert "budget exceeded" in res.error

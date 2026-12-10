@@ -123,21 +123,40 @@ def test_explicit_agent_system_path_wins_over_discovery(monkeypatch):
     assert client.agent_system() == "/given/agent-system"
 
 
+def _mcp_off(monkeypatch):
+    """The MCP-first path is covered by test_bridge_mcp.py; these tests exercise the CLI fallback contract."""
+    monkeypatch.setattr(bridge, "_mcp_call", lambda *a, **k: (False, None, "mcp disabled in test"))
+
+
+def _mock_cli(monkeypatch, outs):
+    """Replace bridge's subprocess.run (the CLI fallback); records each cmd and plays back stdout strings."""
+    calls = []
+
+    def fake_run(cmd, capture_output=True, text=True, timeout=None, cwd=None):
+        calls.append({"cmd": list(cmd), "timeout": timeout})
+        out = outs[min(len(calls) - 1, len(outs) - 1)]
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    monkeypatch.setattr(bridge.subprocess, "run", fake_run)
+    return calls
+
+
 def test_bridge_wrappers_keep_old_interface_and_flow_gate_prefix(monkeypatch):
-    calls = _mock_run(monkeypatch, [_proc(stdout=json.dumps({"recipe": "worked"}))])
-    monkeypatch.setattr(bridge, "discover_agent_system", lambda: "/fake/agent-system")
-    assert bridge.agent_system() == "/fake/agent-system"
+    _mcp_off(monkeypatch)
+    calls = _mock_cli(monkeypatch, [json.dumps({"recipe": "worked"})])
+    monkeypatch.setattr(bridge, "agent_system", lambda: "/fake/agent-system")
     assert bridge.get_recipe("tests") == "worked"
     assert calls[0]["cmd"][1:] == ["memory", "recipe-get", "--key", "flow-gate:tests"]
 
 
-def test_bridge_record_recipe_and_recall_return_plain_values(monkeypatch):
-    calls = _mock_run(monkeypatch, [_proc(stdout=json.dumps([{"content": "hint"}]))])
-    monkeypatch.setattr(bridge, "discover_agent_system", lambda: "/fake/agent-system")
+def test_bridge_record_recipe_and_recall_return_plain_values(monkeypatch, tmp_path):
+    _mcp_off(monkeypatch)
+    calls = _mock_cli(monkeypatch, [json.dumps([{"content": "hint"}]), json.dumps([{"content": "hint about local work"}])])
+    monkeypatch.setattr(bridge, "agent_system", lambda: "/fake/agent-system")
     bridge.record_recipe("tests", "the fix")
     assert calls[0]["cmd"][1:] == ["memory", "recipe-record", "--key", "flow-gate:tests", "--recipe", "the fix"]
-    text = bridge.recall("q")
-    assert text.startswith("Known from earlier tasks") and "- hint" in text
+    text = bridge.recall("q", root=str(tmp_path))
+    assert text.startswith("Known from earlier tasks") and "- hint about local work" in text
 
 
 def test_patched_bridge_run_agent_seam_is_honored(monkeypatch):
@@ -154,7 +173,8 @@ def test_patched_bridge_run_agent_seam_is_honored(monkeypatch):
 
 
 def test_patched_bridge_agent_system_seam_is_honored(monkeypatch):
-    calls = _mock_run(monkeypatch, [_proc(stdout="[]")])
+    _mcp_off(monkeypatch)
+    calls = _mock_cli(monkeypatch, ["[]"])
     monkeypatch.setattr(bridge, "agent_system", lambda: "/patched/agent-system")
-    res = bridge._client.recall("q")
-    assert res.ok and calls[0]["cmd"][0] == "/patched/agent-system"
+    bridge.recall("q")  # the CLI fallback resolves the binary through bridge.agent_system()
+    assert calls and calls[0]["cmd"][0] == "/patched/agent-system"

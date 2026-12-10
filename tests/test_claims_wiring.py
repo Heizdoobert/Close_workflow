@@ -1,5 +1,6 @@
 """Claims check wired into the plan flow: analysis.md is written at create, run_claims runs once after integration, its blockers reach SHIP, and the report shows it."""
 
+import sys
 import json
 import subprocess
 from types import SimpleNamespace
@@ -119,6 +120,7 @@ def test_crashed_check_is_not_read_as_clean_by_ship():
     assert crashed["blockers"] == [] and crashed["llm"]["status"] == "not_run"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: planner drives a POSIX #!/bin/sh fake CLI")
 def test_create_writes_analysis_md_next_to_plan_json(env):
     env.script([step("s1", files=["a.py"], acc="python3 -c 'import a'")], {"s1": {"files": {"a.py": "A = 1\n"}}})
     pid = plan.create("g")
@@ -126,6 +128,7 @@ def test_create_writes_analysis_md_next_to_plan_json(env):
     assert "## Root cause" in text and "## Spec" in text and "`README.md`" in text
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: planner drives a POSIX #!/bin/sh fake CLI")
 def test_approved_plan_runs_the_claims_check_and_the_report_shows_it(env):
     env.script([step("s1", files=["a.py"], acc="python3 -c 'import a'")], {"s1": {"files": {"a.py": "A = 1\n"}}})
     pid = plan.create("g")
@@ -153,6 +156,7 @@ def test_tampered_analysis_md_is_a_blocker(tmp_path, monkeypatch):
     assert any("analysis.md" in b for b in out["blockers"])
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: planner drives a POSIX #!/bin/sh fake CLI")
 def test_create_stores_analysis_sha(env):
     env.script([step("s1", files=["a.py"], acc="python3 -c 'import a'")], {"s1": {"files": {"a.py": "A = 1\n"}}})
     pid = plan.create("g")

@@ -15,6 +15,36 @@ HERE = Path(__file__).parent
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fake binaries and bwrap are POSIX only")
 
 
+def _real_bwrap_usable():
+    """True when the REAL bwrap binary can create a sandbox here. The autouse fixture
+    fakes which/_probe, so this check bypasses them and runs the real probe itself."""
+    import shutil as _shutil
+    import subprocess as _sp
+    exe = _shutil.which("bwrap")
+    if not exe:
+        return False
+    try:
+        p = _sp.run([exe, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "true"],
+                    capture_output=True, timeout=10)
+        return p.returncode == 0
+    except (OSError, _sp.TimeoutExpired):
+        return False
+
+
+@pytest.fixture(autouse=True)
+def pin_bwrap_backend(monkeypatch):
+    """These tests assert the bwrap flag construction. Pin the backend so they run on every
+    host, even where user namespaces are blocked and the real bwrap probe would fail.
+    Tests that need a REAL sandbox check `_real_bwrap_usable()` and skip when it is False."""
+    real_probe = sandbox._probe
+    real_probe.cache_clear()
+    monkeypatch.setenv("FLOW_SANDBOX", "bwrap")
+    monkeypatch.setattr(sandbox.shutil, "which", lambda name: "/bin/" + name)
+    monkeypatch.setattr(sandbox, "_probe", lambda want, os_name, exe_path, image=None: "bwrap")
+    yield
+    real_probe.cache_clear()
+
+
 def launcher(d, script):
     w = Path(d) / (Path(script).stem + ".sh")
     w.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
@@ -111,10 +141,8 @@ def test_no_sandbox_logs_one_warning_and_fake_claude_still_runs(fakes, log_file,
 
 
 def test_real_bwrap_allows_worktree_write_and_blocks_parent_write(tmp_path):
-    if sandbox.available() != "bwrap":
-        # no working bwrap here: the no-sandbox path above covers this host
-        assert sandbox.available() is None
-        return
+    if not _real_bwrap_usable():
+        pytest.skip("bwrap cannot create a sandbox here (user namespaces blocked?)")
     # /tmp is writable inside the sandbox by design, so the probe tree lives in /var/tmp to test the plans dir
     root = Path(tempfile.mkdtemp(prefix="flow-sandbox-", dir="/var/tmp"))
     try:
@@ -200,10 +228,8 @@ def test_wrap_does_not_hide_secret_paths_inside_the_worktree(tmp_path, monkeypat
 
 
 def test_real_bwrap_hides_engine_env_file(monkeypatch):
-    if sandbox.available() != "bwrap":
-        # no working bwrap here: the no-sandbox path above covers this host
-        assert sandbox.available() is None
-        return
+    if not _real_bwrap_usable():
+        pytest.skip("bwrap cannot create a sandbox here (user namespaces blocked?)")
     # /tmp is writable inside the sandbox by design, so the probe tree lives in /var/tmp
     root = Path(tempfile.mkdtemp(prefix="flow-sandbox-", dir="/var/tmp"))
     try:
@@ -269,10 +295,8 @@ def test_no_signing_returns_nothing_without_a_git_config(tmp_path, monkeypatch):
 
 
 def test_real_bwrap_signed_commit_works_only_with_signing_off(tmp_path, monkeypatch):
-    if sandbox.available() != "bwrap":
-        # no working bwrap here: the no-sandbox path above covers this host
-        assert sandbox.available() is None
-        return
+    if not _real_bwrap_usable():
+        pytest.skip("bwrap cannot create a sandbox here (user namespaces blocked?)")
     home = tmp_path / "home"
     (home / ".ssh").mkdir(parents=True)
     key = home / ".ssh" / "key.pub"
@@ -390,6 +414,7 @@ def test_status_names_a_missing_bwrap_binary(fresh_status):
 
 def test_status_names_blocked_user_namespaces_and_the_escape_hatch(fresh_status, monkeypatch):
     monkeypatch.setattr(sandbox, "_probe_uncached", lambda: sandbox.SandboxStatus(None, "userns-blocked"))
+    monkeypatch.setattr(sandbox, "_probe", lambda want, os_name, exe_path, image=None: None)  # backend probe: no sandbox, the gate must not try to wrap
     sandbox._clear_status_cache()
     doc = sandbox.doctor()
     assert doc["ok"] is False and doc["reason"] == "userns-blocked"
@@ -406,6 +431,7 @@ def test_status_names_windows(fresh_status, monkeypatch):
 
 def test_warn_no_sandbox_uses_the_reason_in_the_log(fakes, log_file, monkeypatch):
     monkeypatch.setattr(sandbox, "_probe_uncached", lambda: sandbox.SandboxStatus(None, "userns-blocked"))
+    monkeypatch.setattr(sandbox, "_probe", lambda want, os_name, exe_path, image=None: None)  # backend probe: no sandbox, the gate must not try to wrap
     sandbox._clear_status_cache()
     sandbox.warn_no_sandbox()
     lines = [json.loads(l) for l in log_file.read_text().splitlines()]
@@ -423,8 +449,13 @@ def test_gates_require_a_sandbox_only_when_asked(tmp_path, monkeypatch):
     sp.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "add", "-A"], cwd=root, check=True)
     sp.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"], cwd=root, check=True)
     monkeypatch.setattr(sandbox, "_probe_uncached", lambda: sandbox.SandboxStatus(None, "userns-blocked"))
+    monkeypatch.setattr(sandbox, "_probe", lambda want, os_name, exe_path, image=None: None)  # backend probe: no sandbox, the gate must not try to wrap
     sandbox._clear_status_cache()
 
+    # the autouse fixture patches shutil.which globally ("/bin/<name>"), which would make the
+    # secrets gate run a gitleaks binary this host does not have: un-lie about gitleaks only.
+    real_which = sandbox.shutil.which
+    monkeypatch.setattr(sandbox.shutil, "which", lambda name: None if name == "gitleaks" else real_which(name))
     monkeypatch.delenv("FLOW_SANDBOX_REQUIRED", raising=False)
     assert gate.run_gates(str(root))["ok"] is True  # default: warn, do not block a host without bwrap
 

@@ -78,3 +78,17 @@ def test_report_has_token_totals_and_budget_line(env, monkeypatch):
     assert "ngân sách: 100000 token" in rep
     tok = plan.status(pid)["tokens"]
     assert tok["billable"] > 0 and tok["left"] == 100000 - tok["billable"]
+
+
+def test_retry_stops_when_failed_attempt_spends_remaining_cache(monkeypatch):
+    monkeypatch.setenv("FLOW_BUDGET_CACHE_READ", "1")
+    calls = []
+
+    def failed(model, prompt, opts):
+        calls.append(prompt)
+        return agents.Result(False, transient=True, session="prior", tokens={"cache_read": 100})
+
+    monkeypatch.setitem(agents.BACKENDS, "agy", failed)
+    opts = agents.Opts(budget_exhausted=lambda usage: plan.billable(usage) >= 100)
+    result, _, usage = agents.call(["agy:test!", "claude"], "do task", opts, sleep=lambda _: None)
+    assert result.budget and calls == ["do task"] and usage == {"cache_read": 100}

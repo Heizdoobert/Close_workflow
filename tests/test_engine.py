@@ -4,6 +4,7 @@ import stat
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -130,6 +131,7 @@ def test_cli_message_and_enqueue(fake_redis, capsys, monkeypatch):
 
 
 def test_cli_redis_down_is_a_clean_error(monkeypatch, capsys):
+    monkeypatch.setenv("FLOW_QUEUE", "redis")  # this test exercises the opt-in Redis broker path
     monkeypatch.setenv("REDIS_PORT", "1")
     assert cli.main(["x", "--confirm"]) == 1
     assert "Failed to reach Redis" in capsys.readouterr().err
@@ -148,9 +150,9 @@ def test_listener_keeps_a_task_queued_while_redis_is_down(fake_redis, monkeypatc
     path = engine.INCOMING / "a.txt"
     path.write_text("a task", encoding="utf-8")
 
-    def down(message):
+    def down(client, payload):
         raise RedisError("connection refused")
-    monkeypatch.setattr(engine, "submit", down)
+    monkeypatch.setattr(engine, "_cache_task", down)
     monkeypatch.setattr(engine, "execute", lambda *a: pytest.fail("a task that was never stored must not run"))
     engine._process(path, engine.redis())
     assert path.exists() and not list((engine.INCOMING / "failed").glob("*"))  # still queued, retried on the next poll
@@ -168,8 +170,8 @@ def test_enqueued_task_follows_the_callers_model_policy(fake_redis, capsys, monk
     assert (engine.INCOMING / f"{tid}.txt").read_text(encoding="utf-8") == "do it"
     engine.execute(tid, "do it")
     engine.execute(engine.submit("no model given"), "no model given")
-    assert chains == [[f"agy:{agents.GPT_OSS}!"], ["claude:haiku"]]  # Gemini parent: the hands-on work is pinned to GPT-OSS
-    assert engine.status(tid)["model"] == f"agy:{agents.GPT_OSS}!"
+    assert chains == [[f"agy:{agents.code_model()}!"], ["claude:haiku"]]  # Gemini parent: the hands-on work is pinned to Gemini Hydrogen
+    assert engine.status(tid)["model"] == f"agy:{agents.code_model()}!"
 
 
 def test_require_model_refuses_a_caller_that_does_not_name_its_model(fake_redis, capsys, monkeypatch):
@@ -233,3 +235,32 @@ def test_full_answer_is_kept_and_wrong_citations_are_flagged(fake_redis, monkeyp
     assert open(rec["result_file"], encoding="utf-8").read() == text
     assert rec["cited_missing"] == "nope/b.py, src/a.py:99"
     assert engine.missing_citations("only `src/a.py:3` here", str(proj)) == []
+
+
+def test_task_workdir_prefers_the_stored_payload(fake_redis, monkeypatch, tmp_path):
+    """F1/BR-5: a dropped task file is plain text, so the workdir must come from the SQLite
+    task table (looked up by the file-stem tid), not from parsing the file as JSON."""
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    tid = engine.submit("do the thing", workdir=str(repo))
+    assert engine._task_workdir("do the thing", tid) == repo          # payload wins
+    monkeypatch.setenv("FLOW_WORKDIR", str(tmp_path / "env"))
+    assert engine._task_workdir("do the thing", tid) == repo          # payload still wins over env
+    assert engine._task_workdir("plain text", "") == Path(str(tmp_path / "env"))  # no tid -> env
+    monkeypatch.delenv("FLOW_WORKDIR")
+    assert engine._task_workdir("plain text", "no-such-task") == engine.ROOT     # unknown tid -> ROOT
+
+
+def test_repo_lock_lives_in_git_dir_and_never_poisons_the_repo(fake_redis, monkeypatch, tmp_path):
+    """F1/M1: the BR-5 lock file must live under .git/ so `git status --porcelain` never
+    reports it — otherwise plan.create/approve's dirty-check rejects every plan of that repo."""
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    lock = engine._repo_lock(repo)
+    assert lock is not None
+    assert Path(lock.name) == repo / ".git" / "flow_repo.lock"  # inside .git/, invisible to git status
+    # a second lock on the same repo is held -> None (that is the serialisation signal)
+    assert engine._repo_lock(repo) is None
+    lock.close()
+    assert engine._repo_lock(repo) is not None           # released with the process handle
+    assert engine._repo_lock(tmp_path / "not-a-repo") is None

@@ -6,10 +6,11 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import time
 from pathlib import Path
 
-from flow_engine import agents, bridge, gate
+from flow_engine import agents, bridge, gate, intake
 from flow_engine.cost import CostEstimator
 from flow_engine.resp import Redis, RedisError
 
@@ -17,6 +18,17 @@ ROOT = Path(os.environ.get("FLOW_HOME") or Path(__file__).resolve().parent.paren
 INCOMING, LOGS = ROOT / "incoming_tasks", ROOT / "logs"
 LOG = LOGS / "flow_engine.log"
 TTL = 30 * 24 * 3600  # task:<id> lives 30 days
+
+
+def user():
+    """The caller's namespace for multi-user installs (SRS §2.2): FLOW_USER, else '' (flat single-user, keys unchanged)."""
+    return os.environ.get("FLOW_USER", "").strip()
+
+
+def _ns(prefix):
+    """Namespace a Redis key prefix per user: task: -> task:<user>: when FLOW_USER is set."""
+    u = user()
+    return f"{prefix}:{u}:" if u else f"{prefix}:"
 
 
 def load_env():
@@ -31,7 +43,10 @@ def load_env():
 
 # config.toml [models] key -> the env var the engine already reads
 CONFIG_KEYS = {"task": "FLOW_MODEL", "default": "FLOW_DEFAULT_BACKEND", "bench": "FLOW_BENCH_BACKENDS", "backends": "FLOW_BACKENDS", "parent": "FLOW_PARENT_MODEL",
-               "code_model": "FLOW_CODE_MODEL", "general_model": "FLOW_GENERAL_MODEL", "agy_model": "FLOW_AGY_MODEL", "policy": "FLOW_POLICY", "ask_user": "FLOW_ASK_USER"}
+               "ollama_base_url": "OLLAMA_BASE_URL", "ollama_model": "FLOW_OLLAMA_MODEL", "claude_model": "FLOW_CLAUDE_MODEL",
+               "route_prefix": "FLOW_ROUTE_PREFIX", "pinned_parent": "FLOW_PINNED_PARENT", "code_backends": "FLOW_CODE_BACKENDS", "explorer_backends": "FLOW_EXPLORER_BACKENDS",
+               "code_model": "FLOW_CODE_MODEL", "general_model": "FLOW_GENERAL_MODEL", "agy_model": "FLOW_AGY_MODEL", "policy": "FLOW_POLICY", "ask_user": "FLOW_ASK_USER",
+               "confirm_model": "FLOW_CONFIRM_MODEL", "sandbox": "FLOW_SANDBOX", "kiri_image": "FLOW_KIRI_IMAGE"}
 
 
 def load_config():
@@ -42,18 +57,33 @@ def load_config():
         return
     try:
         import tomllib
-    except ImportError:  # Python < 3.11 has no TOML reader
-        raise RuntimeError(f"{f} needs Python 3.11+ (tomllib); remove it or set the FLOW_* env vars instead")
+    except ImportError:  # Python < 3.11 has no built-in TOML reader
+        try:
+            import tomli as tomllib
+        except ImportError:
+            raise RuntimeError(f"{f} needs Python 3.11+ or the 'tomli' backport; remove it or set the FLOW_* env vars instead")
     try:
-        models = tomllib.loads(f.read_text(encoding="utf-8")).get("models", {})
+        config = tomllib.loads(f.read_text(encoding="utf-8"))
+        models = config.get("models", {})
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
         raise RuntimeError(f"bad {f}: {e}")
+    from flow_engine.backend_config import DEFAULTS
+    routes = config.get("routing", {})
+    if not isinstance(routes, dict):
+        raise RuntimeError(f"bad {f}: [routing] must be a table")
+    for task, spec in routes.items():
+        if task not in DEFAULTS["routes"] or not isinstance(spec, str):
+            raise RuntimeError(f"bad {f}: invalid routing.{task}")
+        if spec.strip():
+            os.environ.setdefault(f"FLOW_ROUTE_{task.upper()}", spec.strip())
     if not isinstance(models, dict):
         raise RuntimeError(f"bad {f}: [models] must be a table")
     for key, value in models.items():
         if key not in CONFIG_KEYS or not isinstance(value, str):
             raise RuntimeError(f"bad {f}: models.{key} (known keys: {', '.join(CONFIG_KEYS)}; values are strings)")
-        if value.strip():
+        if key == "confirm_model" and value.strip() == "1":
+            os.environ["FLOW_CONFIRM_MODEL"] = "1"  # local human approval also applies to automation
+        elif value.strip():
             os.environ.setdefault(CONFIG_KEYS[key], value.strip())
 
 
@@ -66,7 +96,11 @@ def now():
 
 
 def redis():
-    return Redis(os.environ.get("REDIS_HOST", "localhost"), os.environ.get("REDIS_PORT", 6379), os.environ.get("REDIS_PASSWORD") or None)
+    """SRS v3.0: the SQLite queue store is the default broker; FLOW_QUEUE=redis opts back in."""
+    from flow_engine import queue_store
+    if os.environ.get("FLOW_QUEUE", "sqlite").strip().lower() in ("redis", "tcp"):
+        return Redis(os.environ.get("REDIS_HOST", "localhost"), os.environ.get("REDIS_PORT", 6379), os.environ.get("REDIS_PASSWORD") or None)
+    return queue_store.SqliteQueue(ROOT / "queue.sqlite3")
 
 
 def log(line):
@@ -75,32 +109,77 @@ def log(line):
         f.write(line + "\n")
 
 
-def submit(message, parent_model=None, workdir=None):
-    """Store a queued task; returns its id. `parent_model` = the caller's own model id: execute() picks the backend from it (agents.policy_chain).
-    `workdir` = the folder the task runs in (the caller's cwd); without it execute() falls back to FLOW_WORKDIR, then ROOT."""
-    tid = str(time.time_ns())
+def _payload(message, parent_model=None, workdir=None):
     extra = {k: v for k, v in (("parent_model", parent_model), ("workdir", workdir)) if v}
-    payload = json.dumps({"task_id": tid, "message": message, "status": "queued", "timestamp": now(), **extra}, ensure_ascii=False)
-    redis().call("SET", f"task:{tid}", payload, "EX", TTL)
+    return {"task_id": str(time.time_ns()), "message": message, "status": "queued", "timestamp": now(), **extra}
+
+
+def _cache_task(client, payload):
+    client.call("SET", f"{_ns('task')}{payload['task_id']}", json.dumps(payload, ensure_ascii=False), "EX", TTL)
+
+
+def submit(message, parent_model=None, workdir=None):
+    """Store a task without scheduling it; plain CLI submission may execute it directly."""
+    payload = _payload(message, parent_model, workdir)
+    with intake.transaction(ROOT) as db:
+        intake.store(db, user(), payload)
+    _cache_task(redis(), payload)
+    tid = payload["task_id"]
     log(f"[{now()}] [TASK:{tid}] {message} -> stored")
     return tid
 
 
 def enqueue(message, parent_model=None, workdir=None):
-    """Store a task and drop it in incoming_tasks/ for the listener to execute."""
-    tid = submit(message, parent_model, workdir)
-    INCOMING.mkdir(parents=True, exist_ok=True)
-    tmp = INCOMING / f"{tid}.tmp"  # rename so the listener never reads a half-written file
-    tmp.write_text(message, encoding="utf-8")
-    os.replace(tmp, INCOMING / f"{tid}.txt")
+    payload = _payload(message, parent_model, workdir)
+    with intake.transaction(ROOT) as db:
+        intake.store(db, user(), payload, pending=True)
+    try:
+        _cache_task(redis(), payload)
+    except (RedisError, OSError):
+        pass  # The listener restores the payload from SQLite before handing it to the worker.
+    intake.publish(ROOT, INCOMING, user())
+    tid = payload["task_id"]
+    log(f"[{now()}] [TASK:{tid}] {message} -> stored")
     return tid
 
 
 def status(tid):
-    h = redis().call("HGETALL", f"taskstate:{tid}") or []
-    d = dict(zip(h[::2], h[1::2]))
-    if not d:
-        d = {"status": "queued"} if redis().call("EXISTS", f"task:{tid}") else {"status": "unknown"}
+    key = (user(), tid)
+    with intake.transaction(ROOT) as db:
+        saved = db.execute("SELECT fields, source FROM task_status WHERE namespace=? AND id=?", key).fetchone()
+        head = intake.plan_head(db, *key)
+        if head:
+            pid, revision, digest = head
+            state = json.loads((ROOT / "plans" / pid / "state.json").read_text(encoding="utf-8"))
+            record = json.loads(saved[0]) if saved else {}
+            record.update(status=state["status"], head_plan_id=pid, revision=revision, review_hash=digest)
+            record["result"] = record.get("result", "")[:1000]
+            return record
+        queued = db.execute("SELECT 1 FROM task WHERE namespace=? AND id=?", key).fetchone()
+        receipt = None
+        if queued and not saved:
+            receipt = db.execute("SELECT outcome FROM delivery WHERE namespace=? AND task_id=? ORDER BY rowid DESC LIMIT 1",
+                                 key).fetchone()
+    if saved and saved[1] == "worker":
+        d = json.loads(saved[0])
+    else:
+        try:
+            client = redis()
+            h = client.call("HGETALL", f"{_ns('taskstate')}{tid}") or []
+            live = dict(zip(h[::2], h[1::2]))
+            if not live and not saved and not queued and client.call("EXISTS", f"{_ns('task')}{tid}"):
+                live = {"status": "queued"}
+        except (RedisError, OSError):
+            if not saved and not queued:
+                raise
+            live = {}
+        if live:
+            with intake.transaction(ROOT) as db:
+                d = intake.save_status(db, *key, live, "redis")
+        elif saved:
+            d = json.loads(saved[0])
+        else:
+            d = {"status": receipt[0] if receipt else ("queued" if queued else "unknown")}
     d["result"] = d.get("result", "")[:1000]
     return d
 
@@ -131,57 +210,80 @@ def missing_citations(text, workdir):
     return sorted(out)
 
 
+class LinkedTaskError(ValueError):
+    """A linked task must be implemented through its approved plan."""
+
+
+def _save_status(tid, **fields):
+    with intake.transaction(ROOT) as db:
+        if fields.get("status") == "running" and intake.plan_head(db, user(), tid):
+            raise LinkedTaskError("this task has a plan; use its plan approval and runner")
+        intake.save_status(db, user(), tid, fields, "worker")
+    client, key = redis(), f"{_ns('taskstate')}{tid}"
+    try:
+        client.call("HSET", key, *[x for k, v in fields.items() for x in (k, v)])
+        client.call("EXPIRE", key, TTL)
+    except (OSError, RedisError):
+        pass  # The durable checkpoint already holds the worker outcome.
+
+
 def execute(tid, message):
     """Run one task; any crash marks it failed so it never stays "running"."""
     try:
         return _execute(tid, message)
+    except LinkedTaskError:
+        raise
     except Exception as e:
-        try:
-            redis().call("HSET", f"taskstate:{tid}", "status", "failed", "error", f"{type(e).__name__}: {e}"[:500], "finished", now())
-        except (RedisError, OSError):
-            pass
+        _save_status(tid, status="failed", error=f"{type(e).__name__}: {e}"[:500], finished=now())
         raise
 
 
 def _execute(tid, message):
     """FLOW_GATE=1: gate after each attempt, retry with the gate output (FLOW_RETRIES) inside one budget.
-    API trouble (503, 429, timeouts) is retried with backoff and falls over to the next FLOW_BACKENDS entry."""
-    budget, gated = float(os.environ.get("FLOW_MAX_USD", "0.50")), os.environ.get("FLOW_GATE") == "1"
-    retries, model = int(os.environ.get("FLOW_RETRIES", "2")), os.environ.get("FLOW_MODEL", "haiku")
-    key, r_ = f"taskstate:{tid}", redis()
+    API trouble (503, 429, timeouts) is retried with backoff and falls over to the next FLOW_BACKENDS entry.
+    SRS v3.0 BR-4: the spend cap is a per-task pool (across every plan, retry and resume) settled in
+    SQLite cost_entry; hitting it stops the task at a checkpoint in state waiting_approve."""
+    gated = os.environ.get("FLOW_GATE") == "1"
+    retries, model = int(os.environ.get("FLOW_RETRIES", "2")), os.environ.get("FLOW_MODEL") or ""
+    r_ = redis()
     try:
-        task = json.loads(r_.call("GET", f"task:{tid}") or "{}")
+        task = json.loads(r_.call("GET", f"{_ns('task')}{tid}") or "{}")
     except ValueError:
         task = {}
     parent = task.get("parent_model")
     workdir = task.get("workdir") or os.environ.get("FLOW_WORKDIR", str(ROOT))
     if not os.path.isdir(workdir):
         raise OSError(f"workdir {workdir} does not exist")
-    chain = agents.chain_from_env(f"claude:{model}", parent)  # a task is hands-on work: role "code"
-    if parent:
+    chain = agents.chain_from_env((model if ":" in model else f"claude:{model}") if model else None, parent)  # a task is hands-on work: role "code"
+    if parent and chain:
         model = chain[0]
 
-    def hset(**kv):
-        r_.call("HSET", key, *[x for k, v in kv.items() for x in (k, v)])
-        r_.call("EXPIRE", key, TTL)
-
-    hset(status="running", started=now(), model=model)
+    _save_status(tid, status="running", started=now(), model=model)
     t0 = time.time()
     rec = {"event": "exec", "task_id": tid, "model": model}
     tok = dict(input_tokens=0, cache_read=0, cache_create=0, output_tokens=0)
     spent, attempt, ok, res, gate_out, first_fail, trace = 0.0, 0, False, agents.Result(False), "", "", []
     prompt = bridge.recall(message) + message
     estimator = CostEstimator()  # one pricing snapshot for this task's budget (cost.py is the single source of truth)
+    budget_hit = False
+    with intake.transaction(ROOT) as db:  # BR-4: the cap is the task's pool, raised only via an approval with reason
+        budget = intake.task_budget(db, user(), tid)
+        # BR-4 (EVAL #2): seed `spent` from the durable ledger so a resumed task continues the
+        # same pool instead of re-spending from zero. call_id keeps retries distinct.
+        spent = intake.settled_spend(db, user(), tid)
     while True:
         attempt += 1
         gate_failed = False
-        o = agents.Opts(workdir, os.environ.get("FLOW_TOOLS", agents.READ_TOOLS), max(budget - spent, 0.01), int(os.environ.get("FLOW_TIMEOUT", "600")))
+        remaining = max(budget - spent, 0.01)
+        o = agents.Opts(workdir, os.environ.get("FLOW_TOOLS", agents.READ_TOOLS), remaining, int(os.environ.get("FLOW_TIMEOUT", "600")))
         res, cost, tokens = agents.call(chain, prompt, o, trace)
         if cost == 0 and tokens:
             who = res.backend or (chain[0].rstrip("!+") if chain else "")
             if who.startswith("agy:"):  # agy reports tokens, not dollars: estimate its spend so the budget below still binds
                 cost = estimator.estimate(who, tokens)
         spent += cost
+        with intake.transaction(ROOT) as db:  # settle this call exactly once: spent survives Redis expiry and resumes
+            intake.record_cost(db, user(), tid, f"{tid}:{int(time.time()*1000)}:{attempt}", res.backend or model, cost)
         for k, v in tokens.items():
             tok[k] = tok.get(k, 0) + v
         ok = res.ok
@@ -189,7 +291,8 @@ def _execute(tid, message):
             g = gate.run_gates(workdir)
             gate_out = json.dumps(g, ensure_ascii=False)
             gate_failed, ok = not g["ok"], g["ok"]
-        if ok or not gate_failed or attempt > retries or spent >= budget:
+        budget_hit = spent >= budget
+        if ok or not gate_failed or attempt > retries or budget_hit:
             break
         first_fail = first_fail or gate_out
         prompt = f"{message}\n\nYour previous attempt failed these automated checks. Fix them:\n{gate_out[:1500]}"
@@ -211,6 +314,14 @@ def _execute(tid, message):
         rec["api_events"] = len(trace)
     if not res.ok:
         rec["error"] = res.error
+    if budget_hit and not ok:  # SRS v3.0: the task stopped at a checkpoint because the pool is spent.
+        # F6: a SUCCESSFUL result keeps status=done even when the final settle crossed the cap —
+        # the overage is reported, but success is not rewritten into waiting_approve.
+        rec["status"] = "waiting_approve"
+        rec["error"] = (rec.get("error") or "") + f" [budget pool spent: ${spent:.4f} >= cap; raise it: flow-task budget {tid} --raise <USD> --reason \"why\"]"
+        rec["budget_usd"] = budget
+    elif budget_hit and ok and spent > budget:
+        rec["budget_overage_usd"] = round(spent - budget, 6)  # cap crossed only by the final settle: record, do not rewrite status
     if gated and gate_out:
         rec["gate_ok"] = not gate_failed
         if attempt > 1:  # a retry happened: keep the lesson so recall finds it next time
@@ -218,8 +329,13 @@ def _execute(tid, message):
             bridge.record_recipe(",".join(_failed(first_fail)), f"task '{message[:80]}': {outcome} {attempt} attempts; first failure {first_fail[:300]}")
     if ok:
         bridge.learn(tid, message, result)
-    hset(**{k: v for k, v in rec.items() if k not in ("event", "task_id")}, result=result, gate=gate_out[:1000], finished=now())
-    log(json.dumps({"ts": now(), **rec}, ensure_ascii=False))
+    _save_status(tid, **{k: v for k, v in rec.items() if k not in ("event", "task_id")}, result=result, gate=gate_out[:1000], finished=now())
+    log(json.dumps({"ts": now(), "user": user(), **rec}, ensure_ascii=False))
+    try:  # SRS v3.0: best-effort notification; a broken notifier never fails the task
+        from flow_engine import notify
+        notify.notify(rec["status"], tid, detail=rec.get("error", ""), cost_usd=rec.get("cost_usd"))
+    except Exception:
+        pass
     return ok, rec
 
 
@@ -261,18 +377,111 @@ def listener_running():
 _WARNED = set()
 
 
+def _receive(path, message, client):
+    """Assign one durable ID to this delivery, then claim it before execution."""
+    source = intake.source_id(path)
+    namespace = user()
+    with intake.transaction(ROOT) as db:
+        prior = db.execute("SELECT task_id, outcome FROM delivery WHERE namespace=? AND source=?",
+                           (namespace, source)).fetchone()
+        tid = prior[0] if prior else path.stem
+        row = db.execute("SELECT payload FROM task WHERE namespace=? AND id=?", (namespace, tid)).fetchone()
+        if prior and prior[1] != "queued":
+            return tid, source, prior[1]
+        if not row and tid.isdecimal() and db.execute("SELECT 1 FROM task WHERE id=?", (tid,)).fetchone():
+            return tid, source, "foreign"
+        if not row:
+            legacy = client.call("GET", f"{_ns('task')}{tid}") if tid.isdecimal() else None
+            payload = json.loads(legacy) if legacy else _payload(message)
+            if legacy:
+                payload["task_id"] = tid
+            intake.store(db, namespace, payload)
+        else:
+            payload = json.loads(row[0])
+        tid = payload["task_id"]
+        if not prior:
+            db.execute("INSERT INTO delivery VALUES (?, ?, ?, 'queued')", (namespace, source, tid))
+        db.execute("UPDATE task SET pending=0 WHERE namespace=? AND id=?", (namespace, tid))
+    _cache_task(client, payload)
+    with intake.transaction(ROOT) as db:
+        claimed = db.execute("UPDATE delivery SET outcome='running' WHERE namespace=? AND source=? AND outcome='queued'",
+                             (namespace, source)).rowcount
+    return tid, source, "claimed" if claimed else "busy"
+
+
+def _repo_lock(workdir):
+    """BR-5 (SRS v3.0): one OS lock per repo — tasks that touch the same repo run one at a time,
+    in queue order (the listener processes files in mtime order, so the queue serialises for free).
+    None when the lock is held: the task stays queued for the next poll. The lock file lives inside
+    the repo's .git/ dir (EVAL #4/M1): git status --porcelain never reports files under .git/, so the
+    lock cannot poison the plan dirty-check of the target repo."""
+    wd = Path(workdir)
+    if not (wd / ".git").exists():
+        return None  # not a git repo: no repo-level contention to serialise
+    return try_lock(wd / ".git" / "flow_repo.lock")
+
+
+def _task_workdir(message, tid=""):
+    """The repo a dropped task belongs to (EVAL #4/F1): the task payload's workdir (SQLite task
+    table, looked up by the file-stem tid), else FLOW_WORKDIR, else ROOT. Plain file-dropped text
+    carries no workdir, so it falls back — that is the documented behaviour."""
+    if tid:
+        try:
+            with intake.transaction(ROOT) as db:
+                row = db.execute("SELECT payload FROM task WHERE namespace=? AND id=?", (user(), str(tid))).fetchone()
+            if row:
+                wd = json.loads(row[0]).get("workdir")
+                if wd:
+                    return Path(wd)
+        except (sqlite3.Error, ValueError, OSError):
+            pass  # no row / unreadable payload: fall through to the env/ROOT defaults
+    wd = os.environ.get("FLOW_WORKDIR")
+    if wd:
+        return Path(wd)
+    try:
+        payload = json.loads(message)
+        if isinstance(payload, dict) and payload.get("workdir"):
+            return Path(payload["workdir"])
+    except (ValueError, TypeError):
+        pass
+    return Path(ROOT)
+
+
 def _process(path, redis_):
     stamp = time.strftime("%Y%m%d_%H%M%S")
     dest = INCOMING / "failed"
     message = _read_task(path)
     if message:
         tid = None
+        # BR-5: same-repo tasks serialise on one OS lock; the file stays queued while held.
+        wd = _task_workdir(message, path.stem)
+        rl = _repo_lock(wd)
+        if rl is None and (wd / ".git").exists():
+            return
         try:
-            tid = path.stem if path.stem.isdigit() and redis_.call("EXISTS", f"task:{path.stem}") else submit(message)
-            ok, rec = execute(tid, message)
-            dest = INCOMING / ("processed" if ok else "failed")
-            (LOGS / f"{path.stem}_{stamp}.log").write_text(json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
-            print(f"{'done' if ok else 'failed'} task {tid} ({rec['attempts']} attempt(s), ${rec['cost_usd']})", flush=True)
+            tid, source, outcome = _receive(path, message, redis_)
+            if outcome in ("foreign", "busy"):
+                return
+            if outcome == "claimed":
+                ok, rec = execute(tid, message)
+                outcome = "done" if ok else "failed"
+                with intake.transaction(ROOT) as db:
+                    db.execute("UPDATE delivery SET outcome=? WHERE namespace=? AND source=?",
+                               (outcome, user(), source))
+                LOGS.mkdir(parents=True, exist_ok=True)
+                (LOGS / f"{path.stem}_{stamp}.log").write_text(json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
+                print(f"{outcome} task {tid} ({rec['attempts']} attempt(s), ${rec['cost_usd']})", flush=True)
+            elif outcome == "running":
+                # A process died after claiming the file. Only trust a terminal worker record.
+                outcome = status(tid)["status"]
+                if outcome not in ("done", "failed"):
+                    reason = "listener interrupted: review task effects before retrying"
+                    _save_status(tid, status="failed", error=reason, finished=now())
+                    print(f"task {tid}: {reason}", flush=True)
+            dest = INCOMING / ("processed" if outcome == "done" else "failed")
+        except sqlite3.Error as e:
+            print(f"intake unavailable, {path.name} stays queued: {e}", flush=True)
+            return
         except (RedisError, OSError) as e:
             if tid is None:  # Redis was down before the task was tried: keep it queued for the next poll instead of parking it as failed
                 if path.name not in _WARNED:
@@ -294,15 +503,46 @@ def listen(poll=2.0):
     for d in (INCOMING / "processed", INCOMING / "failed", LOGS):
         d.mkdir(parents=True, exist_ok=True)
     print(f"listener watching {INCOMING}", flush=True)
-    from flow_engine import plan  # late import: plan needs engine
+    from flow_engine import backup, plan  # late import: plan needs engine
     r = redis()
+    done_since_snapshot = 0
     try:
         while True:
             # ponytail: tasks run one at a time; add a worker pool if queue depth matters
+            intake.publish(ROOT, INCOMING, user())
             plan.resume_stale()  # a plan runner that died mid-run is restarted here
+            plan.auto_revise_awaiting()  # SRS v3.0: 5 min without approval -> auto-draft, owner picks old or new
             for p in sorted(INCOMING.glob("*.txt"), key=lambda p: p.stat().st_mtime):
                 if time.time() - p.stat().st_mtime > 1:  # still being written otherwise
+                    before = _count_terminal()
                     _process(p, r)
+                    if _count_terminal() > before:
+                        done_since_snapshot += 1
+                        if backup.should_snapshot(done_since_snapshot):
+                            _try_snapshot(backup)
             time.sleep(poll)
     except KeyboardInterrupt:
         return 0
+
+
+def _count_terminal():
+    """Rows in task_status whose worker record says done/failed (the backup trigger counter)."""
+    try:
+        with intake.transaction(ROOT) as db:
+            return db.execute("SELECT COUNT(*) FROM task_status WHERE source='worker'").fetchone()[0]
+    except sqlite3.Error:
+        return 0
+
+
+def _try_snapshot(backup):
+    try:
+        snap = backup.snapshot()
+        if snap:
+            log(json.dumps({"ts": now(), "event": "backup", "snapshot": str(snap)}, ensure_ascii=False))
+            print(f"backup snapshot: {snap}", flush=True)
+            backup.prune()  # keep ~1 month of snapshots (owner decision 08/12)
+    except Exception as e:  # a backup failure must never stop the listener
+        log(json.dumps({"ts": now(), "event": "backup_failed", "error": str(e)[:200]}, ensure_ascii=False))
+        if "backup_unavailable" not in _WARNED:  # EVAL #4: a missing backup root is a config fact,
+            _WARNED.add("backup_unavailable")     # not a per-task error: warn once, then stay quiet
+            print(f"backup unavailable ({str(e)[:80]}): set FLOW_BACKUP_DIR or mount the second drive", flush=True)

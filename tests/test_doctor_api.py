@@ -52,6 +52,6 @@ def test_policy_api_rung_is_per_role(clean_env):
 
 
 def test_flow_backends_still_wins(clean_env):
-    clean_env.setenv("FLOW_BACKENDS", "agy:gpt-oss-120b-medium!")
+    clean_env.setenv("FLOW_BACKENDS", "agy:gemini-4-hydrogen-xhigh!")
     clean_env.setenv("FLOW_POLICY_API_GENERAL", API_RUNG)
-    assert agents.chain_from_env("claude:haiku", None, "general") == ["agy:gpt-oss-120b-medium!"]
+    assert agents.chain_from_env("claude:haiku", None, "general") == ["agy:gemini-4-hydrogen-xhigh!"]

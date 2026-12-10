@@ -73,7 +73,7 @@ Pass your model id when drafting (`--model`, or the MCP `model` argument, or env
 
 | Parent model | Sub-agent chain |
 | --- | --- |
-| `gpt-oss-120b-medium` (GPT-OSS 120B) | `agy:<same id>` **pinned**: up to `FLOW_PIN_RETRIES` (10) persistent retries with backoff, the same agy conversation is resumed (`--conversation`), and **never another model**. A permanent error (expired key, bad model id, broken sandbox) fails loudly instead of switching. |
+| `gpt-oss-120b-medium` (GPT-OSS 120B) | `agy:<same id>` **pinned**: up to `FLOW_PIN_RETRIES` (10) persistent retries with backoff, each retry starts a fresh conversation with the original task, and **never another model**. A permanent error (expired key, bad model id, broken sandbox) fails loudly instead of switching. |
 | `gemini-3.8-flash-*` | GPT-OSS 120B first (persistent retries), and only if it truly cannot be called: the parent's own Flash model, then `gemini-3.8-flash-low` |
 | anything else / none | `FLOW_BACKENDS` (default `claude:haiku`) |
 

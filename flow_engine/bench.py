@@ -93,12 +93,12 @@ def latest_run():
 
 
 def chain():
-    return [b.strip() for b in os.environ.get('FLOW_BENCH_BACKENDS', 'claude:haiku').split(',') if b.strip()]
+    return [b.strip() for b in agents.backend_setting('FLOW_BENCH_BACKENDS', 'default').split(',') if b.strip()]
 
 
 def _require_sandbox():
-    if sandbox.available() != 'bwrap' and os.environ.get('FLOW_BENCH_UNSANDBOXED') != '1':
-        raise BenchError('bench run needs the bwrap sandbox (bubblewrap); set FLOW_BENCH_UNSANDBOXED=1 to run without it')
+    if sandbox.backend_name() is None and os.environ.get('FLOW_BENCH_UNSANDBOXED') != '1':
+        raise BenchError('bench run needs a usable sandbox (bwrap or kiri); set FLOW_BENCH_UNSANDBOXED=1 to run without it')
 
 
 def run_task(task_dir, n):
@@ -117,7 +117,7 @@ def run_task(task_dir, n):
         latency_ms = int((time.monotonic() - t0) * 1000)
         _relative_events(events, repo)
         accept_path = str((task_dir / 'accept.sh').resolve())
-        argv = sandbox.wrap(['bash', accept_path], str(repo), claude=False) if sandbox.available() == 'bwrap' and os.environ.get('FLOW_GATE_SANDBOX') != '0' else ['bash', accept_path]
+        argv = sandbox.wrap(['bash', accept_path], str(repo), claude=False) if sandbox.available() is not None and os.environ.get('FLOW_GATE_SANDBOX') != '0' else ['bash', accept_path]
         env = {'PATH': os.environ.get('PATH', ''), 'HOME': tmp, 'LANG': 'C.UTF-8'}
         try:
             p = subprocess.run(argv, cwd=str(repo), capture_output=True, text=True, timeout=300, env=env)
@@ -318,6 +318,13 @@ def _rewards(n):
     return {name: int(item.get('reward', 0)) for name, item in data['tasks'].items()}
 
 
+def _denied_at(trace_path, turn=None):
+    """Denied tool events. turn=None counts the whole task; a turn number counts only that turn
+    (bench-todo: the analyze label used to mix a per-turn turn number with a whole-task denied count)."""
+    return sum(1 for item in _tool_events(trace_path)
+               if item.get('denied') is True and (turn is None or item.get('turn', item.get('step', 0)) == turn))
+
+
 def _check_manifest(manifest, n):
     bad = BenchError(f'bad manifest for run {n}')
     if not isinstance(manifest, dict):
@@ -362,14 +369,14 @@ def cmd_compare(rest):
     if n is None:
         raise BenchError('no run yet: flow-task bench run')
     _warn_incomplete(n)
-    cur_tasks = _load_results(n)['tasks']
-    cur = _rewards(n)
+    cur_parsed = _load_results(n)          # bench-todo: read each results.json once, not twice
     if n - 1 < 1 or not _is_complete(RUNS / str(n - 1) / 'results.json'):
         print('no previous run to compare with (run N is the first)')
         print('NEXT: flow-task bench analyze')
         return 0
-    prev_tasks = _load_results(n - 1)['tasks']
-    prev = _rewards(n - 1)
+    cur_tasks, cur = cur_parsed['tasks'], {name: int(item.get('reward', 0)) for name, item in cur_parsed['tasks'].items()}
+    prev_parsed = _load_results(n - 1)
+    prev_tasks, prev = prev_parsed['tasks'], {name: int(item.get('reward', 0)) for name, item in prev_parsed['tasks'].items()}
     flips = []
     for name in sorted(set(prev) | set(cur)):
         a = prev.get(name, 0)
@@ -397,12 +404,14 @@ def cmd_compare(rest):
     risk = set(manifest.get('risk', [])) if manifest is not None else set()
     expected = [name for name in regression_names if name in risk]
     unexpected = [name for name in regression_names if name not in risk]
-    if manifest is not None and regressions:
+    if regressions:
         print(f'regressions: {len(expected)} expected (in --risk), {len(unexpected)} unexpected')
         if expected:
             print(f'  expected: {", ".join(expected)}')
         if unexpected:
             print(f'  unexpected: {", ".join(unexpected)}')
+    if manifest is None and unexpected:
+        print('no manifest for run N: every regression is counted unexpected — record one with flow-task bench change --risk to judge them')
     predicted_flip = None
     reason = ''
     restore = False
@@ -467,29 +476,44 @@ def _denied(trace_path):
     return sum(1 for item in _tool_events(trace_path) if item.get('denied') is True)
 
 
+def component_files():
+    """Every file path listed in COMPONENTS (all classes together, sorted, no duplicates)."""
+    return sorted({f for files in COMPONENTS.values() for f in files})
+
+
 def _failing_step_class(trace_path):
     lines = _tool_events(trace_path)
     if not lines:
-        return 0, 'unclassified'
+        return 0, 'unclassified', 0
     def turn_of(item):
         return item.get('turn', item.get('step', 0))
 
     turn = turn_of(lines[-1])
     last = [line for line in lines if turn_of(line) == turn]
-    if any(line.get('denied') is True for line in last):
-        return turn, 'backends'
+    turn_denied = sum(1 for line in last if line.get('denied') is True)
+    if turn_denied:
+        return turn, 'backends', turn_denied
     touched = [line.get('file', '') for line in last if line.get('file')]
     cls = next((c for c in (class_of(f) for f in touched) if c is not None), 'unclassified')
-    return turn, cls
+    return turn, cls, turn_denied
 
 
 def cmd_analyze(rest):
+    as_json = '--json' in rest
     n = latest_run()
     if n is None:
         raise BenchError('no run yet: flow-task bench run')
     _warn_incomplete(n)
     results = _load_results(n)
     failing = sorted(name for name, item in results['tasks'].items() if int(item.get('reward', 0)) == 0)
+    if as_json:
+        payload = {'run': n, 'failing': {}}
+        for task in failing:
+            turn, cls, _denied = _failing_step_class(RUNS / str(n) / 'trace' / f'{task}.jsonl')
+            payload['failing'][task] = {'class': cls, 'turn': turn}
+        print(json.dumps(payload, ensure_ascii=False))
+        print('NEXT: flow-task bench run')
+        return 0
     if not failing:
         print(f'no failing tasks in run {n}: the bench is saturated, add a task that fails under harness/bench/')
         print('NEXT: flow-task bench run')
@@ -497,9 +521,8 @@ def cmd_analyze(rest):
     groups = {}
     for task in failing:
         trace_path = RUNS / str(n) / 'trace' / f'{task}.jsonl'
-        turn, cls = _failing_step_class(trace_path)
-        denied = _denied(trace_path)
-        label = f'[turn {turn}, {denied} denied]' if denied else f'[turn {turn}]'
+        turn, cls, turn_denied = _failing_step_class(trace_path)
+        label = f'[turn {turn}, {turn_denied} denied]' if turn_denied else f'[turn {turn}]'
         groups.setdefault(cls, []).append((task, label))
     order = sorted(groups, key=lambda c: (-len(groups[c]), c))
     for cls in order:
