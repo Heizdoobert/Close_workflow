@@ -1017,11 +1017,78 @@ def decide_rescue(ctx, sid, ev, rescues_used):
     return True
 
 
+_REPO_LOCKS = {}
+_REPO_LOCKS_GUARD = threading.Lock()
+
+
+class _RepoGitLock:
+    """A repo-scoped lock that also holds across processes.
+
+    git takes repo-level locks itself, but every plan runner is a separate process (`run` spawns
+    `python -m flow_engine run <pid>`), so the per-Context `Ctx.glock` cannot keep two runners apart:
+    two concurrent `git worktree add` in one repo race on `.git/worktrees/<name>/locked` and one plan
+    dies with "could not open ... for writing". The file lock lives in .git, so no untracked file
+    shows up in the worktree.
+    """
+
+    def __init__(self, repo):
+        g = Path(repo) / ".git"
+        self.path = (g / "flow-git-mutex") if g.is_dir() else (
+            Path(tempfile.gettempdir()) / f"flow-git-{hashlib.sha1(str(Path(repo)).encode()).hexdigest()[:16]}")
+        self.tlock = threading.Lock()  # threads of this process as well: flock is per open file description
+        self.fh = None
+
+    def __enter__(self):
+        self.tlock.acquire()
+        try:
+            self.fh = open(self.path, "a+")
+            if os.name == "nt":
+                import msvcrt
+                self.fh.seek(0)
+                msvcrt.locking(self.fh.fileno(), msvcrt.LK_LOCK, 1)  # LK_LOCK blocks
+            else:
+                import fcntl
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX)
+        except BaseException:
+            if self.fh:
+                self.fh.close()
+                self.fh = None
+            self.tlock.release()
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            if self.fh:
+                if os.name == "nt":
+                    import msvcrt
+                    self.fh.seek(0)
+                    msvcrt.locking(self.fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+                self.fh.close()
+                self.fh = None
+        finally:
+            self.tlock.release()
+        return False
+
+
+def _git_repo_lock(repo):
+    """The one lock object for a repo, shared by every thread of this process."""
+    key = str(Path(repo).resolve())
+    with _REPO_LOCKS_GUARD:
+        lk = _REPO_LOCKS.get(key)
+        if lk is None:
+            lk = _REPO_LOCKS[key] = _RepoGitLock(key)
+        return lk
+
+
 def do_step(ctx, step, rescues_used=0):
     sid = step["id"]
     wt, br = ctx.d / "wt" / sid, f"flowstep/{ctx.pid}/{sid}"  # not under flow/<pid>/: git refuses a ref that is also a directory
     ev = ctx.state["steps"][sid]
-    with ctx.glock:  # git worktree add takes repo-level locks
+    with ctx.glock, _git_repo_lock(ctx.repo):  # git worktree add takes repo-level locks
         base_sha = git(ctx.plan_wt, "rev-parse", "HEAD").stdout.strip()
         _cleanup(ctx, sid)
         git(ctx.repo, "worktree", "add", "-q", "-b", br, str(wt), base_sha)
@@ -1207,11 +1274,12 @@ def run(pid):
             start = patch["commit"]
         ctx.plan_wt.parent.mkdir(exist_ok=True)
         if not ctx.plan_wt.exists():
-            git(ctx.repo, "worktree", "prune", check=False)
-            if git(ctx.repo, "rev-parse", "--verify", "-q", f"refs/heads/{ctx.branch}", check=False).returncode == 0:
-                git(ctx.repo, "worktree", "add", "-q", str(ctx.plan_wt), ctx.branch)  # `clean` keeps flow/<pid>: a retry continues on it
-            else:
-                git(ctx.repo, "worktree", "add", "-q", "-b", ctx.branch, str(ctx.plan_wt), start)
+            with ctx.glock, _git_repo_lock(ctx.repo):  # two runners on one repo must not add a worktree at the same time
+                git(ctx.repo, "worktree", "prune", check=False)
+                if git(ctx.repo, "rev-parse", "--verify", "-q", f"refs/heads/{ctx.branch}", check=False).returncode == 0:
+                    git(ctx.repo, "worktree", "add", "-q", str(ctx.plan_wt), ctx.branch)  # `clean` keeps flow/<pid>: a retry continues on it
+                else:
+                    git(ctx.repo, "worktree", "add", "-q", "-b", ctx.branch, str(ctx.plan_wt), start)
         if patch:
             if git(ctx.plan_wt, "rev-parse", "HEAD").stdout.strip() != start or git(ctx.plan_wt, "status", "--porcelain").stdout:
                 raise PlanError("candidate worktree differs from approved patch")
@@ -1416,13 +1484,13 @@ def _accept_at(ctx, step, sha):
         return {"cmd": step["acceptance"], "ok": False, "rc": None, "tail": "no commit to check"}
     tmp = ctx.d / "claims-wt" / step["id"]
     tmp.parent.mkdir(parents=True, exist_ok=True)
-    with ctx.glock:
+    with ctx.glock, _git_repo_lock(ctx.repo):
         git(ctx.repo, "worktree", "remove", "--force", str(tmp), check=False)
         git(ctx.repo, "worktree", "add", "-q", "--detach", str(tmp), sha)
     try:
         return accept(step, str(tmp))
     finally:
-        with ctx.glock:
+        with ctx.glock, _git_repo_lock(ctx.repo):
             git(ctx.repo, "worktree", "remove", "--force", str(tmp), check=False)
         shutil.rmtree(tmp, ignore_errors=True)
 

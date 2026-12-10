@@ -72,6 +72,7 @@ def test_unknown_model_uses_the_fallback_rate():
     assert estimated == pytest.approx((1000 * 5.0 + 500 * 25.0) / 1_000_000)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: fake agy launcher is a shell script")
 def test_over_budget_agy_call_fails_without_retry_or_fallback(fake_agy, monkeypatch):
     set_tokens(monkeypatch, 2_000_000, 0)  # 0.30 USD estimated on the 0.15 input rate, over a 0.10 budget
     trace = []
@@ -85,6 +86,7 @@ def test_over_budget_agy_call_fails_without_retry_or_fallback(fake_agy, monkeypa
     assert spent == pytest.approx(res.cost) and spent > 0.10  # the overspend is booked, not hidden
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: fake agy launcher is a shell script")
 def test_gemini_4_hydrogen_call_obeys_its_budget(fake_agy, monkeypatch):
     monkeypatch.delenv("FLOW_PRICE_GEMINI_4_HYDROGEN", raising=False)
     set_tokens(monkeypatch, 1_000_000, 1_000_000)  # 0.10 + 0.40 = 0.50 USD at the hydrogen rates

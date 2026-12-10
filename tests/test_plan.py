@@ -331,6 +331,25 @@ def test_plan_targets_the_callers_repo_and_keeps_it_when_approved_elsewhere(env,
     assert sh(env.repo, "git", "show", f"flow/{pid}:a.py") == "1"
 
 
+def test_git_repo_lock_serialises_separate_processes(tmp_path):
+    """Every plan runner is its own process (plan.run spawns `python -m flow_engine run <pid>`), so a
+    threading.Lock cannot keep two `git worktree add` calls apart: the lock must hold across processes."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    sh(repo, "git", "init", "-q")
+    code = ("import sys, time\n"
+            "from flow_engine import plan\n"
+            "with plan._git_repo_lock(sys.argv[1]):\n"
+            "    print(time.time(), flush=True)\n"
+            "    time.sleep(0.6)\n")
+    ps = [subprocess.Popen([sys.executable, "-c", code, str(repo)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+          for _ in range(2)]
+    outs = [p.communicate() for p in ps]
+    assert all(p.returncode == 0 for p in ps), outs
+    stamps = sorted(float(o[0].split()[0]) for o in outs)
+    assert stamps[1] - stamps[0] >= 0.4, stamps  # the second process waited for the first to release
+
+
 def test_four_plans_at_once_on_one_repo_do_not_collide(env):
     steps = [step("a", files=["a.py"], acc="test -f a.py"), step("b", files=["b.py"], acc="test -f b.py"), step("c", deps=["a"], files=["c.py"], acc="test -f c.py")]
     env.script(steps, {s["id"]: {"files": {s["files"][0]: "x\n"}, "sleep": 1.5} for s in steps})

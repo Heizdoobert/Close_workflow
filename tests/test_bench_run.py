@@ -48,6 +48,7 @@ def test_run_writes_results_and_trace(bench_dir, capsys):
     assert capsys.readouterr().out.splitlines()[-1] == 'NEXT: flow-task bench compare'
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: runs accept.sh via bash")
 def test_run_records_latency_and_claim_verification(bench_dir):
     assert bench.cmd_run([]) == 0
     res = json.loads((bench_dir / 'harness' / 'runs' / '1' / 'results.json').read_text(encoding='utf-8'))

@@ -126,6 +126,10 @@ def test_run_claude_wraps_command_when_bwrap_available(fakes, monkeypatch):
 
 
 def test_no_sandbox_logs_one_warning_and_fake_claude_still_runs(fakes, log_file, monkeypatch):
+    # Patch both seams: wrap() asks available(), warn_no_sandbox() logs doctor(), which reads the cached
+    # status(). Patching only one left the test host-dependent: on a runner where bwrap really works the
+    # call stayed wrapped and the warning said "sandbox bwrap is available".
+    monkeypatch.setattr(sandbox, "status", lambda: sandbox.SandboxStatus(None, "missing-binary"))
     monkeypatch.setattr(sandbox, "available", lambda: None)
     wt = fakes / "wt"
     wt.mkdir()
