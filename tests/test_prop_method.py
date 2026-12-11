@@ -151,7 +151,6 @@ def test_unknown_review_severity_becomes_high(sev):
     assert res["review"][0]["severity"] == want
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="BUG: flow_engine/method.py:172 file cut to 250 chars after the diff check, so a 251-300 char changed file is kept under a name not in the diff")
 def test_review_file_name_longer_than_250_chars_is_kept_under_its_real_name():
     """Kills: the file field cut shorter than the 300-char diff-membership check."""
     name = "d" * 260 + ".py"
@@ -159,7 +158,6 @@ def test_review_file_name_longer_than_250_chars_is_kept_under_its_real_name():
     assert len(res["review"]) == 1 and all(r["file"] in [name] for r in res["review"])
 
 
-@pytest.mark.xfail(strict=True, raises=TypeError, reason="BUG: flow_engine/method.py:178 edge_cases that is not a list (a number) raises TypeError instead of being ignored")
 def test_review_non_list_edge_cases_does_not_raise():
     """Kills: the isinstance guard on edge_cases removed."""
     res = method.parse_review({"review": [], "edge_cases": 5}, ["a.py"])
@@ -211,7 +209,6 @@ def test_answer_that_is_not_the_findings_schema_is_not_run(name, obj):
     assert res["status"] == "not_run" and "findings" not in res and res.get("error")
 
 
-@pytest.mark.xfail(strict=True, raises=TypeError, reason="BUG: flow_engine/method.py:276 rollback_triggers that is not a list (a number) raises TypeError instead of being ignored")
 def test_persona_non_list_rollback_triggers_does_not_raise():
     """Kills: the isinstance guard on rollback_triggers removed."""
     res = method.parse_persona("code-reviewer", {"findings": [], "rollback_triggers": 5}, ["a.py"])
@@ -266,7 +263,6 @@ def test_scout_drops_facts_that_escape_the_worktree():
         assert [f["file"] for f in res["facts"]] == ["src/a.py"] and res["dropped"] == 3
 
 
-@pytest.mark.xfail(strict=True, raises=ValueError, reason="BUG: flow_engine/method.py:140 str.isdigit() accepts a superscript digit, int() then raises ValueError")
 def test_scout_superscript_digit_line_does_not_raise():
     """Kills: the line parse changed to a check that accepts only ASCII digits (the fix) being reverted, or any non-digit line string reaching int()."""
     with tempfile.TemporaryDirectory() as td:

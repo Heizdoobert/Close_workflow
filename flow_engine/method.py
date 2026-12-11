@@ -61,6 +61,11 @@ def clean(a: Any) -> dict[str, Any]:
             "blast_radius": {"affected": [_s(x, 200) for x in b["affected"]][:12], "risks": _s(b.get("risks"), 500)}}
 
 
+def _as_list(x: Any) -> list[Any]:
+    """An optional list field: anything else (a number, a string) is ignored, never iterated."""
+    return x if isinstance(x, list) else []
+
+
 def _cut(text: str, n: int) -> str:
     return text.encode()[:n].decode(errors="ignore")
 
@@ -137,7 +142,8 @@ def parse_scout(obj: Any, wt: str) -> dict[str, Any]:
             cache[f] = path.read_text(errors="ignore").splitlines()
         hits = [n for n, line in enumerate(cache[f], 1) if quote in line]
         if hits:
-            want = int(i["line"]) if str(i.get("line", "")).isdigit() else 0
+            line_hint = str(i.get("line", ""))
+            want = int(line_hint) if line_hint.isascii() and line_hint.isdigit() and len(line_hint) < 19 else 0  # isdigit accepts '²', int() does not
             facts.append({"file": f, "line": min(hits, key=lambda n: abs(n - want)), "quote": quote, "note": _s(i.get("note"), 200)})
     return {"status": "ok", "facts": facts[:40], "dropped": len(raw) - len(facts)}
 
@@ -169,13 +175,13 @@ def parse_review(obj: Any, changed: Iterable[str]) -> dict[str, Any]:
 
     def keep(items: Any, fields: tuple[str, ...]) -> tuple[list[dict[str, str]], int]:
         ok = [i for i in (items if isinstance(items, list) else []) if isinstance(i, dict)]
-        good = [{f: _s(i.get(f), 250) for f in fields} for i in ok if _s(i.get("file"), 300) in changed][:10]
+        good = [{f: _s(i.get(f), 300 if f == "file" else 250) for f in fields} for i in ok if _s(i.get("file"), 300) in changed][:10]
         return good, len(ok) - len([i for i in ok if _s(i.get("file"), 300) in changed])
     rev, d1 = keep(obj.get("review"), ("file", "line", "severity", "problem", "fix"))
     sim, d2 = keep(obj.get("simplify"), ("file", "what"))
     for r in rev:
         r["severity"] = r["severity"].lower() if r["severity"].lower() in ("high", "medium", "low") else "high"
-    return {"status": "ok", "review": rev, "simplify": sim, "edge_cases": [_s(x, 150) for x in (obj.get("edge_cases") or []) if isinstance(x, str)][:8], "dropped": d1 + d2}
+    return {"status": "ok", "review": rev, "simplify": sim, "edge_cases": [_s(x, 150) for x in _as_list(obj.get("edge_cases")) if isinstance(x, str)][:8], "dropped": d1 + d2}
 
 
 def _ship_row(sh: Any) -> tuple[str, str]:
@@ -273,7 +279,7 @@ def parse_persona(name: str, obj: Any, changed: Iterable[str]) -> dict[str, Any]
         sev = _s(i.get("severity"), 20).lower()
         out.append({"file": _s(i.get("file"), 300).removeprefix("./"), "line": _s(i.get("line"), 10), "severity": sev if sev in SEV else "critical", "problem": _s(i.get("problem"), 250), "fix": _s(i.get("fix"), 250)})
     out.sort(key=lambda f: SEV.index(f["severity"]))
-    trig = [_s(x, 150) for x in (obj.get("rollback_triggers") or []) if isinstance(x, str)][:5] if name == "code-reviewer" else []
+    trig = [_s(x, 150) for x in _as_list(obj.get("rollback_triggers")) if isinstance(x, str)][:5] if name == "code-reviewer" else []
     return {"status": "ok", "findings": out[:12], "dropped": len(items) - len(mine), "rollback_triggers": trig}
 
 
