@@ -190,11 +190,6 @@ def test_torn_last_line_is_dropped_by_read(plans_root):
     assert [r["n"] for r in journal.read(pid, sid)] == [1, 2]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="BUG: flow_engine/journal.py:45-50 append() after a torn line glues the new record onto the fragment; read() drops both",
-)
 def test_record_appended_after_a_torn_line_is_kept(plans_root):
     pid, sid = "p-torn2", "s1"
     journal.append(pid, sid, {"n": 1, "status": "passed"})

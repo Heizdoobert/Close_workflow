@@ -45,8 +45,15 @@ def _clean(v):
 def append(pid, sid, entry):
     p = _path(pid, sid)
     p.parent.mkdir(parents=True, exist_ok=True)
-    with open(p, "a", encoding="utf-8") as f:
-        f.write(json.dumps(_clean(entry), ensure_ascii=False) + "\n")
+    line = json.dumps(_clean(entry), ensure_ascii=False) + "\n"
+    # "a+b" is O_APPEND: every write lands at EOF. A crash can leave a torn last line with no "\n";
+    # end it first so the new record is not glued onto the fragment (read() drops the fragment).
+    with open(p, "a+b") as f:
+        if f.seek(0, os.SEEK_END):
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                f.write(b"\n")
+        f.write(line.encode("utf-8"))
 
 
 def read(pid, sid):
