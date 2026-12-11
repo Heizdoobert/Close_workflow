@@ -16,6 +16,8 @@ import time
 from contextlib import closing
 from pathlib import Path
 
+_engine_root = None
+
 
 def backup_root():
     """Where snapshots live: FLOW_BACKUP_DIR, else /mnt/second_drive/storage."""
@@ -71,9 +73,18 @@ def snapshot(root=None, keep_files=("intake.sqlite3", "queue.sqlite3")):
     return snap
 
 
+def set_engine_root(fn):
+    """The caller (engine) hands in the engine root, so monkeypatching engine.ROOT still works
+    while this module stays engine-free (audit C3: cut the backup->engine import cycle)."""
+    global _engine_root
+    _engine_root = fn
+
+
 def engine_root():
-    from flow_engine import engine
-    return engine.ROOT
+    if _engine_root is not None:
+        return _engine_root()
+    # standalone fallback (no engine import): the same expression as engine.ROOT
+    return Path(os.environ.get("FLOW_HOME") or Path(__file__).resolve().parent.parent)
 
 
 def should_snapshot(tasks_done=0, every=10):

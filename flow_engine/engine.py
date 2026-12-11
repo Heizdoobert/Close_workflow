@@ -10,7 +10,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from flow_engine import agents, bridge, gate, intake
+from flow_engine import agents, backup, bridge, gate, intake, notify
 from flow_engine.cost import CostEstimator
 from flow_engine.resp import Redis, RedisError
 
@@ -18,6 +18,10 @@ ROOT = Path(os.environ.get("FLOW_HOME") or Path(__file__).resolve().parent.paren
 INCOMING, LOGS = ROOT / "incoming_tasks", ROOT / "logs"
 LOG = LOGS / "flow_engine.log"
 TTL = 30 * 24 * 3600  # task:<id> lives 30 days
+
+# Audit C3: backup reads the engine root through this seam (a call-time read of the engine.ROOT
+# global, so monkeypatching engine.ROOT still works) instead of importing engine itself.
+backup.set_engine_root(lambda: ROOT)
 
 
 def user():
@@ -107,6 +111,11 @@ def log(line):
     LOGS.mkdir(parents=True, exist_ok=True)
     with open(LOG, "a", encoding="utf-8") as f:
         f.write(line + "\n")
+
+
+# Audit C3: notify writes its outcome line through this seam (reads the engine.LOG/LOGS globals
+# at call time, so monkeypatching them still redirects notify's writes) instead of importing engine.
+notify.set_log_sink(log)
 
 
 def _payload(message, parent_model=None, workdir=None):
@@ -332,7 +341,6 @@ def _execute(tid, message):
     _save_status(tid, **{k: v for k, v in rec.items() if k not in ("event", "task_id")}, result=result, gate=gate_out[:1000], finished=now())
     log(json.dumps({"ts": now(), "user": user(), **rec}, ensure_ascii=False))
     try:  # SRS v3.0: best-effort notification; a broken notifier never fails the task
-        from flow_engine import notify
         notify.notify(rec["status"], tid, detail=rec.get("error", ""), cost_usd=rec.get("cost_usd"))
     except Exception:
         pass
@@ -503,7 +511,7 @@ def listen(poll=2.0):
     for d in (INCOMING / "processed", INCOMING / "failed", LOGS):
         d.mkdir(parents=True, exist_ok=True)
     print(f"listener watching {INCOMING}", flush=True)
-    from flow_engine import backup, plan  # late import: plan needs engine
+    from flow_engine import plan  # late import: plan needs engine
     r = redis()
     done_since_snapshot = 0
     try:
