@@ -13,6 +13,7 @@ fallback rate, deliberately high so an unknown model cannot overspend silently.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from collections.abc import Iterable, Iterator, Mapping
@@ -49,10 +50,18 @@ def _rate_tuple(value: object, what: str = "price") -> tuple[float, float]:
     except TypeError:
         raise ValueError(f"{what} needs (input, output) USD per million tokens, got {value!r}")
     if len(parts) == 2:
-        return (parts[0], parts[1])
+        return _finite_rate(what, (parts[0], parts[1]), value)
     if len(parts) == 4:  # apiprice form (input, cache_read, cache_create, output): cache is billed at the input rate here
-        return (parts[0], parts[3])
+        return _finite_rate(what, (parts[0], parts[3]), value)
     raise ValueError(f"{what} needs 2 (input,output) or 4 (input,cache_read,cache_create,output) numbers, got {value!r}")
+
+
+def _finite_rate(what: str, rate: Iterable[object], raw: object) -> tuple[float, float]:
+    """A price must be a finite number >= 0: nan/inf/negative would make the USD stop checks never fire."""
+    nums = tuple(float(x) for x in rate)  # type: ignore[arg-type]
+    if not all(math.isfinite(n) and n >= 0 for n in nums):
+        raise ValueError(f"{what} needs finite prices >= 0, got {raw!r}")
+    return (nums[0], nums[1])
 
 
 def _parse_price_env(name: str, raw: str) -> tuple[float, float]:
@@ -63,6 +72,7 @@ def _parse_price_env(name: str, raw: str) -> tuple[float, float]:
         nums = tuple(float(p) for p in parts)
     except ValueError as e:
         raise ValueError(f"{name} needs numeric prices, got {raw!r}") from e
+    _finite_rate(name, nums, raw)  # every part, the cache rates too: a nan there is still a malformed config
     return (nums[0], nums[1]) if len(nums) == 2 else (nums[0], nums[3])
 
 

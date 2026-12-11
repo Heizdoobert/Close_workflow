@@ -100,11 +100,6 @@ def test_malformed_price_never_costs_zero_through_estimator(raw):
     assert value != 0.0
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="BUG: flow_engine/cost.py:58-66 _parse_price_env accepts nan/inf/negative prices, so cost can be NaN, inf or negative",
-)
 @PROP
 @given(
     parts=st.lists(
@@ -119,18 +114,15 @@ def test_accepted_price_gives_finite_nonnegative_cost(parts):
     est = cost.CostEstimator(
         cost.PricingTable(prices={}, environ={"FLOW_PRICE_M": raw})
     )
-    try:
-        value = est.estimate("m", {"input_tokens": 1000, "output_tokens": 1000})
-    except ValueError:
+    bad = any(not math.isfinite(float(p)) or float(p) < 0 for p in parts)
+    if bad:
+        with pytest.raises(ValueError):
+            est.estimate("m", {"input_tokens": 1000, "output_tokens": 1000})
         return
+    value = est.estimate("m", {"input_tokens": 1000, "output_tokens": 1000})
     assert math.isfinite(value) and value >= 0, f"raw={raw!r} cost={value!r}"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="BUG: flow_engine/apiprice.py:45-47 price_for accepts nan/inf/negative prices, so cost_of can be NaN or negative",
-)
 @PROP
 @given(
     parts=st.lists(
@@ -139,8 +131,13 @@ def test_accepted_price_gives_finite_nonnegative_cost(parts):
 )
 def test_apiprice_accepted_price_gives_finite_nonnegative_cost(parts):
     """Kills: the same validator gap on the API-mode path (apiprice.cost_of)."""
+    bad = any(not math.isfinite(float(p)) or float(p) < 0 for p in parts)
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("FLOW_PRICE_M", ",".join(parts))
+        if bad:
+            with pytest.raises(ValueError):
+                apiprice.cost_of("m", {"input_tokens": 1000, "output_tokens": 1000})
+            return
         value = apiprice.cost_of("m", {"input_tokens": 1000, "output_tokens": 1000})
     assert value is not None and math.isfinite(value) and value >= 0, (
         f"parts={parts!r} cost={value!r}"
