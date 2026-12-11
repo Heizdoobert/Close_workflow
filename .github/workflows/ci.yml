@@ -55,7 +55,7 @@ jobs:
         shell: bash
         # Audit R1: batch 1 adds the leaf modules with a clean transitive closure.
         # auditlog/cleanup/triage join once engine.py is strict-clean.
-        run: mypy flow_engine/secrets.py flow_engine/claims.py flow_engine/cost.py flow_engine/apiprice.py flow_engine/result.py flow_engine/apilog.py flow_engine/resp.py flow_engine/notify.py flow_engine/method.py
+        run: mypy flow_engine/secrets.py flow_engine/claims.py flow_engine/cost.py flow_engine/apiprice.py flow_engine/result.py flow_engine/apilog.py flow_engine/resp.py flow_engine/notify.py flow_engine/method.py flow_engine/plantokens.py flow_engine/planprompts.py
 
   secrets:
     runs-on: ubuntu-latest

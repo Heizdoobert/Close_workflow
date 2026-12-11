@@ -45,6 +45,37 @@ from flow_engine.planbase import (  # re-exported: plan.PlanError / plan.extract
     repo,
 )
 
+# Audit R2: cohesive clusters moved to leaf modules; re-exported here so every plan.X name
+# keeps resolving exactly as before (public surface unchanged).
+from flow_engine.plangit import (  # noqa: F401  (re-export: WIN_RESERVED/WIN_BAD_CHARS/_REPO_LOCKS/_REPO_LOCKS_GUARD/_RepoGitLock have no in-plan use after the move)
+    _REPO_LOCKS,
+    _REPO_LOCKS_GUARD,
+    IDENT,
+    JUNK,
+    WIN_BAD_CHARS,
+    WIN_RESERVED,
+    _atomic,
+    _git_repo_lock,
+    _RepoGitLock,
+    escaping_paths,
+    git,
+    unsafe_path_reason,
+)
+from flow_engine.planprompts import (
+    EARLIER,
+    PLAN_PROMPT,
+    REFLECT,
+    SAME_TWICE,
+    STEP_PROMPT,
+)
+from flow_engine.plantokens import (  # noqa: F401  (re-export: BILLED_TOKENS/_token_budget/billable have no in-plan use after the move)
+    BILLED_TOKENS,
+    TOKEN_SPENT,
+    _token_budget,
+    _token_summary,
+    billable,
+)
+
 # SECRET_PATTERNS and redact live in secrets.py; they stay importable from here
 from flow_engine.secrets import (  # noqa: F401  (SECRET_PATTERNS re-exported: callers import it from here)
     SECRET_PATTERNS,
@@ -55,34 +86,9 @@ from flow_engine.secrets import (  # noqa: F401  (SECRET_PATTERNS re-exported: c
 )
 
 ID = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
-IDENT = ["-c", "user.name=flow-engine", "-c", "user.email=flow@localhost"]
-JUNK = [":(glob)**/__pycache__/**", ":(glob)**/*.pyc", ":(glob).pytest_cache/**"]  # build junk a repo without a .gitignore would otherwise commit
-WIN_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
-WIN_BAD_CHARS = re.compile(r'[<>:"|?*]')
 ACCEPT_TAIL_BYTES = 64 * 1024  # per stream; only the last part is kept for the report and the retry prompt
 
 
-PLAN_PROMPT = """You are the planning agent of an automated engineering system. Explore the repository read-only, then reply with ONLY one JSON object, no prose, no code fences:
-{{{shape},"steps":[{{"id":"s1","title":"short imperative","reason":"why this step is needed for the goal","deps":[],"files":["relative/paths/this/step/creates/or/edits"],"acceptance":"ONE shell command that exits 0 only if this step is really done (e.g. python3 -m pytest -q tests/test_x.py; always `python3 -m pytest`, never a bare `pytest`), run from the repo root","prompt":"self-contained instructions for the engineer doing this step"}}]}}
-Rules: at most {max} steps. Steps that do not depend on each other run in parallel in separate git worktrees, so give them disjoint files. "deps" lists step ids that must finish first. The acceptance command must verify behaviour, not just that a file exists. Stay inside the repo. Every step is done by a cheap hands-on model (searching, reading, writing code and tests, wiring files together); you, the planner, do all the thinking. So each "prompt" must spell out every file, signature, algorithm step and edge case, as many small mechanical operations, never a design choice left open.
-{rules}
-{ctx}Goal: {goal}"""
-
-STEP_PROMPT = """You are a sub-agent doing ONE step of a larger plan, inside an isolated git worktree (your current directory). Do only this step.
-Overall goal: {goal}
-{analysis}
-Your step [{id}] {title}
-Why: {reason}
-Files you are expected to touch: {files}
-Instructions: {prompt}
-Do not rename, move or delete a path, or remove a public function/class other code uses, unless it is in your files list (check callers with Grep first).
-Finish the work: no stubs (a function that only passes), no TODO or debug leftovers, no swallowed exceptions, no test without an assertion, no eval/shell=True/SQL built from strings.
-{deps}Acceptance check (it will be run for you afterwards): {acceptance}
-When finished, verify your own work, then reply in 2-4 sentences: what you changed and what the check showed. Do not commit. Do not touch anything outside this directory.
-End your reply with one line that is exactly 'CLAIM: PASS' if the acceptance check passes in this directory now, or 'CLAIM: FAIL' if it does not."""
-EARLIER = "Earlier attempts at this step (do not repeat what failed):"
-REFLECT = "First, open your reply with one line 'REFLECTION: <what failed>, <why>, <what I change>'. Then make the fix."
-SAME_TWICE = "The same failure happened twice: change your approach, do not repeat the last edit."
 WHERE_LIMIT = 1500  # `flow-task where` and STATUS.md stay small enough to read in one look
 
 
@@ -112,49 +118,6 @@ def _nomode():
     if any(os.environ.get(f"GIT_CONFIG_KEY_{i}") == "core.fileMode" for i in range(n)) or not _mode_lost(plans_dir()):
         return
     os.environ.update({"GIT_CONFIG_COUNT": str(n + 1), f"GIT_CONFIG_KEY_{n}": "core.fileMode", f"GIT_CONFIG_VALUE_{n}": "false"})
-
-
-def git(cwd, *a, check=True):
-    p = subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if check and p.returncode:
-        raise PlanError(f"git {' '.join(a[:3])}: {(p.stderr or p.stdout).strip()[:300]}")
-    return p
-
-
-def _atomic(path, data):
-    tmp = Path(str(path) + ".tmp")
-    tmp.write_text(data, encoding="utf-8")
-    os.replace(tmp, path)
-
-
-def unsafe_path_reason(f):
-    """Why a step file path is unsafe, or None. Checks escape (absolute, '..') and Windows-unsafe names, since a plan made on Linux may be merged on Windows."""
-    if not f.strip():
-        return "empty path"
-    if Path(f).is_absolute() or f.startswith(("/", "\\")):
-        return "absolute path"
-    parts = [p for p in re.split(r"[\\/]+", f) if p not in ("", ".")]
-    if ".." in parts:
-        return "escapes the worktree"
-    for p in parts:
-        if WIN_BAD_CHARS.search(p):
-            return f"Windows-invalid character in {p!r}"
-        if p.endswith((".", " ")):
-            return f"Windows-invalid name {p!r} (ends with dot or space)"
-        if p.split(".", 1)[0].upper() in WIN_RESERVED:
-            return f"Windows reserved device name {p!r}"
-    return None
-
-
-def escaping_paths(wt, rels):
-    """Paths whose real location (symlinks followed) is outside the worktree wt."""
-    root = os.path.realpath(wt)
-    bad = []
-    for r in rels:
-        real = os.path.realpath(os.path.join(wt, r))
-        if real != root and not real.startswith(root + os.sep):
-            bad.append(r)
-    return bad
 
 
 TRIVIAL_SEGMENT = re.compile(r"(true|:|exit(\s+\d+)?|(echo|printf)(\s.*)?)")
@@ -783,28 +746,6 @@ def clean(older_than_days=None, result_branches=False):
     return out
 
 
-TOKEN_SPENT = "plan token budget used up"
-BILLED_TOKENS = ("input_tokens", "cache_create", "output_tokens", "thinking")  # always billed; cache_read only with FLOW_BUDGET_CACHE_READ=1
-
-
-def _token_budget():
-    """FLOW_PLAN_MAX_TOKENS: billable tokens one plan may spend. 0 (the default) means no token budget."""
-    return int(os.environ.get("FLOW_PLAN_MAX_TOKENS") or 0)
-
-
-def billable(tokens):
-    """Tokens the budget counts: fresh input, cache writes, output and thinking. Cache reads are billed at a fraction, so they count only when FLOW_BUDGET_CACHE_READ=1."""
-    n = sum(tokens.get(k, 0) for k in BILLED_TOKENS)
-    return n + (tokens.get("cache_read", 0) if os.environ.get("FLOW_BUDGET_CACHE_READ") == "1" else 0)
-
-
-def _token_summary(st):
-    """The plan's token totals as plan.status and the report show them. budget and left are None when no token budget is set."""
-    t, budget = st.get("tokens", {}), _token_budget()
-    used = billable(t)
-    return {"billable": used, "cache_read": t.get("cache_read", 0), "budget": budget or None, "left": budget - used if budget else None}
-
-
 def status(pid):
     d, plan, state = load(pid)
     hb = state.get("heartbeat")
@@ -1022,73 +963,6 @@ def decide_rescue(ctx, sid, ev, rescues_used):
         return False
     ev.setdefault("rescues", []).append(f"merge conflict with an earlier step ({rescues_used + 1}/{limit} rescue)")
     return True
-
-
-_REPO_LOCKS = {}
-_REPO_LOCKS_GUARD = threading.Lock()
-
-
-class _RepoGitLock:
-    """A repo-scoped lock that also holds across processes.
-
-    git takes repo-level locks itself, but every plan runner is a separate process (`run` spawns
-    `python -m flow_engine run <pid>`), so the per-Context `Ctx.glock` cannot keep two runners apart:
-    two concurrent `git worktree add` in one repo race on `.git/worktrees/<name>/locked` and one plan
-    dies with "could not open ... for writing". The file lock lives in .git, so no untracked file
-    shows up in the worktree.
-    """
-
-    def __init__(self, repo):
-        g = Path(repo) / ".git"
-        self.path = (g / "flow-git-mutex") if g.is_dir() else (
-            Path(tempfile.gettempdir()) / f"flow-git-{hashlib.sha1(str(Path(repo)).encode()).hexdigest()[:16]}")
-        self.tlock = threading.Lock()  # threads of this process as well: flock is per open file description
-        self.fh = None
-
-    def __enter__(self):
-        self.tlock.acquire()
-        try:
-            self.fh = open(self.path, "a+")
-            if os.name == "nt":
-                import msvcrt
-                self.fh.seek(0)
-                msvcrt.locking(self.fh.fileno(), msvcrt.LK_LOCK, 1)  # LK_LOCK blocks
-            else:
-                import fcntl
-                fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX)
-        except BaseException:
-            if self.fh:
-                self.fh.close()
-                self.fh = None
-            self.tlock.release()
-            raise
-        return self
-
-    def __exit__(self, *exc):
-        try:
-            if self.fh:
-                if os.name == "nt":
-                    import msvcrt
-                    self.fh.seek(0)
-                    msvcrt.locking(self.fh.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
-                self.fh.close()
-                self.fh = None
-        finally:
-            self.tlock.release()
-        return False
-
-
-def _git_repo_lock(repo):
-    """The one lock object for a repo, shared by every thread of this process."""
-    key = str(Path(repo).resolve())
-    with _REPO_LOCKS_GUARD:
-        lk = _REPO_LOCKS.get(key)
-        if lk is None:
-            lk = _REPO_LOCKS[key] = _RepoGitLock(key)
-        return lk
 
 
 def do_step(ctx, step, rescues_used=0):

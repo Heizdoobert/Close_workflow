@@ -112,3 +112,14 @@ strict = true
 [[tool.mypy.overrides]]
 module = "flow_engine.triage"
 strict = true
+
+# Audit R2: plan.py split — new leaf modules extracted from the god module.
+# plangit is annotated but NOT gated yet: it keeps 4 pre-existing msvcrt attr-defined
+# errors (Windows-only module, unfixable without a type: ignore — plan.py had the same 4).
+[[tool.mypy.overrides]]
+module = "flow_engine.plantokens"
+strict = true
+
+[[tool.mypy.overrides]]
+module = "flow_engine.planprompts"
+strict = true
