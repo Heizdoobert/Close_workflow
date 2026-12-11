@@ -171,7 +171,8 @@ def test_four_processes_append_whole_redacted_lines(plans_root, tmp_path):
 
     path = plans_root / pid / "journal" / f"{sid}.jsonl"
     raw = path.read_text(encoding="utf-8")
-    lines = raw.splitlines()
+    # Blank lines from the concurrent tail guard are tolerated; journal.read skips them.
+    lines = [x for x in raw.split("\n") if x]
     rows = [json.loads(line) for line in lines]  # every line parses: no interleaving, no torn record
     assert len(rows) == 4 * n
     for w in range(4):
@@ -244,3 +245,13 @@ def test_file_line_citation_past_eof_is_flagged(tmp_path):
     past = audit.claims(str(root), [("docs/r.md", 2, "see src/mod.py:4 for the constant")])
     assert ok == []
     assert len(past) == 1 and "has 3 lines" in past[0]
+
+
+@pytest.mark.parametrize("ch", [" ", " ", "\u0085", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e"])
+def test_record_with_unicode_line_separator_in_a_string_is_read_back_whole(plans_root, ch):
+    # str.splitlines() splits on these too; json.dumps(ensure_ascii=False) can emit U+2028/2029/0085 raw.
+    pid, sid = "p-sep", "s1"
+    entries = [{"n": i, "reflection": f"before{ch}after {i}"} for i in range(3)]
+    for e in entries:
+        journal.append(pid, sid, e)
+    assert journal.read(pid, sid) == entries

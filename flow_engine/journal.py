@@ -51,6 +51,7 @@ def append(pid, sid, entry):
     with open(p, "a+b") as f:
         if f.seek(0, os.SEEK_END):
             f.seek(-1, os.SEEK_END)
+            # ponytail: check-then-write is not atomic; concurrent appends may leave a blank line, read() skips it. flock if that matters.
             if f.read(1) != b"\n":
                 f.write(b"\n")
         f.write(line.encode("utf-8"))
@@ -61,7 +62,9 @@ def read(pid, sid):
     if not p.is_file():
         return []
     out = []
-    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+    # split("\n") only: splitlines() also breaks on U+2028/U+2029/U+0085, which json.dumps(ensure_ascii=False) emits raw.
+    # append writes "\n" only; a stray "\r" is JSON whitespace, so json.loads still accepts it.
+    for line in p.read_text(encoding="utf-8", errors="replace").split("\n"):
         try:
             out.append(json.loads(line))
         except ValueError:  # a crash can leave one half-written line at the end
