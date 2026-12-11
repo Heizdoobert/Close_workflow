@@ -11,6 +11,11 @@ import os
 import sys
 
 from flow_engine import agents
+from flow_engine.planbase import (  # the shared plan primitives (audit C3: leaf module, no plan import)
+    PlanError,
+    extract_json,
+    repo,
+)
 from flow_engine.secrets import redact
 
 CONFIDENT = 95
@@ -39,6 +44,18 @@ WRAP = "You have asked enough questions. Do not ask another: set confidence hone
 
 class InterviewError(Exception):
     pass
+
+
+# Audit C3: interview's terminal handoff (drafting the plan) comes through this seam instead of
+# importing plan, which would close the interview<->plan cycle. plan installs it at import time;
+# the installed callable reads the create global at call time, so monkeypatching plan.create works.
+_create_fn = None
+
+
+def set_create(fn):
+    """Install the plan.create callable (plan does this at import time)."""
+    global _create_fn
+    _create_fn = fn
 
 
 # No memory recall here: it is searched by words across every project, and a hit from another project made the real-run interview ask about a folder that was not in the task.
@@ -129,7 +146,6 @@ def step(goal, qa, chain, wd, rounds=None, trace=None):
 
 
 def _parse(reply, wrap):
-    from flow_engine.plan import PlanError, extract_json
     try:
         o = extract_json(reply)
     except PlanError as e:
@@ -157,8 +173,7 @@ def _parse(reply, wrap):
 
 def run_cli(goal, model=None, ask=input, out=print):
     """The interactive loop: ask, listen, and once the user confirms the brief, draft the plan. Returns the plan id."""
-    from flow_engine import plan
-    wd = plan.repo()
+    wd = repo()
     chain, qa, cost, rounds = agents.chain_from_env(None, model), [], 0.0, int(os.environ.get("FLOW_INTERVIEW_ROUNDS", "8"))
     while True:
         r = step(goal, qa, chain, wd, rounds)
@@ -170,7 +185,9 @@ def run_cli(goal, model=None, ask=input, out=print):
             while not ans:  # Enter alone is not a yes
                 ans = ask("Đúng chưa? [gõ y = đúng, bắt đầu lập plan / gõ chỗ cần sửa] ").strip()
             if ans.lower() in ("y", "yes", "đúng", "dung"):
-                return plan.create(goal, model, brief={**b, "confirmed": True})
+                if _create_fn is None:
+                    raise InterviewError("plan.create is not wired — import flow_engine.plan first (audit C3 seam)")
+                return _create_fn(goal, model, brief={**b, "confirmed": True})
             qa.append({"q": "Chỗ nào của brief chưa đúng?", "a": ans})
             rounds += 1  # a correction earns one more round
             continue
@@ -184,9 +201,8 @@ def run_cli(goal, model=None, ask=input, out=print):
 
 def main_step(goal, qa_file=None, model=None):
     """For agents without a terminal: one round as JSON on stdout. The agent asks the user, appends {q, a} to the qa file and calls again."""
-    from flow_engine import plan
     qa = json.loads(open(qa_file, encoding="utf-8").read()) if qa_file and os.path.exists(qa_file) else []
-    r = step(goal, qa, agents.chain_from_env(None, model), plan.repo())
+    r = step(goal, qa, agents.chain_from_env(None, model), repo())
     if r["brief"]:
         r["brief"] = {**r["brief"], "qa": qa, "cost_usd": r["cost_usd"]}
     print(json.dumps(r, ensure_ascii=False))

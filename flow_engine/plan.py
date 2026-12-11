@@ -39,6 +39,11 @@ from flow_engine import (
     patch_approval,
     sandbox,
 )
+from flow_engine.planbase import (  # re-exported: plan.PlanError / plan.extract_json / plan.repo are the de-facto public names (audit F8)
+    PlanError,
+    extract_json,
+    repo,
+)
 
 # SECRET_PATTERNS and redact live in secrets.py; they stay importable from here
 from flow_engine.secrets import (  # noqa: F401  (SECRET_PATTERNS re-exported: callers import it from here)
@@ -55,8 +60,6 @@ JUNK = [":(glob)**/__pycache__/**", ":(glob)**/*.pyc", ":(glob).pytest_cache/**"
 WIN_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 WIN_BAD_CHARS = re.compile(r'[<>:"|?*]')
 ACCEPT_TAIL_BYTES = 64 * 1024  # per stream; only the last part is kept for the report and the retry prompt
-class PlanError(Exception):
-    pass
 
 
 PLAN_PROMPT = """You are the planning agent of an automated engineering system. Explore the repository read-only, then reply with ONLY one JSON object, no prose, no code fences:
@@ -92,19 +95,6 @@ def plans_dir():
 journal.set_plans_dir(lambda: plans_dir())
 
 
-def repo():
-    """The project a plan targets: $FLOW_WORKDIR, else the git repo of the caller's cwd (never silently FLOW_SKILL itself)."""
-    if os.environ.get("FLOW_WORKDIR"):
-        return os.environ["FLOW_WORKDIR"]
-    try:
-        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
-    except OSError:
-        top = ""
-    if not top:
-        raise PlanError("run inside the project's git repo (or set FLOW_WORKDIR)")
-    return top
-
-
 def _mode_lost(path):
     """True when the filesystem under `path` shows every file as executable (NTFS/FAT/exFAT through FUSE): git then sees a mode change in every worktree file."""
     import tempfile
@@ -135,17 +125,6 @@ def _atomic(path, data):
     tmp = Path(str(path) + ".tmp")
     tmp.write_text(data, encoding="utf-8")
     os.replace(tmp, path)
-
-
-def extract_json(text):
-    t = re.sub(r"^```[\w-]*\n|\n```\s*$", "", text.strip())
-    i, j = t.find("{"), t.rfind("}")
-    if i < 0 or j <= i:
-        raise PlanError("reply contains no JSON object")
-    try:
-        return json.loads(t[i:j + 1], strict=False)  # strict=False: models put raw newlines/tabs inside strings
-    except ValueError as e:
-        raise PlanError(f"invalid JSON: {e}")
 
 
 def unsafe_path_reason(f):
@@ -1869,3 +1848,9 @@ def write_status(pid):
         _atomic(d / "STATUS.md", where_text(pid, plan_, state, d))
     except OSError:
         pass  # a status file is a convenience; state.json is the truth
+
+
+# Audit C3: interview's terminal handoff comes through this seam (a call-time read of the create
+# global, so monkeypatching plan.create still works) instead of interview importing plan, which
+# would close the interview<->plan cycle.
+interview.set_create(lambda goal, model, brief: create(goal, model, brief=brief))

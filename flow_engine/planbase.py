@@ -1,0 +1,39 @@
+"""Shared plan primitives: the plan exception, the agent-reply JSON parser, and target-repo discovery.
+
+Leaf module — it imports nothing from flow_engine (audit C3: these used to live in plan.py, and
+interview's need for them closed the interview<->plan cycle). plan re-exports all three, so
+plan.PlanError, plan.extract_json and plan.repo are unchanged public names (audit F8).
+"""
+
+import json
+import os
+import re
+import subprocess
+
+
+class PlanError(Exception):
+    pass
+
+
+def extract_json(text):
+    t = re.sub(r"^```[\w-]*\n|\n```s*$", "", text.strip())
+    i, j = t.find("{"), t.rfind("}")
+    if i < 0 or j <= i:
+        raise PlanError("reply contains no JSON object")
+    try:
+        return json.loads(t[i:j + 1], strict=False)  # strict=False: models put raw newlines/tabs inside strings
+    except ValueError as e:
+        raise PlanError(f"invalid JSON: {e}")
+
+
+def repo():
+    """The project a plan targets: $FLOW_WORKDIR, else the git repo of the caller's cwd (never silently FLOW_SKILL itself)."""
+    if os.environ.get("FLOW_WORKDIR"):
+        return os.environ["FLOW_WORKDIR"]
+    try:
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
+    except OSError:
+        top = ""
+    if not top:
+        raise PlanError("run inside the project's git repo (or set FLOW_WORKDIR)")
+    return top
