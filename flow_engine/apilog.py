@@ -3,13 +3,16 @@
 The line carries counts, cost, latency and status only: no prompt, no answer and no key. Its fields are fixed by line().
 """
 
+from __future__ import annotations
+
 import datetime
 import json
+from typing import Any
 
 TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read", "cache_create")
 
 
-def line(role, backend, model, usage, cost, latency_ms, status):
+def line(role: Any, backend: Any, model: Any, usage: dict[str, Any] | None, cost: float | None, latency_ms: float, status: Any) -> str:
     """Single-line JSON. cost None means the price is unknown: it is written as null, never as 0."""
     counts = {k: int((usage or {}).get(k) or 0) for k in TOKEN_KEYS}
     rec = {
