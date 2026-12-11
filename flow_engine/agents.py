@@ -20,12 +20,15 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from flow_engine import sandbox, secrets
 from flow_engine.backend_config import backend_setting
 from flow_engine.cost import CostEstimator
+from flow_engine.result import (
+    Result,  # now lives in flow_engine/result.py (leaf); api.py imports it directly — no more agents<->api cycle (audit C3)
+)
 
 # matched against error text only, never against a successful answer
 TRANSIENT = re.compile(
@@ -54,21 +57,6 @@ def agy_default_model() -> str:
 
 # USD pricing for agy models lives in flow_engine/cost.py (PricingTable there is the single source of truth,
 # including the deliberately high fallback rate for a model not in the table).
-
-
-@dataclass
-class Result:
-    ok: bool
-    text: str = ""
-    cost: float = 0.0
-    tokens: dict = field(default_factory=dict)
-    error: str = ""
-    transient: bool = False
-    backend: str = ""
-    session: str = ""  # agy conversation id, for explicit caller-requested continuation
-    over_budget: bool = False  # the call's cost exceeded its budget: never retried, never handed to another backend
-    retry_after: float = 0.0  # seconds the server asked us to wait (HTTP Retry-After); call() waits at least this long, still under its ceiling
-    budget: bool = False  # the plan's token budget refused this call: no later backend may take it over, a CLI call cannot be capped
 
 
 @dataclass

@@ -14,7 +14,8 @@ import subprocess
 import threading
 import time
 
-from flow_engine import agents, apiclient, apilog, apiprice, engine
+from flow_engine import apiclient, apilog, apiprice, engine
+from flow_engine.result import Result
 
 DEFAULT_BASE = {"anthropic": "https://api.anthropic.com", "openai": "https://api.openai.com"}
 KEY_ENV = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
@@ -29,7 +30,7 @@ _lock = threading.Lock()
 
 
 def _fail(msg, name, transient=False, retry_after=0.0, tokens=None, budget=False):
-    return agents.Result(False, error=msg[:400], transient=transient, backend=name, retry_after=retry_after, tokens=dict(tokens or {}), budget=budget)
+    return Result(False, error=msg[:400], transient=transient, backend=name, retry_after=retry_after, tokens=dict(tokens or {}), budget=budget)
 
 
 def git_env():
@@ -119,7 +120,7 @@ def run_api(model, prompt, o):
         hit = cache.get(ckey) if ckey else None
     if hit is not None:
         _log(o, provider, model, {}, 0.0, started, "cache_hit")
-        return agents.Result(True, hit, 0.0, {"cache_hit": 1}, backend=name)
+        return Result(True, hit, 0.0, {"cache_hit": 1}, backend=name)
     if not _breaker_allows(provider):
         return _fail("breaker open", name, transient=True)
     max_tokens = int(os.environ.get("FLOW_API_MAX_TOKENS", "4096"))
@@ -153,4 +154,4 @@ def run_api(model, prompt, o):
     if ckey:
         with _lock:
             cache[ckey] = out["text"]
-    return agents.Result(True, out["text"], priced or 0.0, tokens, backend=name)
+    return Result(True, out["text"], priced or 0.0, tokens, backend=name)
