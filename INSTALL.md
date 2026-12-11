@@ -102,3 +102,18 @@ Uninstall: stop the service (`systemctl --user disable --now flow-listener` / `l
 ## 6. Troubleshooting
 
 `flow-task doctor` names the failing piece. Redis `WRONGPASS` → the container was created with an older `.env`: `docker compose down -v` then re-run the installer. No `claude` found → install Claude Code or set `FLOW_CLAUDE`. Windows: allow script execution with `Set-ExecutionPolicy -Scope Process Bypass` if PowerShell blocks `install.ps1`.
+
+## 7. Runtime files at the repo root
+
+The engine creates SQLite state files **in the repo root** (deliberate: path resolution is part of
+the behavior; moving them is a behavior change). They are all gitignored (`*.sqlite3`):
+
+| File | Created by | Holds |
+|---|---|---|
+| `intake.sqlite3` | `flow_engine/intake.py` | intake records (task intake state) |
+| `queue.sqlite3` | `flow_engine/engine.py` (via `queue_store.SqliteQueue`) | the SQLite task queue (default broker; `FLOW_QUEUE=redis` opts back to Redis) |
+| `q.sqlite3` | bench fixture (`harness/bench/queue-ttl-ops/accept.sh`) | **not engine state** — a test byproduct left at the root by that bench task; safe to delete when present |
+
+Backups: `flow_engine/backup.py` snapshots `intake.sqlite3` and `queue.sqlite3` (SQLite Online
+Backup API — consistent while the engine writes). Never `rm` a live `*.sqlite3` while the engine
+runs; delete after stopping the listener if you must.
