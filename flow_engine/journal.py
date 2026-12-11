@@ -1,23 +1,40 @@
 """Per-step journal: one JSON line per attempt, so a retried, resumed or looping step knows what it already tried.
 
-Layout: <plan dir>/journal/<sid>.jsonl. Every string is passed through plan.redact() before it is written.
+Layout: <plan dir>/journal/<sid>.jsonl. Every string is passed through redact() (secrets) before it is written.
 """
 
 import json
+import os
+from pathlib import Path
+
+from flow_engine.secrets import redact
+
+# Audit C3: journal must not import plan (plan imports journal at load time — that closed a cycle).
+# plan installs the plans-dir getter here (a call-time read of the plans_dir global, so monkeypatching
+# plan.plans_dir still works); redact comes straight from the secrets leaf. The fallback is the same
+# expression as engine.ROOT / "plans".
+_plans_dir = None
 
 
-def _plan():
-    from flow_engine import plan  # imported here: plan imports this module at load time
-    return plan
+def set_plans_dir(fn):
+    """Install the plans-dir getter (plan does this at import time)."""
+    global _plans_dir
+    _plans_dir = fn
+
+
+def _plans_dir_path():
+    if _plans_dir is not None:
+        return _plans_dir()
+    return Path(os.environ.get("FLOW_HOME") or Path(__file__).resolve().parent.parent) / "plans"
 
 
 def _path(pid, sid):
-    return _plan().plans_dir() / pid / "journal" / f"{sid}.jsonl"
+    return _plans_dir_path() / pid / "journal" / f"{sid}.jsonl"
 
 
 def _clean(v):
     if isinstance(v, str):
-        return _plan().redact(v)
+        return redact(v)
     if isinstance(v, list):
         return [_clean(x) for x in v]
     if isinstance(v, dict):

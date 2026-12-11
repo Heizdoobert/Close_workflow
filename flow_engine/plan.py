@@ -87,6 +87,11 @@ def plans_dir():
     return engine.ROOT / "plans"
 
 
+# Audit C3: journal reads the plans dir through this seam (call-time read of the plans_dir global, so
+# monkeypatching plan.plans_dir still works) instead of importing plan, which would close a cycle.
+journal.set_plans_dir(lambda: plans_dir())
+
+
 def repo():
     """The project a plan targets: $FLOW_WORKDIR, else the git repo of the caller's cwd (never silently FLOW_SKILL itself)."""
     if os.environ.get("FLOW_WORKDIR"):
