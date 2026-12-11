@@ -10,7 +10,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from flow_engine import agents, backup, bridge, gate, intake, notify
+from flow_engine import agents, backup, bridge, gate, intake, notify, sandbox
 from flow_engine.cost import CostEstimator
 from flow_engine.resp import Redis, RedisError
 
@@ -21,8 +21,10 @@ TTL = 30 * 24 * 3600  # task:<id> lives 30 days
 
 # Audit C3: backup reads the engine root through this seam (a call-time read of the engine.ROOT
 # global, so monkeypatching engine.ROOT still works) instead of importing engine itself.
+# agents and sandbox use the same seam: all three used to import engine (lazy) and close cycles.
 backup.set_engine_root(lambda: ROOT)
 agents.set_engine_root(lambda: ROOT)
+sandbox.set_engine_root(lambda: ROOT)
 
 
 def user():
@@ -114,9 +116,10 @@ def log(line):
         f.write(line + "\n")
 
 
-# Audit C3: notify writes its outcome line through this seam (reads the engine.LOG/LOGS globals
-# at call time, so monkeypatching them still redirects notify's writes) instead of importing engine.
+# Audit C3: notify and sandbox write their JSON lines through this seam (reads the engine.LOG/LOGS
+# globals at call time, so monkeypatching them still redirects the writes) instead of importing engine.
 notify.set_log_sink(log)
+sandbox.set_log_sink(log)
 
 
 def _payload(message, parent_model=None, workdir=None):

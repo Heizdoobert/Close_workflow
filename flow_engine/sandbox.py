@@ -18,6 +18,7 @@ and a secret path inside the bound worktree is not hidden.
 from __future__ import annotations
 
 import csv
+import datetime
 import functools
 import hashlib
 import io
@@ -29,6 +30,32 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import NamedTuple, Optional
+
+# Audit C3: sandbox must not import engine (that edge closed the engine->gate->sandbox->engine cycle).
+# engine installs both seams at import time: the root getter is a call-time read of the engine.ROOT
+# global, so monkeypatching engine.ROOT still works (tests/test_sandbox.py patches it); the fallback
+# is the same expression as engine.ROOT. Without a log sink the warning line is skipped (best-effort,
+# like notify's outcome line).
+_engine_root = None
+_log_sink = None
+
+
+def set_engine_root(fn):
+    """Install the engine-root getter (engine does this at import time)."""
+    global _engine_root
+    _engine_root = fn
+
+
+def set_log_sink(fn):
+    """Install the JSON-line writer (engine does this at import time)."""
+    global _log_sink
+    _log_sink = fn
+
+
+def _root() -> Path:
+    if _engine_root is not None:
+        return _engine_root()
+    return Path(os.environ.get("FLOW_HOME") or Path(__file__).resolve().parent.parent)
 
 
 class SandboxStatus(NamedTuple):
@@ -106,9 +133,6 @@ def _inside(p, wd_path):
 def _hidden(wd):
     """bwrap flags that hide the secret dirs and files that exist (an empty tmpfs or /dev/null over them); never the worktree.
     bwrap binds are nodev, so a hidden file is not empty but unreadable: opening it fails with "Permission denied"."""
-    from flow_engine import (
-        engine,  # lazy: engine imports agents, which imports this module
-    )
     home = Path.home()
     wd_path = Path(wd).resolve()
 
@@ -121,7 +145,7 @@ def _hidden(wd):
         p = home / rel
         if p.is_file() and not _inside(p, wd_path):
             out += ["--ro-bind", "/dev/null", str(p)]
-    env_file = Path(engine.ROOT) / ".env"
+    env_file = _root() / ".env"
     if env_file.is_file() and not _inside(env_file, wd_path):
         out += ["--ro-bind", "/dev/null", str(env_file)]
     return out
@@ -130,9 +154,6 @@ def _hidden(wd):
 def _no_signing(wd):
     """bwrap flags that bind a copy of the global git config with commit and tag signing off over the real one.
     The signing keys are hidden in the sandbox, so a signed commit would fail (rc 128)."""
-    from flow_engine import (
-        engine,  # lazy: engine imports agents, which imports this module
-    )
     home = Path.home()
     src = next((p for p in (home / ".gitconfig", home / ".config" / "git" / "config") if p.is_file()), None)
     if src is None:
@@ -143,7 +164,7 @@ def _no_signing(wd):
         data = src.read_bytes() + b"\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n"  # bytes: a config that is not UTF-8 must not stop every agent
         # the name carries a hash of the content: a fake HOME in a test never overwrites the copy a live agent binds,
         # and a copy that exists is complete (written whole, then renamed), so it is not written again
-        copy = Path(engine.ROOT) / "logs" / ("sandbox-gitconfig-" + hashlib.sha256(data).hexdigest()[:12])
+        copy = _root() / "logs" / ("sandbox-gitconfig-" + hashlib.sha256(data).hexdigest()[:12])
         if not copy.is_file():
             copy.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=copy.parent, prefix=".tmp-")  # mode 0600, unique per call: parallel plan steps are threads of one process
@@ -295,9 +316,9 @@ def warn_no_sandbox():
     if _warned:
         return
     _warned = True
-    from flow_engine import (
-        engine,  # lazy: engine imports agents, which imports this module
-    )
     report = doctor()
-    engine.log(json.dumps({"ts": engine.now(), "event": "sandbox", "level": "warning", "sandbox": None,
-                           "reason": report["reason"], "message": report["message"]}))
+    if _log_sink is not None:
+        # same timestamp as engine.now(); the seam keeps sandbox engine-free (audit C3)
+        _log_sink(json.dumps({"ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                              "event": "sandbox", "level": "warning", "sandbox": None,
+                              "reason": report["reason"], "message": report["message"]}))
