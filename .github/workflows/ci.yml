@@ -53,7 +53,9 @@ jobs:
       - run: pip install -e . "mypy==1.20.2"
       - name: mypy (strict subset)
         shell: bash
-        run: mypy flow_engine/secrets.py flow_engine/claims.py flow_engine/cost.py flow_engine/apiprice.py
+        # Audit R1: batch 1 adds the leaf modules with a clean transitive closure.
+        # auditlog/cleanup/triage join once engine.py is strict-clean.
+        run: mypy flow_engine/secrets.py flow_engine/claims.py flow_engine/cost.py flow_engine/apiprice.py flow_engine/result.py flow_engine/apilog.py flow_engine/resp.py flow_engine/notify.py flow_engine/method.py
 
   secrets:
     runs-on: ubuntu-latest
