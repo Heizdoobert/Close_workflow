@@ -35,7 +35,7 @@ BREAKER_LIMIT = 5  # consecutive failed requests before an endpoint is skipped
 BREAKER_COOL = 60  # seconds before one probe request is let through
 
 breaker = {}  # provider -> consecutive failed requests
-breaker_at = {}  # provider -> time of the last failure, or of the probe let through after the cool-down
+breaker_at = {}  # provider -> time of the last failure, or of the probe let through after the cool-down; (provider, "probe") -> thread of the probe in flight
 cache = {}  # sha256 key -> answer text
 _lock = threading.Lock()
 
@@ -75,10 +75,20 @@ def _breaker_allows(provider):
     with _lock:
         if breaker.get(provider, 0) < BREAKER_LIMIT:
             return True
+        if (provider, "probe") in breaker_at:  # half-open: one probe at a time, the others wait until it has exited
+            return False
         if time.time() - breaker_at.get(provider, 0) < BREAKER_COOL:
             return False
-        breaker_at[provider] = time.time()  # half-open: this request is the probe, the others keep waiting for it
+        breaker_at[provider] = time.time()
+        breaker_at[(provider, "probe")] = threading.get_ident()  # in the same dict so every reset of breaker_at also frees it
         return True
+
+
+def _breaker_release(provider):
+    """Called when a call exits (any path): frees the probe slot only if this call's thread holds it."""
+    with _lock:
+        if breaker_at.get((provider, "probe")) == threading.get_ident():
+            del breaker_at[(provider, "probe")]
 
 
 def _breaker_failed(provider):
@@ -135,35 +145,38 @@ def run_api(model, prompt, o):
         return Result(True, hit, 0.0, {"cache_hit": 1}, backend=name)
     if not _breaker_allows(provider):
         return _fail("breaker open", name, transient=True)
-    max_tokens = int(os.environ.get("FLOW_API_MAX_TOKENS", "4096"))
-    token_cap = getattr(o, "token_cap", 0)
-    if token_cap > 0:  # the plan's token budget left for this call: the estimated input plus max_tokens must fit in it
-        est_in = math.ceil(len(prompt) / float(os.environ.get("FLOW_TOKEN_CHARS") or 3))
-        max_tokens = min(max_tokens, token_cap - est_in)
-        if max_tokens < 256:
-            return _fail("invalid argument: token budget too small for this call", name, budget=True)
-    base = os.environ.get("FLOW_API_BASE_URL") or DEFAULT_BASE[provider]
-    send = apiclient.anthropic_call if provider == "anthropic" else apiclient.openai_call
     try:
-        out = send(base, key, mid, "", prompt, max_tokens, o.timeout)
-    except apiclient.ApiError as e:
-        if e.transient:  # a 400/401/404 says nothing about the endpoint's health: only transient failures open the breaker
-            _breaker_failed(provider)  # also re-arms the cool-down when this was the half-open probe
-        else:
-            _breaker_rearm(provider)
-        _log(o, provider, model, {}, 0.0, started, "transient" if e.transient else "error")
-        return _fail(str(e), name, transient=e.transient, retry_after=float(e.retry_after or 0.0))
-    except (KeyError, IndexError, TypeError, AttributeError):
-        _log(o, provider, model, {}, 0.0, started, "malformed")
-        return _fail("malformed API response", name)
-    _breaker_ok(provider)
-    if out["truncated"] or not out["text"].strip():
-        _log(o, provider, model, out["usage"], 0.0, started, "truncated" if out["truncated"] else "empty")
-        return _fail("empty or truncated answer", name, tokens=out["usage"])  # billed, so counted; not transient, not cached
-    tokens = dict(out["usage"])
-    priced = apiprice.cost_of(model, tokens)  # None without FLOW_PRICE_*: the log keeps that null; USD is optional, the plan budgets tokens
-    _log(o, provider, model, tokens, priced, started, "ok")
-    if ckey:
-        with _lock:
-            cache[ckey] = out["text"]
-    return Result(True, out["text"], priced or 0.0, tokens, backend=name)
+        max_tokens = int(os.environ.get("FLOW_API_MAX_TOKENS", "4096"))
+        token_cap = getattr(o, "token_cap", 0)
+        if token_cap > 0:  # the plan's token budget left for this call: the estimated input plus max_tokens must fit in it
+            est_in = math.ceil(len(prompt) / float(os.environ.get("FLOW_TOKEN_CHARS") or 3))
+            max_tokens = min(max_tokens, token_cap - est_in)
+            if max_tokens < 256:
+                return _fail("invalid argument: token budget too small for this call", name, budget=True)
+        base = os.environ.get("FLOW_API_BASE_URL") or DEFAULT_BASE[provider]
+        send = apiclient.anthropic_call if provider == "anthropic" else apiclient.openai_call
+        try:
+            out = send(base, key, mid, "", prompt, max_tokens, o.timeout)
+        except apiclient.ApiError as e:
+            if e.transient:  # a 400/401/404 says nothing about the endpoint's health: only transient failures open the breaker
+                _breaker_failed(provider)  # also re-arms the cool-down when this was the half-open probe
+            else:
+                _breaker_rearm(provider)
+            _log(o, provider, model, {}, 0.0, started, "transient" if e.transient else "error")
+            return _fail(str(e), name, transient=e.transient, retry_after=float(e.retry_after or 0.0))
+        except (KeyError, IndexError, TypeError, AttributeError):
+            _log(o, provider, model, {}, 0.0, started, "malformed")
+            return _fail("malformed API response", name)
+        _breaker_ok(provider)
+        if out["truncated"] or not out["text"].strip():
+            _log(o, provider, model, out["usage"], 0.0, started, "truncated" if out["truncated"] else "empty")
+            return _fail("empty or truncated answer", name, tokens=out["usage"])  # billed, so counted; not transient, not cached
+        tokens = dict(out["usage"])
+        priced = apiprice.cost_of(model, tokens)  # None without FLOW_PRICE_*: the log keeps that null; USD is optional, the plan budgets tokens
+        _log(o, provider, model, tokens, priced, started, "ok")
+        if ckey:
+            with _lock:
+                cache[ckey] = out["text"]
+        return Result(True, out["text"], priced or 0.0, tokens, backend=name)
+    finally:
+        _breaker_release(provider)

@@ -14,7 +14,6 @@ import time
 import types
 from unittest import mock
 
-import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
@@ -159,11 +158,6 @@ def test_exactly_one_thread_gets_the_probe_for_any_thread_count(n):
         _reset_breaker()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="BUG: flow_engine/api.py:78-80 probe grant expires after BREAKER_COOL (60s) but agents.Opts.timeout is 600s: a second probe is granted while the first is in flight",
-)
 def test_second_probe_waits_while_the_first_is_still_in_flight():
     _reset_breaker()
     now = [START]
