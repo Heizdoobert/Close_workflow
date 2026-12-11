@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+
+if [ -x .venv/bin/ruff ]; then
+    RUFF=.venv/bin/ruff
+else
+    RUFF=ruff
+fi
+if [ -x .venv/bin/mypy ]; then
+    MYPY=.venv/bin/mypy
+else
+    MYPY=mypy
+fi
+
+if ! command -v "$RUFF" >/dev/null 2>&1; then
+    echo "Ruff is required: install ruff==0.17.6" >&2
+    exit 1
+fi
+if ! command -v "$MYPY" >/dev/null 2>&1; then
+    echo "mypy is required: install mypy==1.20.2" >&2
+    exit 1
+fi
+
+"$RUFF" check .
+"$MYPY" flow_engine/secrets.py flow_engine/claims.py flow_engine/cost.py flow_engine/apiprice.py flow_engine/result.py flow_engine/apilog.py flow_engine/resp.py flow_engine/notify.py flow_engine/method.py flow_engine/plantokens.py flow_engine/planprompts.py flow_engine/backend_config.py flow_engine/planbase.py

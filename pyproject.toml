@@ -123,3 +123,12 @@ strict = true
 [[tool.mypy.overrides]]
 module = "flow_engine.planprompts"
 strict = true
+
+# Shift-left batch: leaf modules with no flow_engine imports.
+[[tool.mypy.overrides]]
+module = "flow_engine.backend_config"
+strict = true
+
+[[tool.mypy.overrides]]
+module = "flow_engine.planbase"
+strict = true
