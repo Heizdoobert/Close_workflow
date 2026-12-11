@@ -36,6 +36,10 @@ và ghi lý do trong CHANGELOG.
 - Plan flow: `approve` đóng băng plan bằng hash — sửa `plan.json` sau duyệt làm runner từ chối chạy.
   Đây là invariant, không được "làm mềm" để tiện.
 - Xóa code: bắt buộc kèm reference proof (grep toàn repo, kể cả tests/harness/docs) trước khi xóa.
+- Đồ thị import của `flow_engine` phải acyclic (kể cả import lazy trong hàm) — guard:
+  `tests/test_import_acyclic.py` (chạy trong full suite). Tạo import mới đóng vòng lặp thì sửa bằng
+  leaf module hoặc call-time seam (mẫu: audit C3 — `planbase.py`, `engine.set_log_sink`,
+  `interview.set_create`...), không bỏ test hay thêm noqa.
 - `plans/` không bao giờ tự xóa; cleanup chỉ đụng worktree và branch `flowstep/*` của plan đã xong.
 
 ## 5. Quy trình (process)
