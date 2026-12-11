@@ -149,17 +149,6 @@ def token_summary(state):
     return TokenCounter(t).summary()
 
 
-def sum_tokens(calls):
-    """Per-counter total of ledger rows (state['calls']): state['tokens'] starts from the planning calls so it agrees with them."""
-    total = {}
-    for c in calls or []:
-        if isinstance(c, dict):
-            for k, v in c.items():
-                if isinstance(v, (int, float)) and not isinstance(v, bool):
-                    total[k] = total.get(k, 0) + v
-    return total
-
-
 class PricingTable:
     """model -> (input_per_m, output_per_m) USD, with regex keys, FLOW_PRICE_<MODEL> overrides and a fallback rate."""
 

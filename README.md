@@ -36,6 +36,8 @@ Copy `config.toml.example` next to the engine and edit. All keys are optional; e
 
 Settings and the Agent_system wiring are in [INSTALL.md](INSTALL.md).
 
+Tài liệu tiếng Việt: [docs/TONG_QUAN_HE_THONG.md](docs/TONG_QUAN_HE_THONG.md) — tổng quan hệ thống, lệnh cơ bản, troubleshooting.
+
 
 ### Looking up older task IDs
 

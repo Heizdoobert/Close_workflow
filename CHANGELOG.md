@@ -45,6 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Loki, Promtail and Grafana (`docker-compose-logging.yml`, `loki/`, `promtail/`, `grafana/`, `install.py --no-central-log`). Logs stay in `logs/flow_engine.log` as JSON lines.
 - `legacy/` and its layout test. Git history keeps the files.
 - CI matrix cut from 7 legs to 3 (ubuntu 3.12, windows 3.12, ubuntu-22.04 3.9); macOS and 3.10 legs dropped. Dependabot no longer watches pip (no runtime dependencies).
+- Dead code removed with reference proof (structure audit 2026-12-10): `flow_engine.cost.sum_tokens` and `flow_engine.bench._denied_at` had zero references anywhere in the repo (code, tests, harness, docs).
 
 ## [0.5.0]
 
