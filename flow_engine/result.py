@@ -4,7 +4,10 @@ Leaf module — it imports nothing from flow_engine (audit C3: Result used to li
 agents.py, which forced api.py to import agents and closed the agents<->api cycle).
 Callers may keep using agents.Result: agents re-exports this exact class.
 """
+from __future__ import annotations
+
 from dataclasses import dataclass, field
+from typing import Any
 
 
 @dataclass
@@ -12,7 +15,7 @@ class Result:
     ok: bool
     text: str = ""
     cost: float = 0.0
-    tokens: dict = field(default_factory=dict)
+    tokens: dict[str, Any] = field(default_factory=dict)
     error: str = ""
     transient: bool = False
     backend: str = ""

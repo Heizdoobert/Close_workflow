@@ -7,12 +7,16 @@
  partial or failed are never touched, whatever their age.
 """
 
+from __future__ import annotations
+
 import json
 import os
 import shutil
 import tarfile
 import time
+from collections.abc import Iterable
 from pathlib import Path
+from typing import cast
 
 from flow_engine import engine
 
@@ -21,19 +25,19 @@ PLAN_AGE_DAYS = 30
 LOG_AGE_DAYS = 14
 
 
-def _mtime_days(path, now=None):
+def _mtime_days(path: str | Path, now: float | None = None) -> float:
     now = now or time.time()
     return (now - Path(path).stat().st_mtime) / 86400.0
 
 
-def _plan_status(plan_dir):
+def _plan_status(plan_dir: str | Path) -> str:
     try:
-        return json.loads((Path(plan_dir) / "state.json").read_text(encoding="utf-8")).get("status", "")
+        return cast(str, json.loads((Path(plan_dir) / "state.json").read_text(encoding="utf-8")).get("status", ""))
     except (OSError, ValueError):
         return ""
 
 
-def _archive(paths, archive_dir, label):
+def _archive(paths: Iterable[Path], archive_dir: str | Path, label: str) -> Path | None:
     """tar.gz the given files/dirs into archive_dir/<label>-<timestamp>.tar.gz, then remove the originals (move, not delete).
     FLOW_CLEANUP_RM=1 (SRS BR-6, opt-in): after the tarball is written, also delete the source trees — the user owns the consequence."""
     if not paths:
@@ -59,10 +63,10 @@ def _archive(paths, archive_dir, label):
     return out
 
 
-def scan_plans(plans_dir=None, older_than_days=PLAN_AGE_DAYS, now=None):
+def scan_plans(plans_dir: str | Path | None = None, older_than_days: float = PLAN_AGE_DAYS, now: float | None = None) -> list[tuple[Path, str, float]]:
     """Plan dirs whose state.json status is done/rejected and are older than older_than_days. Returns [(path, status, age_days)]."""
     plans_dir = Path(plans_dir) if plans_dir else engine.ROOT / "plans"
-    out = []
+    out: list[tuple[Path, str, float]] = []
     if not plans_dir.is_dir():
         return out
     for d in sorted(plans_dir.iterdir()):
@@ -77,7 +81,7 @@ def scan_plans(plans_dir=None, older_than_days=PLAN_AGE_DAYS, now=None):
     return out
 
 
-def scan_logs(logs_dir=None, older_than_days=LOG_AGE_DAYS, now=None):
+def scan_logs(logs_dir: str | Path | None = None, older_than_days: float = LOG_AGE_DAYS, now: float | None = None) -> tuple[list[Path], list[Path]]:
     """Old log files and journal jsonl files. Returns (log_files, journal_files)."""
     logs_dir = Path(logs_dir) if logs_dir else engine.LOGS
     log_files = [p for p in sorted(logs_dir.glob("*.log")) if _mtime_days(p, now) >= older_than_days] if logs_dir.is_dir() else []
@@ -90,7 +94,7 @@ def scan_logs(logs_dir=None, older_than_days=LOG_AGE_DAYS, now=None):
     return log_files, journal_files
 
 
-def run(apply=False, plan_age_days=PLAN_AGE_DAYS, log_age_days=LOG_AGE_DAYS, now=None):
+def run(apply: bool = False, plan_age_days: float = PLAN_AGE_DAYS, log_age_days: float = LOG_AGE_DAYS, now: float | None = None) -> list[str]:
     """Dry-run report lines by default; with apply=True, archive into plans_archive/ and logs_archive/."""
     lines = []
     plans = scan_plans(older_than_days=plan_age_days, now=now)

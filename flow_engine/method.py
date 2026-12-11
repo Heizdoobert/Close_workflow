@@ -13,8 +13,12 @@ or orphan anything it did not declare (gate.blast_radius), review findings must 
 root cause or the spec is true. The coverage table says which is which.
 """
 
+from __future__ import annotations
+
 import re
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
+from typing import Any
 
 TEXT_MIN = 20
 SHAPE = ('"analysis":{"research":[{"file":"path that exists in the repo","finding":"what you learned there"}],"root_cause":"why the problem or need exists",'
@@ -28,11 +32,11 @@ SIMPLE = ("root_cause", "approach", "fix", "spec")
 CUT = 1500
 
 
-def _s(x, n=CUT):
+def _s(x: Any, n: int = CUT) -> str:
     return str(x or "").strip()[:n]
 
 
-def problems(a, has_file):
+def problems(a: Any, has_file: Callable[[str], bool]) -> list[str]:
     """What is missing or weak in an analysis block (empty list = fine). has_file(path) says whether a cited file exists at the base commit."""
     if not isinstance(a, dict):
         return ["analysis block missing (research, root_cause, approach, alternatives, fix, blast_radius, spec)"]
@@ -48,7 +52,7 @@ def problems(a, has_file):
     return out
 
 
-def clean(a):
+def clean(a: Any) -> dict[str, Any]:
     """Only the known keys, strings cut, so plan.json stays small and predictable."""
     b = a["blast_radius"]
     return {"research": [{"file": _s(r.get("file"), 200), "finding": _s(r.get("finding"), 300)} for r in a["research"] if isinstance(r, dict)][:8],
@@ -57,11 +61,11 @@ def clean(a):
             "blast_radius": {"affected": [_s(x, 200) for x in b["affected"]][:12], "risks": _s(b.get("risks"), 500)}}
 
 
-def _cut(text, n):
+def _cut(text: str, n: int) -> str:
     return text.encode()[:n].decode(errors="ignore")
 
 
-def brief(a, limit=1100):
+def brief(a: Any, limit: int = 1100) -> str:
     """What each step agent is told of the analysis: the chosen approach, the blast radius and the spec, within `limit` bytes."""
     if not a:
         return ""
@@ -70,7 +74,7 @@ def brief(a, limit=1100):
     return _cut(t, limit) + "\n"
 
 
-def md(a, each=120):
+def md(a: Any, each: int = 120) -> list[str]:
     """Compact form for plan.md (the full text stays in plan.json)."""
     if not a:
         return []
@@ -79,7 +83,7 @@ def md(a, each=120):
             f"- blast radius: {_cut('; '.join(a['blast_radius']['affected']) or '-', each)} | risks: {_cut(a['blast_radius']['risks'], each)}", f"- spec: {_cut(a['spec'], each)}", ""]
 
 
-def report_md(a):
+def report_md(a: Any) -> list[str]:
     """The analysis in full, for the top of report.md (Vietnamese labels like the rest of the report)."""
     if not a:
         return ["_Plan này không có khối analysis (plan cũ hoặc viết tay): bước 1-6 không được kiểm._"]
@@ -89,7 +93,7 @@ def report_md(a):
                f"**6. Spec:** {a['spec']}"])
 
 
-def cap_diff(diff, limit):
+def cap_diff(diff: str, limit: int) -> str:
     """Cut a diff at a line boundary under `limit` bytes, saying so."""
     if len(diff.encode()) <= limit:
         return diff
@@ -102,7 +106,7 @@ def cap_diff(diff, limit):
     return "\n".join(out) + f"\n... (diff cut at {limit} bytes: read the rest with Read/Grep)"
 
 
-def scout_prompt(goal, spec, changed):
+def scout_prompt(goal: str, spec: str, changed: Iterable[str]) -> str:
     return ("You are the scout of an automated engineering system. Read-only: do not edit anything. The merged result of a plan is in your current directory.\n"
             "Reviewers who decide whether to ship will rely on what you gather, so they do not have to read the repository again. Gather facts, do not judge.\n"
             f"Goal: {goal}\nSpec: {_cut(spec, 600)}\nChanged files: {', '.join(changed)}\n\n"
@@ -112,7 +116,7 @@ def scout_prompt(goal, spec, changed):
             "A fact whose quote is not found verbatim in the file is thrown away. To say something is missing, quote the line where it would be expected.")
 
 
-def map_prompt(goal):
+def map_prompt(goal: str) -> str:
     return ("You are the scout of an automated engineering system. Read-only: do not edit anything. The repository is in your current directory.\n"
             "The planner who must plan this goal will rely on what you gather, so they do not have to search the repository. Gather facts, do not judge or design.\n"
             f"Goal: {goal}\n\n"
@@ -121,7 +125,7 @@ def map_prompt(goal):
             "A fact whose quote is not found verbatim in the file is thrown away.")
 
 
-def parse_scout(obj, wt):
+def parse_scout(obj: Any, wt: str) -> dict[str, Any]:
     """Keep a fact only when its quote is really a line of the file it names (inside the worktree); the line number is corrected to where the quote is."""
     root, facts, raw, cache = Path(wt).resolve(), [], [i for i in (obj.get("facts") if isinstance(obj.get("facts"), list) else []) if isinstance(i, dict)], {}
     for i in raw:
@@ -138,7 +142,7 @@ def parse_scout(obj, wt):
     return {"status": "ok", "facts": facts[:40], "dropped": len(raw) - len(facts)}
 
 
-def scout_text(facts, limit=6000):
+def scout_text(facts: list[dict[str, Any]], limit: int = 6000) -> str:
     """The block review and the SHIP personas get. Empty when there is no scout."""
     if not facts:
         return ""
@@ -147,7 +151,7 @@ def scout_text(facts, limit=6000):
             + _cut("\n".join(f"- {x['file']}:{x['line']} `{x['quote']}`: {x['note']}" for x in facts), limit) + "\n\n")
 
 
-def review_prompt(goal, spec, changed, diff, facts=""):
+def review_prompt(goal: str, spec: str, changed: Iterable[str], diff: str, facts: str = "") -> str:
     return ("You are the review and simplification agent of an automated engineering system. Read-only: do not edit anything. The merged result of a plan is in your current directory.\n"
             f"Goal: {goal}\nSpec: {_cut(spec, 600)}\nChanged files: {', '.join(changed)}\nDiff:\n{diff}\n\n{facts}"
             'Reply with ONLY one JSON object: {"review":[{"file":"","line":0,"severity":"high|medium|low","problem":"","fix":""}],"simplify":[{"file":"","what":""}],'
@@ -156,14 +160,14 @@ def review_prompt(goal, spec, changed, diff, facts=""):
             "Report only what you can point to in the diff; use empty lists when it is clean.")
 
 
-def parse_review(obj, changed):
+def parse_review(obj: Any, changed: Iterable[str]) -> dict[str, Any]:
     """Keep only findings about files that are in the diff (anything else is a guess); count the rest as dropped.
     An answer whose `review` is not a list of objects is not the review schema: not_run, never a silent empty 'ok'. An unknown severity counts as high (fail closed)."""
     items = obj.get("review") if isinstance(obj, dict) else None
     if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
         return {"status": "not_run", "error": "the answer is not the review schema"}
 
-    def keep(items, fields):
+    def keep(items: Any, fields: tuple[str, ...]) -> tuple[list[dict[str, str]], int]:
         ok = [i for i in (items if isinstance(items, list) else []) if isinstance(i, dict)]
         good = [{f: _s(i.get(f), 250) for f in fields} for i in ok if _s(i.get("file"), 300) in changed][:10]
         return good, len(ok) - len([i for i in ok if _s(i.get("file"), 300) in changed])
@@ -174,7 +178,7 @@ def parse_review(obj, changed):
     return {"status": "ok", "review": rev, "simplify": sim, "edge_cases": [_s(x, 150) for x in (obj.get("edge_cases") or []) if isinstance(x, str)][:8], "dropped": d1 + d2}
 
 
-def _ship_row(sh):
+def _ship_row(sh: Any) -> tuple[str, str]:
     if sh.get("decision") not in ("GO", "NO-GO"):
         return "THIẾU", f"không chạy: {sh.get('decision') or 'không có'}"
     ps = sh.get("personas") or {}
@@ -182,7 +186,7 @@ def _ship_row(sh):
     return "OK", f"{sh['decision']}: {len(sh['blockers'])} chặn, {len(sh['recommended'])} nên sửa, có kế hoạch rollback; {who}"
 
 
-def _scan_row(r, gate_name, last, done, what, limit=""):
+def _scan_row(r: Any, gate_name: str, last: list[Any], done: list[Any], what: str, limit: str = "") -> tuple[str, str]:
     """Security and code-verify rows: ran or not, what it found, how many steps passed the same scan as a gate."""
     if not r or r.get("status") != "ok":
         return "THIẾU", f"không chạy: {(r or {}).get('error') or 'không có'}"
@@ -190,7 +194,7 @@ def _scan_row(r, gate_name, last, done, what, limit=""):
     return ("MỘT PHẦN" if limit else "OK"), f"{what}: {r['n_hard']} chặn, {r['n_soft']} nên xem; gate qua ở {ok}/{len(done)} bước" + (f"; {limit}" if limit else "")
 
 
-def step_brief(plan):
+def step_brief(plan: Any) -> str:
     """What each step agent is told: the user's confirmed success criteria and non-goals, then the analysis."""
     b = plan.get("brief")
     req = (f"Requirements the user confirmed: success: {_cut(b['success'], 200)}; must not change: {_cut('; '.join(b['impact']), 200)}; non-goals: {_cut('; '.join(b['non_goals']) or '-', 200)}; "
@@ -198,7 +202,7 @@ def step_brief(plan):
     return req + brief(plan.get("analysis"))
 
 
-def coverage(plan, st):
+def coverage(plan: Any, st: Any) -> list[tuple[Any, ...]]:
     """(number, name, status, evidence) for each of the 16 steps, from facts in plan.json / state.json. status: OK, MỘT PHẦN or THIẾU."""
     a, b, steps = plan.get("analysis"), plan.get("brief"), st["steps"]
     done = [e for e in steps.values() if e["status"] == "done"]
@@ -208,7 +212,7 @@ def coverage(plan, st):
     told = "LLM tự viết, harness chỉ kiểm có mặt"
     no_a = ("THIẾU", "plan không có khối analysis")
 
-    def has(k):
+    def has(k: str) -> tuple[str, str]:
         return ("MỘT PHẦN", f"có, {told}") if a and a.get(k) else no_a
     rows = [("Interview (làm rõ yêu cầu)", *((("OK" if b["confidence"] >= 95 and all(v == "known" for v in b["coverage"].values()) else "MỘT PHẦN"),
                                                 f"{len(b['qa'])} câu hỏi, {sum(v == 'known' for v in b['coverage'].values())}/{len(b['coverage'])} mục (ai, vì sao, ảnh hưởng, thành công, ràng buộc, ngoài phạm vi, rủi ro) đã rõ, độ tự tin {b['confidence']}% (agent tự báo), user xác nhận brief"
@@ -243,13 +247,13 @@ DOC_PATH = re.compile(r"(?i)(\.(md|rst)$|(^|/)docs?/|changelog)")
 SEV = ("critical", "high", "important", "medium", "low", "suggestion")
 
 
-def is_small(changed, lines, diff):
+def is_small(changed: Sequence[str], lines: int, diff: str) -> bool:
     """ship rule 5: the fan-out may be skipped only for <=2 files, <50 changed lines and nothing touching auth, payments, data access or config."""
     return len(changed) <= 2 and lines < 50 and not any(SENSITIVE_PATH.search(f) for f in changed) and not SENSITIVE_TEXT.search(
         "\n".join(line for line in diff.splitlines() if line[:1] in "+-" and not line.startswith(("+++", "---"))))  # removed lines too: dropping a guard is a change to it
 
 
-def persona_prompt(name, goal, spec, changed, diff, facts=""):
+def persona_prompt(name: str, goal: str, spec: str, changed: Iterable[str], diff: str, facts: str = "") -> str:
     return (f"You are the {name} persona of an automated engineering system's ship check. Read-only: do not edit anything, do not call other agents. The merged result is in your current directory.\n"
             f"{PERSONAS[name]}\nGoal: {goal}\nSpec: {_cut(spec, 600)}\nChanged files: {', '.join(changed)}\nDiff:\n{diff}\n\n{facts}"
             'Reply with ONLY one JSON object: {"findings":[{"file":"","line":0,"severity":"","problem":"","fix":""}]'
@@ -257,7 +261,7 @@ def persona_prompt(name, goal, spec, changed, diff, facts=""):
             + '}. Report only what you can point to in the diff or in files it touches; an empty list when clean.')
 
 
-def parse_persona(name, obj, changed):
+def parse_persona(name: str, obj: Any, changed: Iterable[str]) -> dict[str, Any]:
     """Findings about files in the diff only (counted as dropped otherwise). An answer that is not the findings schema is not_run, never a silent GO;
     an unknown severity counts as critical (fail closed); the 12 kept are the most severe."""
     items = obj.get("findings") if isinstance(obj, dict) else None
@@ -273,7 +277,7 @@ def parse_persona(name, obj, changed):
     return {"status": "ok", "findings": out[:12], "dropped": len(items) - len(mine), "rollback_triggers": trig}
 
 
-def rollback(pid, base, head, files, triggers):
+def rollback(pid: str, base: str, head: str, files: Iterable[str], triggers: Any) -> dict[str, Any]:
     """Mandatory before any GO: when to roll back, the exact commands, and an honest recovery estimate."""
     risky = [f for f in files if INFRA_PATH.search(f)]
     return {"triggers": (triggers or []) + ["test hoặc acceptance của plan fail sau khi merge", "lỗi mới trong logs/flow_engine.log liên quan tới file đã đổi"],
@@ -282,7 +286,7 @@ def rollback(pid, base, head, files, triggers):
             "rto": "vài phút: chỉ cần lệnh git" if not risky else f"git không đủ: {', '.join(risky[:4])} là cấu hình, hạ tầng hoặc dữ liệu, phải hoàn tác tay thêm"}
 
 
-def decide(plan, st, personas, files, small, step_review, claims=None):
+def decide(plan: Any, st: Any, personas: Any, files: Iterable[str], small: bool, step_review: Any, claims: Any = None) -> dict[str, Any]:
     """The merge phase, in code: blockers, recommended fixes, acknowledged risks. Any blocker (critical finding, failed integration, unfinished steps,
     a persona that did not run) means NO-GO; GO always comes with a rollback plan. claims: the analysis-vs-report check, None when not run.
     An LLM mismatch blocks only when verifiable, and an LLM pass that did not run is a blocker."""
@@ -332,7 +336,8 @@ def decide(plan, st, personas, files, small, step_review, claims=None):
         risks.append("đổi nhỏ (<=2 file, <50 dòng, không đụng auth/thanh toán/dữ liệu/cấu hình): bỏ fan-out theo luật của /ship, chỉ dựa vào bằng chứng của harness")
     if isinstance(claims, dict):
         blockers += [b for b in claims.get("blockers") or [] if isinstance(b, str)]
-        llm = claims.get("llm") if isinstance(claims.get("llm"), dict) else {}
+        raw_llm = claims.get("llm")
+        llm: dict[str, Any] = raw_llm if isinstance(raw_llm, dict) else {}
         for f in llm.get("findings") or []:
             if not isinstance(f, dict):
                 continue
@@ -348,11 +353,11 @@ def decide(plan, st, personas, files, small, step_review, claims=None):
     return {"decision": "NO-GO" if blockers else "GO", "blockers": blockers, "recommended": rec, "risks": risks}
 
 
-def is_test_path(f):
+def is_test_path(f: str) -> bool:
     return bool(re.search(r"(^|/)(tests?/|test_[^/]*$|[^/]*_test\.[a-z]+$)", f))
 
 
-def ship_md(sh):
+def ship_md(sh: Any) -> list[str]:
     """Phase C of /ship, for report.md."""
     if sh.get("decision") in (None, "off"):
         return []
@@ -366,7 +371,7 @@ def ship_md(sh):
     return lines
 
 
-def audit_md(title, r):
+def audit_md(title: str, r: Any) -> list[str]:
     """A security-hardening or code-verify section for report.md ([] when the scan did not run)."""
     if not r or r.get("status") != "ok":
         return []

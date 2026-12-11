@@ -5,6 +5,8 @@ logs/flow_engine.log) and never breaks the task. Config comes from env only —
 no secret is ever written to disk by this module.
 """
 
+from __future__ import annotations
+
 import datetime
 import json
 import os
@@ -12,38 +14,39 @@ import smtplib
 import urllib.error
 import urllib.request
 from email.message import EmailMessage
+from typing import Any
 
 from flow_engine.secrets import redact
 
 # Audit C3: notify must not import engine (that edge closed the engine/notify/backup cycle).
 # The engine installs its JSON-line writer here; without it the outcome log line is skipped
 # (notifications and their results are unchanged — the line was always best-effort).
-_log_sink = None
+_log_sink: Any = None
 
 
-def set_log_sink(fn):
+def set_log_sink(fn: Any) -> None:
     """Install the log-line writer (engine does this at import time; tests may point it elsewhere)."""
     global _log_sink
     _log_sink = fn
 
 
-def _telegram_token():
+def _telegram_token() -> str:
     return os.environ.get("FLOW_TELEGRAM_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or ""
 
 
-def _telegram_chat():
+def _telegram_chat() -> str:
     return os.environ.get("FLOW_TELEGRAM_CHAT_ID") or os.environ.get("TELEGRAM_HOME_CHANNEL_THREAD_ID") or ""
 
 
-def telegram_enabled():
+def telegram_enabled() -> bool:
     return bool(_telegram_token() and _telegram_chat())
 
 
-def _telegram_api():
+def _telegram_api() -> str:
     return os.environ.get("FLOW_TELEGRAM_API") or "https://api.telegram.org"
 
 
-def send_telegram(text, timeout=10):
+def send_telegram(text: str, timeout: float = 10) -> tuple[bool, str]:
     """One bot API message. Returns (ok, detail). Never raises."""
     if not telegram_enabled():
         return False, "telegram not configured (FLOW_TELEGRAM_TOKEN + FLOW_TELEGRAM_CHAT_ID)"
@@ -59,11 +62,11 @@ def send_telegram(text, timeout=10):
         return False, redact(f"{type(e).__name__}: {e}")[:200]
 
 
-def smtp_enabled():
+def smtp_enabled() -> bool:
     return bool(os.environ.get("FLOW_SMTP_HOST") and os.environ.get("FLOW_SMTP_USER"))
 
 
-def send_email(subject, body, to=None, timeout=15):
+def send_email(subject: str, body: str, to: str | None = None, timeout: float = 15) -> tuple[bool, str]:
     """Owner SMTP relay (STARTTLS or SSL). Returns (ok, detail). Never raises; failures are logged."""
     to = to or os.environ.get("FLOW_NOTIFY_EMAIL") or ""  # F12: no hardcoded personal fallback — unconfigured installs get a clear "not configured" instead of emailing a real person
     host = os.environ.get("FLOW_SMTP_HOST") or ""
@@ -91,7 +94,7 @@ def send_email(subject, body, to=None, timeout=15):
         return False, redact(f"{type(e).__name__}: {e}")[:200]
 
 
-def notify(status, task_id, detail="", cost_usd=None, sha_pr=""):
+def notify(status: Any, task_id: Any, detail: Any = "", cost_usd: float | None = None, sha_pr: str = "") -> dict[str, Any]:
     """Fire every configured channel for one task event. Never raises: a broken notifier
     must not take the task down with it. Each outcome lands in the engine JSON log."""
     text = f"flow-task {status}: task {task_id}"
@@ -101,7 +104,7 @@ def notify(status, task_id, detail="", cost_usd=None, sha_pr=""):
         text += f"\ncost: ${cost_usd}"
     if sha_pr:
         text += f"\n{sha_pr}"
-    outcomes = {}
+    outcomes: dict[str, Any] = {}
     if telegram_enabled():
         ok, why = send_telegram(text)
         outcomes["telegram"] = {"ok": ok, "detail": why}

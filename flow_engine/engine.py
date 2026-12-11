@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import time
 from pathlib import Path
+from typing import Any
 
 from flow_engine import agents, api, backup, bridge, gate, intake, notify, sandbox
 from flow_engine.cost import CostEstimator
@@ -27,7 +28,7 @@ agents.set_engine_root(lambda: ROOT)
 sandbox.set_engine_root(lambda: ROOT)
 
 
-def user():
+def user() -> str:
     """The caller's namespace for multi-user installs (SRS §2.2): FLOW_USER, else '' (flat single-user, keys unchanged)."""
     return os.environ.get("FLOW_USER", "").strip()
 
@@ -98,11 +99,11 @@ load_env()
 load_config()
 
 
-def now():
+def now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
-def redis():
+def redis() -> Any:
     """SRS v3.0: the SQLite queue store is the default broker; FLOW_QUEUE=redis opts back in."""
     from flow_engine import queue_store
     if os.environ.get("FLOW_QUEUE", "sqlite").strip().lower() in ("redis", "tcp"):

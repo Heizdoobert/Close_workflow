@@ -76,3 +76,50 @@ strict = true
 [[tool.mypy.overrides]]
 module = "flow_engine.apiprice"
 strict = true
+
+# Audit R1 (2026-12-11): strict expansion, batch 1 — leaf modules with a clean
+# transitive closure (stdlib-only, or importing the strict subset above).
+# auditlog/cleanup/triage are annotated too but gated in CI only once engine.py
+# itself is strict-clean (they import engine; see .agent/artifacts/audit-20261211-r2).
+[[tool.mypy.overrides]]
+module = "flow_engine.result"
+strict = true
+
+[[tool.mypy.overrides]]
+module = "flow_engine.apilog"
+strict = true
+
+[[tool.mypy.overrides]]
+module = "flow_engine.resp"
+strict = true
+
+[[tool.mypy.overrides]]
+module = "flow_engine.notify"
+strict = true
+
+[[tool.mypy.overrides]]
+module = "flow_engine.method"
+strict = true
+
+[[tool.mypy.overrides]]
+module = "flow_engine.auditlog"
+strict = true
+
+[[tool.mypy.overrides]]
+module = "flow_engine.cleanup"
+strict = true
+
+[[tool.mypy.overrides]]
+module = "flow_engine.triage"
+strict = true
+
+# Audit R2: plan.py split — new leaf modules extracted from the god module.
+# plangit is annotated but NOT gated yet: it keeps 4 pre-existing msvcrt attr-defined
+# errors (Windows-only module, unfixable without a type: ignore — plan.py had the same 4).
+[[tool.mypy.overrides]]
+module = "flow_engine.plantokens"
+strict = true
+
+[[tool.mypy.overrides]]
+module = "flow_engine.planprompts"
+strict = true
