@@ -3,6 +3,7 @@ interview._parse and bridge._mcp_parse. Contract under test: garbage raises only
 (PlanError, InterviewError, ValueError), a success is well-formed, and a fenced or framed valid reply round-trips.
 """
 import json
+import subprocess
 
 import pytest
 from hypothesis import event, given, settings
@@ -17,24 +18,12 @@ LEAF = st.one_of(st.none(), st.booleans(), st.integers(-10**6, 10**6), st.floats
 VALUE = st.recursive(LEAF, lambda kids: st.one_of(st.lists(kids, max_size=4), st.dictionaries(TEXT, kids, max_size=4)), max_leaves=12)
 OBJECT = st.dictionaries(TEXT, VALUE, max_size=4)
 WS = st.text(alphabet=" \t\n\r", max_size=6)
-# raw json.loads raises RecursionError from ~10k nesting on py3.12 (about 1k on py3.9); 20000 is above that on both
+# raw json.loads raises RecursionError from ~10k nesting on py3.12 (about 1k on py3.9); the parsers must still give their documented error
 DEPTH = st.integers(20000, 50000)
 
 
 def nested(n):
     return "[" * n + "]" * n
-
-
-def _probe_json_recurses():
-    # True where json.loads raises RecursionError on 50000-deep nesting (py3.9-3.12); False on py3.13+.
-    try:
-        json.loads(nested(50000))
-    except RecursionError:
-        return True
-    return False
-
-
-_JSON_RECURSES = _probe_json_recurses()
 
 
 # --- planbase.extract_json ---
@@ -70,7 +59,6 @@ def test_extract_json_accepts_raw_newline_inside_string():
     assert extract_json('{"a": "x\ny"}') == {"a": "x\ny"}
 
 
-@pytest.mark.xfail(condition=_JSON_RECURSES, strict=True, raises=RecursionError, reason="BUG: flow_engine/planbase.py:25 json.loads raises RecursionError on deep nesting, not PlanError")
 @settings(**PROP)
 @given(n=DEPTH)
 def test_extract_json_deep_nesting_is_plan_error(n):
@@ -155,7 +143,6 @@ def test_interview_parse_garbage_raises_only_interview_error(text):
     assert isinstance(r, dict)
 
 
-@pytest.mark.xfail(condition=_JSON_RECURSES, strict=True, raises=RecursionError, reason="BUG: flow_engine/planbase.py:25 RecursionError passes interview.py:22 (catches PlanError only)")
 @settings(**PROP)
 @given(n=DEPTH)
 def test_interview_parse_deep_nesting_is_interview_error(n):
@@ -219,7 +206,6 @@ def test_sse_returns_matching_frame_or_value_error(frames, req_id, sep):
     assert matches and r["result"]["i"] == req_id
 
 
-@pytest.mark.xfail(condition=_JSON_RECURSES, strict=True, raises=RecursionError, reason="BUG: flow_engine/bridge.py:88 json.loads RecursionError on deep nesting, not ValueError")
 @settings(**PROP)
 @given(n=DEPTH)
 def test_mcp_parse_deep_nesting_is_value_error(n):
@@ -231,7 +217,6 @@ def test_mcp_parse_deep_nesting_is_value_error(n):
     assert r["jsonrpc"] == "2.0" and r["id"] == 1 and "result" in r
 
 
-@pytest.mark.xfail(condition=_JSON_RECURSES, strict=True, raises=RecursionError, reason="BUG: flow_engine/bridge.py:27 json.loads RecursionError in SSE frame, not ValueError")
 @settings(**PROP)
 @given(n=DEPTH)
 def test_sse_deep_nesting_is_value_error(n):
@@ -241,3 +226,10 @@ def test_sse_deep_nesting_is_value_error(n):
     except ValueError:
         return
     assert r["jsonrpc"] == "2.0" and r["id"] == 1 and "result" in r
+
+
+def test_get_recipe_deep_json_is_empty_not_recursion(monkeypatch):
+    # bridge.py get_recipe: the CLI fallback must map RecursionError to the "no recipe" answer (regression guard)
+    monkeypatch.setattr(bridge, "_mcp_call", lambda *a, **k: (False, None, "down"))
+    monkeypatch.setattr(bridge, "run_agent", lambda *a, **k: subprocess.CompletedProcess(a, 0, nested(30000), ""))
+    assert bridge.get_recipe("k") == ""

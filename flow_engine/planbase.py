@@ -23,7 +23,7 @@ def extract_json(text: str) -> dict[str, Any]:
         raise PlanError("reply contains no JSON object")
     try:
         return cast(dict[str, Any], json.loads(t[i:j + 1], strict=False))  # strict=False: models put raw newlines/tabs inside strings
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:  # RecursionError: json.loads on very deep nesting
         raise PlanError(f"invalid JSON: {e}")
 
 
