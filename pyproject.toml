@@ -11,7 +11,8 @@ license = {text = "Apache-2.0"}
 dependencies = ["tomli; python_version < '3.11'"]
 
 [project.optional-dependencies]
-test = ["pytest"]
+test = ["pytest", "hypothesis>=6.100"]
+mutation = ["mutmut>=3.3.1,<4"]
 
 [project.scripts]
 flow-task = "flow_engine.cli:main"
