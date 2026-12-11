@@ -8,12 +8,15 @@
  NEEDS_HUMAN and is never auto-retried again. Infrastructure and logic failures are only reported, never requeued.
 """
 
+from __future__ import annotations
+
 import json
 import os
 import re
 import shutil
 import time
 from pathlib import Path
+from typing import Any, cast
 
 from flow_engine import engine
 
@@ -32,7 +35,7 @@ SIGNATURES = [
 UNKNOWN = ("logic:unknown", False)
 
 
-def classify(error):
+def classify(error: str | None) -> tuple[str, bool]:
     """(category, requeue?) for an error string. Unknown errors are reported, never requeued."""
     text = (error or "").strip()
     for rx, cat, requeue in SIGNATURES:
@@ -41,13 +44,13 @@ def classify(error):
     return UNKNOWN
 
 
-def _tid_of(name):
+def _tid_of(name: str | Path) -> str:
     """The task id of a failed-task file name: the last _-segment before .txt (engine names them <stamp>_<tid>.txt)."""
     stem = Path(name).stem
     return stem.rsplit("_", 1)[-1] if "_" in stem else stem
 
 
-def _error_of(tid, logs_dir):
+def _error_of(tid: str, logs_dir: str | Path) -> str:
     """The error field of the newest logs/<tid>_*.log record, or '' when there is no log."""
     best = ""
     for log in sorted(Path(logs_dir).glob(f"{tid}_*.log")):
@@ -59,25 +62,25 @@ def _error_of(tid, logs_dir):
     return best
 
 
-def _state_path(incoming):
+def _state_path(incoming: str | Path) -> Path:
     return Path(incoming) / "triage_state.json"
 
 
-def _load_state(incoming):
+def _load_state(incoming: str | Path) -> dict[str, Any]:
     try:
-        return json.loads(_state_path(incoming).read_text(encoding="utf-8"))
+        return cast(dict[str, Any], json.loads(_state_path(incoming).read_text(encoding="utf-8")))
     except (OSError, ValueError):
         return {}
 
 
-def _save_state(incoming, state):
+def _save_state(incoming: str | Path, state: dict[str, Any]) -> None:
     p = _state_path(incoming)
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps(state, indent=1, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, p)
 
 
-def scan(incoming=None, logs=None):
+def scan(incoming: str | Path | None = None, logs: str | Path | None = None) -> list[dict[str, Any]]:
     """Classify every failed task file. Returns [{"tid", "file", "error", "category", "requeue", "retry_count", "action"}].
 
     action is what --apply would do: "requeue", "dead_letter", "report" (infra/logic: left in place) or "skip".
@@ -85,7 +88,7 @@ def scan(incoming=None, logs=None):
     incoming = Path(incoming) if incoming else engine.INCOMING
     logs = Path(logs) if logs else engine.LOGS
     state = _load_state(incoming)
-    rows = []
+    rows: list[dict[str, Any]] = []
     for f in sorted(Path(incoming / "failed").glob("*.txt")) if (Path(incoming / "failed").is_dir()) else []:
         tid = _tid_of(f.name)
         error = _error_of(tid, logs)
@@ -102,7 +105,7 @@ def scan(incoming=None, logs=None):
     return rows
 
 
-def apply(rows, incoming=None):
+def apply(rows: list[dict[str, Any]], incoming: str | Path | None = None) -> dict[str, int]:
     """Execute the triage: requeue transient tasks (retry_count+1), dead-letter the exhausted ones. Returns counts."""
     incoming = Path(incoming) if incoming else engine.INCOMING
     failed = Path(incoming) / "failed"
@@ -129,12 +132,12 @@ def apply(rows, incoming=None):
     return counts
 
 
-def report(rows):
+def report(rows: list[dict[str, Any]]) -> str:
     """One line per task plus a category summary: what a dry-run shows before anything moves."""
     lines = []
     for r in rows:
         lines.append(f"{r['action']:<12} {r['file']:<45} retry={r['retry_count']}  {r['category']:<22} {r['error'][:80]}")
-    counts = {}
+    counts: dict[str, int] = {}
     for r in rows:
         counts[r["category"]] = counts.get(r["category"], 0) + 1
     lines.append("")

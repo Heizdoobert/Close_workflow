@@ -6,16 +6,20 @@
  single-user local installs keep working exactly as before.
 """
 
+from __future__ import annotations
+
 import json
 import os
+from typing import Any
 
 from flow_engine import engine
+from flow_engine.resp import RedisError
 from flow_engine.secrets import redact_shapes
 
 AUDIT = engine.LOGS / "audit.log"
 
 
-def audit(action, target="", user=None, result="", detail=""):
+def audit(action: Any, target: Any = "", user: str | None = None, result: Any = "", detail: Any = "") -> None:
     """Append one redacted JSON line to logs/audit.log. Never raises: an audit failure must not break the action it records."""
     try:
         rec = {"ts": engine.now(), "action": action, "target": str(target)[:200],
@@ -27,7 +31,7 @@ def audit(action, target="", user=None, result="", detail=""):
         pass
 
 
-def tail(n=20):
+def tail(n: int = 20) -> list[str]:
     """The last n audit lines (for `flow-task audit`)."""
     try:
         lines = AUDIT.read_text(encoding="utf-8").splitlines()
@@ -38,7 +42,7 @@ def tail(n=20):
 
 # --- per-user rate limit (Redis token bucket; no-op when unset or Redis is down) ---
 
-def rate_limit(user=None, limit=None, window=None):
+def rate_limit(user: str | None = None, limit: int | None = None, window: int | None = None) -> bool:
     """True when the user may act now. FLOW_RATE_LIMIT=0 disables; unset limit = unlimited (flat single-user default)."""
     user = user or engine.user()
     limit = int(os.environ.get("FLOW_RATE_LIMIT", limit) or 0) if limit is not None else int(os.environ.get("FLOW_RATE_LIMIT", "0") or 0)
@@ -53,6 +57,6 @@ def rate_limit(user=None, limit=None, window=None):
             r.call("EXPIRE", key, window)
         else:
             r.call("EXPIRE", key, window)  # sliding-ish: the window restarts on every hit (simple, good enough for abuse control)
-        return pipe <= limit
-    except (OSError, engine.RedisError):
+        return bool(pipe <= limit)
+    except (OSError, RedisError):
         return True  # Redis down: never block work on the limiter itself
