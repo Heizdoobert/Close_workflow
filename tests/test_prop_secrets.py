@@ -2,7 +2,6 @@
 
 import string
 
-import pytest
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
@@ -158,11 +157,6 @@ def test_redact_removes_assigned_secret_value(parts):
     assert value not in secrets.redact(kw + op + value)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="BUG: flow_engine/secrets.py:18 assigned-secret rewrites the value to [REDACTED], which the same rule still matches, so redact output is not secret-free",
-)
 @PROP
 @given(st.one_of(DOC, ASSIGN_DOC))
 def test_redact_output_has_no_match_of_any_secret_pattern(text):
