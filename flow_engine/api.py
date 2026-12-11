@@ -14,8 +14,19 @@ import subprocess
 import threading
 import time
 
-from flow_engine import apiclient, apilog, apiprice, engine
+from flow_engine import apiclient, apilog, apiprice
 from flow_engine.result import Result
+
+# Audit C3: api must not import engine (that edge closed the agents->api->engine->agents cycle).
+# engine installs its JSON-line writer here at import time; without it the attempt log line is
+# skipped (it was always best-effort — a logging failure must never fail the call).
+_log_sink = None
+
+
+def set_log_sink(fn):
+    """Install the JSON-line writer (engine does this at import time)."""
+    global _log_sink
+    _log_sink = fn
 
 DEFAULT_BASE = {"anthropic": "https://api.anthropic.com", "openai": "https://api.openai.com"}
 KEY_ENV = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
@@ -92,7 +103,8 @@ def _breaker_ok(provider):
 def _log(o, provider, model, usage, cost, started, status):
     """One JSON line for this attempt (apilog.line): no prompt, no key."""
     latency_ms = (time.monotonic() - started) * 1000
-    engine.log(apilog.line(getattr(o, "role", ""), f"api:{provider}", model, usage, cost, latency_ms, status))
+    if _log_sink is not None:
+        _log_sink(apilog.line(getattr(o, "role", ""), f"api:{provider}", model, usage, cost, latency_ms, status))
 
 
 def run_api(model, prompt, o):

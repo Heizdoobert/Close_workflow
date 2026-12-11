@@ -1854,3 +1854,16 @@ def write_status(pid):
 # global, so monkeypatching plan.create still works) instead of interview importing plan, which
 # would close the interview<->plan cycle.
 interview.set_create(lambda goal, model, brief: create(goal, model, brief=brief))
+
+
+def _listener_maintenance():
+    """One listener loop iteration of plan upkeep: restart a runner that died mid-run, then auto-revise
+    awaiting plans (SRS v3.0: 5 min without approval -> auto-draft, owner picks old or new)."""
+    resume_stale()
+    auto_revise_awaiting()
+
+
+# Audit C3: the listener calls this through engine.set_plan_maintenance instead of engine importing
+# plan (that edge closed the engine<->plan cycle). resume_stale / auto_revise_awaiting are read at
+# call time, so monkeypatching them in tests still works.
+engine.set_plan_maintenance(_listener_maintenance)

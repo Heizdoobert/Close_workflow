@@ -10,7 +10,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from flow_engine import agents, backup, bridge, gate, intake, notify, sandbox
+from flow_engine import agents, api, backup, bridge, gate, intake, notify, sandbox
 from flow_engine.cost import CostEstimator
 from flow_engine.resp import Redis, RedisError
 
@@ -116,10 +116,22 @@ def log(line):
         f.write(line + "\n")
 
 
-# Audit C3: notify and sandbox write their JSON lines through this seam (reads the engine.LOG/LOGS
+# Audit C3: notify, sandbox and api write their JSON lines through this seam (reads the engine.LOG/LOGS
 # globals at call time, so monkeypatching them still redirects the writes) instead of importing engine.
 notify.set_log_sink(log)
 sandbox.set_log_sink(log)
+api.set_log_sink(log)
+
+# Audit C3: the listener's plan maintenance (resume stale runners, auto-revise awaiting plans) comes
+# through this seam instead of engine importing plan, which would close the engine<->plan cycle.
+# plan registers it at import time; the real listener path (cli `flow-task listen`) imports plan.
+_plan_maintenance = None
+
+
+def set_plan_maintenance(fn):
+    """Install the per-loop plan maintenance step (plan does this at import time)."""
+    global _plan_maintenance
+    _plan_maintenance = fn
 
 
 def _payload(message, parent_model=None, workdir=None):
@@ -515,15 +527,15 @@ def listen(poll=2.0):
     for d in (INCOMING / "processed", INCOMING / "failed", LOGS):
         d.mkdir(parents=True, exist_ok=True)
     print(f"listener watching {INCOMING}", flush=True)
-    from flow_engine import plan  # late import: plan needs engine
     r = redis()
     done_since_snapshot = 0
     try:
         while True:
             # ponytail: tasks run one at a time; add a worker pool if queue depth matters
             intake.publish(ROOT, INCOMING, user())
-            plan.resume_stale()  # a plan runner that died mid-run is restarted here
-            plan.auto_revise_awaiting()  # SRS v3.0: 5 min without approval -> auto-draft, owner picks old or new
+            if _plan_maintenance is not None:
+                # plan registers this at import time: resume stale runners + auto-revise awaiting plans
+                _plan_maintenance()
             for p in sorted(INCOMING.glob("*.txt"), key=lambda p: p.stat().st_mtime):
                 if time.time() - p.stat().st_mtime > 1:  # still being written otherwise
                     before = _count_terminal()
