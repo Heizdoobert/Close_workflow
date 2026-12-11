@@ -8,8 +8,6 @@
 
 import json
 import os
-import time
-from pathlib import Path
 
 from flow_engine import engine
 from flow_engine.secrets import redact_shapes
@@ -50,7 +48,6 @@ def rate_limit(user=None, limit=None, window=None):
     try:
         r = engine.redis()
         key = f"rl:{user}"
-        now = int(time.time())
         pipe = r.call("INCR", key)
         if pipe == 1:
             r.call("EXPIRE", key, window)

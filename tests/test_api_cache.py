@@ -3,9 +3,9 @@
 import json
 import subprocess
 
+import fake_api
 import pytest
 
-import fake_api
 from flow_engine import api, apiclient
 
 KEY = "sk-test-SECRET-do-not-leak"

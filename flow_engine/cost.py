@@ -11,14 +11,18 @@ FLOW_PRICE_<MODEL> (the apiprice.py naming): either "input,output" or the 4-part
 fallback rate, deliberately high so an unknown model cannot overspend silently.
 """
 
+from __future__ import annotations
+
 import os
 import re
+from collections.abc import Iterable, Iterator, Mapping
+from typing import cast
 
 BILLED_TOKENS = ("input_tokens", "cache_create", "output_tokens", "thinking")  # always billed; cache_read only with FLOW_BUDGET_CACHE_READ=1
 
 # USD per million tokens (input, output) for the agy models in use. Keys are regexes matched against the
 # model id; the longest matching key wins. These are estimates: check them against the provider's price list.
-DEFAULT_PRICES = {r"gpt-?oss.*120b": (0.15, 0.60), r"gemini.*flash": (0.30, 2.50), "gemini-4-hydrogen": (0.10, 0.40)}
+DEFAULT_PRICES: dict[str, tuple[float, float]] = {r"gpt-?oss.*120b": (0.15, 0.60), r"gemini.*flash": (0.30, 2.50), "gemini-4-hydrogen": (0.10, 0.40)}
 AGY_PRICES = DEFAULT_PRICES  # backward-compatible alias: the table moved here from agents.py
 FALLBACK_RATE = (5.0, 25.0)  # a model not in the table is billed at this rate, deliberately high
 AGY_FALLBACK_RATE = FALLBACK_RATE
@@ -26,32 +30,32 @@ AGY_FALLBACK_RATE = FALLBACK_RATE
 _BACKEND_PREFIX = re.compile(r"^(agy|claude|opencode|api):(.+)$")
 
 
-def _env_name(model):
+def _env_name(model: str | None) -> str:
     return "FLOW_PRICE_" + re.sub(r"[^A-Z0-9]", "_", (model or "").upper())
 
 
-def _norm_key(s):
+def _norm_key(s: str | None) -> str:
     return re.sub(r"[^a-z0-9]+", "", (s or "").lower())
 
 
-def _bare_model(m):
+def _bare_model(m: str) -> str:
     hit = _BACKEND_PREFIX.match(m or "")
     return hit.group(2) if hit else m
 
 
-def _rate_tuple(value, what="price"):
+def _rate_tuple(value: object, what: str = "price") -> tuple[float, float]:
     try:
-        parts = tuple(value)
+        parts = tuple(cast("Iterable[float]", value))
     except TypeError:
         raise ValueError(f"{what} needs (input, output) USD per million tokens, got {value!r}")
     if len(parts) == 2:
-        return parts
+        return (parts[0], parts[1])
     if len(parts) == 4:  # apiprice form (input, cache_read, cache_create, output): cache is billed at the input rate here
         return (parts[0], parts[3])
     raise ValueError(f"{what} needs 2 (input,output) or 4 (input,cache_read,cache_create,output) numbers, got {value!r}")
 
 
-def _parse_price_env(name, raw):
+def _parse_price_env(name: str, raw: str) -> tuple[float, float]:
     parts = [p.strip() for p in str(raw).split(",")]
     if len(parts) not in (2, 4) or any(p == "" for p in parts):
         raise ValueError(f"{name} needs 2 (input,output) or 4 (input,cache_read,cache_create,output) numbers, got {raw!r}")
@@ -65,14 +69,14 @@ def _parse_price_env(name, raw):
 class TokenCounter:
     """Token totals for one plan or one call, with the budget's billable rules."""
 
-    def __init__(self, tokens=None, **more):
-        self.tokens = {}
+    def __init__(self, tokens: Mapping[str, int | float] | TokenCounter | None = None, **more: int | float) -> None:
+        self.tokens: dict[str, int | float] = {}
         if tokens is not None:
             self.add(tokens)
         if more:
             self.add(more)
 
-    def add(self, tokens=None, **more):
+    def add(self, tokens: Mapping[str, int | float] | TokenCounter | None = None, **more: int | float) -> TokenCounter:
         """Merge a token dict (or keyword counts) into the totals. Returns self for chaining."""
         if isinstance(tokens, TokenCounter):
             tokens = tokens.tokens
@@ -84,64 +88,64 @@ class TokenCounter:
 
     update = add
 
-    def _src(self, tokens):
+    def _src(self, tokens: Mapping[str, int | float] | TokenCounter | None) -> Mapping[str, int | float]:
         if tokens is None:
             return self.tokens
         return tokens.tokens if isinstance(tokens, TokenCounter) else tokens
 
-    def billable_tokens(self, tokens=None):
+    def billable_tokens(self, tokens: Mapping[str, int | float] | TokenCounter | None = None) -> int | float:
         """Tokens the budget counts: input, cache writes, output and thinking. Cache reads count only when FLOW_BUDGET_CACHE_READ=1."""
         t = self._src(tokens)
         n = sum(t.get(k, 0) for k in BILLED_TOKENS)
         return n + (t.get("cache_read", 0) if os.environ.get("FLOW_BUDGET_CACHE_READ") == "1" else 0)
 
-    def billable(self, tokens=None):
+    def billable(self, tokens: Mapping[str, int | float] | TokenCounter | None = None) -> int | float:
         return self.billable_tokens(tokens)
 
-    def cache_read_tokens(self, tokens=None):
+    def cache_read_tokens(self, tokens: Mapping[str, int | float] | TokenCounter | None = None) -> int | float:
         return self._src(tokens).get("cache_read", 0)
 
-    def total(self, tokens=None):
+    def total(self, tokens: Mapping[str, int | float] | TokenCounter | None = None) -> int | float:
         """Every counted token kind summed, cache reads included."""
         return sum(v for v in self._src(tokens).values() if isinstance(v, (int, float)) and not isinstance(v, bool))
 
     @staticmethod
-    def token_budget():
+    def token_budget() -> int:
         """FLOW_PLAN_MAX_TOKENS: billable tokens one plan may spend. 0 (the default) means no token budget."""
         return int(os.environ.get("FLOW_PLAN_MAX_TOKENS") or 0)
 
-    def summary(self, tokens=None):
+    def summary(self, tokens: Mapping[str, int | float] | TokenCounter | None = None) -> dict[str, object]:
         """budget and left are None when no token budget is set, as plan.status always showed them."""
         budget = self.token_budget()
         used = self.billable_tokens(tokens)
         return {"billable": used, "cache_read": self.cache_read_tokens(tokens), "budget": budget or None,
                 "left": budget - used if budget else None}
 
-    def to_dict(self):
+    def to_dict(self) -> dict[str, int | float]:
         return dict(self.tokens)
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"TokenCounter({self.tokens!r})"
 
 
-def billable_tokens(tokens):
+def billable_tokens(tokens: Mapping[str, int | float]) -> int | float:
     return TokenCounter(tokens).billable_tokens()
 
 
-def billable(tokens):
+def billable(tokens: Mapping[str, int | float]) -> int | float:
     """Tokens the budget counts for a raw token dict; moved here from plan.py (plan.py historically defined it)."""
     return TokenCounter(tokens).billable_tokens()
 
 
-def total_tokens(tokens):
+def total_tokens(tokens: Mapping[str, int | float]) -> int | float:
     return TokenCounter(tokens).total()
 
 
-def token_budget():
+def token_budget() -> int:
     return TokenCounter.token_budget()
 
 
-def token_summary(state):
+def token_summary(state: Mapping[str, object]) -> dict[str, object]:
     """Token totals for a plan state dict (or a raw token dict): billable, cache_read, budget, left."""
     t = state.get("tokens") if isinstance(state, dict) else None
     if not isinstance(t, dict):
@@ -149,37 +153,26 @@ def token_summary(state):
     return TokenCounter(t).summary()
 
 
-def sum_tokens(calls):
-    """Per-counter total of ledger rows (state['calls']): state['tokens'] starts from the planning calls so it agrees with them."""
-    total = {}
-    for c in calls or []:
-        if isinstance(c, dict):
-            for k, v in c.items():
-                if isinstance(v, (int, float)) and not isinstance(v, bool):
-                    total[k] = total.get(k, 0) + v
-    return total
-
-
 class PricingTable:
     """model -> (input_per_m, output_per_m) USD, with regex keys, FLOW_PRICE_<MODEL> overrides and a fallback rate."""
 
-    def __init__(self, prices=None, fallback=None, *, fallback_rate=None, default_rate=None, env_prices=None, environ=None):
+    def __init__(self, prices: Mapping[str, object] | None = None, fallback: object = None, *, fallback_rate: object = None, default_rate: object = None, env_prices: Mapping[str, object] | None = None, environ: Mapping[str, str] | None = None) -> None:
         chosen = fallback if fallback is not None else fallback_rate if fallback_rate is not None else default_rate
-        self.fallback = _rate_tuple(FALLBACK_RATE if chosen is None else chosen, "fallback rate")
-        self.prices = {str(k): _rate_tuple(v, f"price for {k!r}") for k, v in (DEFAULT_PRICES if prices is None else prices).items()}
-        self._env_prices = {}  # normalized model key -> (env name, raw value), parsed lazily on lookup
-        self._env_cache = {}
-        self._environ = environ
+        self.fallback: tuple[float, float] = _rate_tuple(FALLBACK_RATE if chosen is None else chosen, "fallback rate")
+        self.prices: dict[str, tuple[float, float]] = {str(k): _rate_tuple(v, f"price for {k!r}") for k, v in (DEFAULT_PRICES if prices is None else prices).items()}
+        self._env_prices: dict[str, tuple[str, str]] = {}  # normalized model key -> (env name, raw value), parsed lazily on lookup
+        self._env_cache: dict[tuple[str, str], tuple[float, float]] = {}
+        self._environ: Mapping[str, str] | None = environ
         for k, v in (env_prices or {}).items():
             if isinstance(v, str):
                 name = _env_name(k)
                 self._env_prices[_norm_key(k)] = (name, v)
             else:
                 self.prices[str(k)] = _rate_tuple(v, f"price for {k!r}")
-        self.fallback_rate = self.fallback
+        self.fallback_rate: tuple[float, float] = self.fallback
 
     @classmethod
-    def from_env(cls, environ=None):
+    def from_env(cls, environ: Mapping[str, str] | None = None) -> PricingTable:
         """Defaults plus every FLOW_PRICE_<MODEL> in the environment. Values stay raw until their model is
         priced, so a malformed price for an unrelated model cannot break an agy call that never uses it."""
         env = os.environ if environ is None else environ
@@ -189,16 +182,16 @@ class PricingTable:
                 table._env_prices[_norm_key(name[len("FLOW_PRICE_"):])] = (name, raw)
         return table
 
-    def _env(self):
+    def _env(self) -> Mapping[str, str]:
         return os.environ if self._environ is None else self._environ
 
-    def _parse_cached(self, name, raw):
+    def _parse_cached(self, name: str, raw: str) -> tuple[float, float]:
         key = (name, raw)
         if key not in self._env_cache:
             self._env_cache[key] = _parse_price_env(name, raw)
         return self._env_cache[key]
 
-    def _lookup(self, model):
+    def _lookup(self, model: str | None) -> tuple[float, float] | None:
         m = (model or "").strip().lower()
         bare = _bare_model(m)
         candidates = [bare] if bare == m else [bare, m]
@@ -221,7 +214,7 @@ class PricingTable:
             for k, v in self.prices.items():
                 if _norm_key(k) == nb:
                     return v
-        keys = []
+        keys: list[str] = []
         for cand in candidates:
             for k in self.prices:
                 try:
@@ -231,50 +224,50 @@ class PricingTable:
                     continue
         return self.prices[max(keys, key=len)] if keys else None
 
-    def rate_for(self, model):
+    def rate_for(self, model: str | None) -> tuple[float, float]:
         """(input, output) USD per million tokens for a model id; the fallback rate when nothing matches."""
         found = self._lookup(model)
         return found if found is not None else self.fallback
 
-    def rate(self, model):
+    def rate(self, model: str | None) -> tuple[float, float]:
         return self.rate_for(model)
 
-    def price_for(self, model):
+    def price_for(self, model: str | None) -> tuple[float, float]:
         return self.rate_for(model)
 
-    def get(self, model, default=None):
+    def get(self, model: str | None, default: tuple[float, float] | None = None) -> tuple[float, float] | None:
         found = self._lookup(model)
         return found if found is not None else default
 
-    def __getitem__(self, model):
+    def __getitem__(self, model: str) -> tuple[float, float]:
         return self.rate_for(model)
 
-    def __contains__(self, model):
+    def __contains__(self, model: str | None) -> bool:
         return self._lookup(model) is not None
 
-    def keys(self):
+    def keys(self) -> Iterable[str]:
         return self.prices.keys()
 
-    def items(self):
+    def items(self) -> Iterable[tuple[str, tuple[float, float]]]:
         return self.prices.items()
 
-    def values(self):
+    def values(self) -> Iterable[tuple[float, float]]:
         return self.prices.values()
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[str]:
         return iter(self.prices)
 
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self.prices)
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"PricingTable({self.prices!r}, fallback={self.fallback!r})"
 
 
 class CostEstimator:
     """Estimated USD for one call from its token counts and a PricingTable (from_env by default)."""
 
-    def __init__(self, pricing=None, table=None, prices=None, fallback=None):
+    def __init__(self, pricing: PricingTable | Mapping[str, object] | CostEstimator | None = None, table: PricingTable | None = None, prices: Mapping[str, object] | None = None, fallback: object = None) -> None:
         if isinstance(pricing, PricingTable):
             self.pricing = pricing
         elif isinstance(table, PricingTable):
@@ -285,15 +278,15 @@ class CostEstimator:
             self.pricing = pricing.pricing
         else:
             self.pricing = PricingTable.from_env()
-        self.table = self.pricing
+        self.table: PricingTable = self.pricing
 
-    def rate_for(self, model):
+    def rate_for(self, model: str | None) -> tuple[float, float]:
         return self.pricing.rate_for(model)
 
-    def rate(self, model):
+    def rate(self, model: str | None) -> tuple[float, float]:
         return self.rate_for(model)
 
-    def estimate(self, model, tokens=None, **more) -> float:
+    def estimate(self, model: str | None, tokens: Mapping[str, int | float] | TokenCounter | int | float | None = None, **more: int | float) -> float:
         """Estimated USD for one call. Cache reads and writes are billed at the input rate: a conservative estimate.
         `tokens` is a token dict (or a TokenCounter); counts may also be passed as keywords."""
         if isinstance(tokens, TokenCounter):
@@ -308,20 +301,20 @@ class CostEstimator:
             raise TypeError(f"tokens must be a dict, a TokenCounter or a number, got {type(tokens).__name__}")
         src.update(more)
         rate_in, rate_out = self.rate_for(model)
-        billed_in = src.get("input_tokens", 0) + src.get("cache_read", 0) + src.get("cache_create", 0)
-        return (billed_in * rate_in + src.get("output_tokens", 0) * rate_out) / 1_000_000
+        billed_in = float(src.get("input_tokens", 0)) + float(src.get("cache_read", 0)) + float(src.get("cache_create", 0))
+        return (billed_in * rate_in + float(src.get("output_tokens", 0)) * rate_out) / 1_000_000
 
-    def cost(self, model, tokens=None, **more) -> float:
+    def cost(self, model: str | None, tokens: Mapping[str, int | float] | TokenCounter | int | float | None = None, **more: int | float) -> float:
         return self.estimate(model, tokens, **more)
 
-    def estimate_cost(self, model, tokens=None, **more) -> float:
+    def estimate_cost(self, model: str | None, tokens: Mapping[str, int | float] | TokenCounter | int | float | None = None, **more: int | float) -> float:
         return self.estimate(model, tokens, **more)
 
-    def over_budget(self, model, tokens, budget) -> bool:
+    def over_budget(self, model: str | None, tokens: Mapping[str, int | float] | TokenCounter | int | float | None, budget: float) -> bool:
         return self.estimate(model, tokens) > budget
 
     __call__ = estimate
 
 
-def estimate_cost(model, tokens=None, pricing=None, **more) -> float:
+def estimate_cost(model: str | None, tokens: Mapping[str, int | float] | TokenCounter | int | float | None = None, pricing: PricingTable | Mapping[str, object] | None = None, **more: int | float) -> float:
     return CostEstimator(pricing).estimate(model, tokens, **more)

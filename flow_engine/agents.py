@@ -20,17 +20,20 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from flow_engine import sandbox, secrets
 from flow_engine.backend_config import backend_setting
 from flow_engine.cost import CostEstimator
+from flow_engine.result import (
+    Result,  # now lives in flow_engine/result.py (leaf); api.py imports it directly — no more agents<->api cycle (audit C3)
+)
 
 # matched against error text only, never against a successful answer
 TRANSIENT = re.compile(
     r"\b(429|500|502|503|504|529)\b|overload|rate.?limit|capacity|temporar|time[sd]?[ -]?out|ECONNRESET|ECONNREFUSED|"
-    r"connection (reset|closed|error|refused)|try again|unavailable|high demand|stream (closed|ended)", re.I)
+    r"connection (reset|closed|error|refused)|try again|unavailable|high demand|stream (closed|ended)", re.IGNORECASE)
 
 READ_TOOLS = "Read,Grep,Glob"
 WRITE_TOOLS = "Read,Grep,Glob,Edit,Write,Bash"
@@ -39,7 +42,19 @@ BASH_ALLOW = os.environ.get("FLOW_BASH_ALLOW", "Bash(python3:*) Bash(python:*) B
 
 # errors no retry can fix: fail loudly instead of looping forever
 PERMANENT = re.compile(r"\b(401|403)\b|api key|unauthori[sz]ed|forbidden|expired|invalid (model|argument)|(model|command) .{0,40}not found|unknown model|unsupported model|billing|"
-                       r"OCI runtime|no such file or directory|exec failed|permission denied|docker daemon|not found in \$PATH", re.I)
+                       r"OCI runtime|no such file or directory|exec failed|permission denied|docker daemon|not found in \$PATH", re.IGNORECASE)
+# Audit C3: agents must not import engine (that edge closed the engine/agents cycle).
+# engine hands in its ROOT through this seam (a call-time read of the engine.ROOT global, so
+# monkeypatching engine.ROOT still works); the fallback is the same expression as engine.ROOT.
+_engine_root = None
+
+
+def set_engine_root(fn):
+    """Install the engine-root getter (engine does this at import time)."""
+    global _engine_root
+    _engine_root = fn
+
+
 def code_model() -> str:
     return backend_setting("FLOW_CODE_MODEL", "code_model")
 
@@ -54,21 +69,6 @@ def agy_default_model() -> str:
 
 # USD pricing for agy models lives in flow_engine/cost.py (PricingTable there is the single source of truth,
 # including the deliberately high fallback rate for a model not in the table).
-
-
-@dataclass
-class Result:
-    ok: bool
-    text: str = ""
-    cost: float = 0.0
-    tokens: dict = field(default_factory=dict)
-    error: str = ""
-    transient: bool = False
-    backend: str = ""
-    session: str = ""  # agy conversation id, for explicit caller-requested continuation
-    over_budget: bool = False  # the call's cost exceeded its budget: never retried, never handed to another backend
-    retry_after: float = 0.0  # seconds the server asked us to wait (HTTP Retry-After); call() waits at least this long, still under its ceiling
-    budget: bool = False  # the plan's token budget refused this call: no later backend may take it over, a CLI call cannot be capped
 
 
 @dataclass
@@ -368,8 +368,8 @@ def run_claude(model, prompt, o):
         if not isinstance(r, dict):
             return _fail(p.stderr or p.stdout or f"exit {p.returncode}", f"claude:{model}")
     u = r.get("usage") if isinstance(r.get("usage"), dict) else {}
-    tokens = dict(input_tokens=u.get("input_tokens", 0), cache_read=u.get("cache_read_input_tokens", 0),
-                  cache_create=u.get("cache_creation_input_tokens", 0), output_tokens=u.get("output_tokens", 0))
+    tokens = {"input_tokens": u.get("input_tokens", 0), "cache_read": u.get("cache_read_input_tokens", 0),
+                  "cache_create": u.get("cache_creation_input_tokens", 0), "output_tokens": u.get("output_tokens", 0)}
     if p.returncode != 0 or r.get("is_error"):
         res = _fail(r.get("result") or p.stderr or f"exit {p.returncode}", f"claude:{model}")
         res.cost, res.tokens = r.get("total_cost_usd", 0), tokens
@@ -400,8 +400,8 @@ def run_agy(model, prompt, o):
     except Exception:
         return _fail(p.stderr or p.stdout or f"exit {p.returncode}", name)
     u = r.get("usage", {})
-    tokens = dict(input_tokens=u.get("input_tokens", 0), cache_read=u.get("cache_read_tokens", 0), cache_create=0, output_tokens=u.get("output_tokens", 0),
-                  thinking=u.get("thinking_tokens", 0))
+    tokens = {"input_tokens": u.get("input_tokens", 0), "cache_read": u.get("cache_read_tokens", 0), "cache_create": 0, "output_tokens": u.get("output_tokens", 0),
+                  "thinking": u.get("thinking_tokens", 0)}
     sid = r.get("conversation_id", "") or o.resume
     cost = CostEstimator().estimate(model, tokens)  # agy reports tokens, not dollars: the cost is estimated from the pricing table in cost.py
     if r.get("status") != "SUCCESS":
@@ -425,7 +425,7 @@ def run_opencode(model, prompt, o):
         return _fail(f"timeout after {o.timeout}s", "opencode", True)
     except OSError as e:
         return _fail(str(e), "opencode", False)
-    texts, err, cost, tok = [], None, 0.0, dict(input_tokens=0, cache_read=0, cache_create=0, output_tokens=0)
+    texts, err, cost, tok = [], None, 0.0, {"input_tokens": 0, "cache_read": 0, "cache_create": 0, "output_tokens": 0}
     permanent = False
     for line in p.stdout.splitlines():
         try:
@@ -475,8 +475,11 @@ def ollama_api_key():
     key = os.environ.get("OLLAMA_API_KEY", "").strip()
     if key:
         return key
-    from flow_engine import engine  # lazy: engine imports this module at load time
-    f = engine.ROOT / ".ollama_key"
+    if _engine_root is not None:
+        root = _engine_root()
+    else:  # standalone fallback (no engine import): the same expression as engine.ROOT
+        root = Path(os.environ.get("FLOW_HOME") or Path(__file__).resolve().parent.parent)
+    f = root / ".ollama_key"
     if f.is_file():
         return f.read_text(encoding="utf-8").strip()
     return ""

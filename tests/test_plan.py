@@ -41,9 +41,9 @@ def env(tmp_path, monkeypatch):
     state = tmp_path / "state"
     state.mkdir()
     (state / "steps.json").write_text("{}")
-    for n, v in dict(FLOW_WORKDIR=str(repo), FLOW_HOME=str(home), FAKE_STATE_DIR=str(state), FAKE_STEPS=str(state / "steps.json"),
-                     FAKE_PLAN=str(state / "plan.json"), FLOW_CLAUDE=launcher(state, str(HERE / "fake_claude.py")), FLOW_AGY=launcher(state, str(HERE / "fake_agy.py")),
-                     FLOW_BACKOFF_BASE="0.001", FLOW_BACKOFF_CAP="0.01", FLOW_PIN_BACKOFF_CAP="0.01", REDIS_PORT="1", FLOW_STALE="1").items():
+    for n, v in {"FLOW_WORKDIR": str(repo), "FLOW_HOME": str(home), "FAKE_STATE_DIR": str(state), "FAKE_STEPS": str(state / "steps.json"),
+                     "FAKE_PLAN": str(state / "plan.json"), "FLOW_CLAUDE": launcher(state, str(HERE / "fake_claude.py")), "FLOW_AGY": launcher(state, str(HERE / "fake_agy.py")),
+                     "FLOW_BACKOFF_BASE": "0.001", "FLOW_BACKOFF_CAP": "0.01", "FLOW_PIN_BACKOFF_CAP": "0.01", "REDIS_PORT": "1", "FLOW_STALE": "1"}.items():
         monkeypatch.setenv(n, v)
     for k in ("FLOW_BACKENDS", "FLOW_PARENT_MODEL", "FLOW_GATE"):
         monkeypatch.delenv(k, raising=False)
@@ -61,7 +61,7 @@ def env(tmp_path, monkeypatch):
         (state / "plan.json").write_text(json.dumps({"steps": steps}))
         (state / "steps.json").write_text(json.dumps(behaviour))
     e.script = script
-    e.calls = lambda: [l.split("\t") for l in (state / "calls.log").read_text().splitlines()] if (state / "calls.log").exists() else []
+    e.calls = lambda: [line.split("\t") for line in (state / "calls.log").read_text().splitlines()] if (state / "calls.log").exists() else []
     return e
 
 

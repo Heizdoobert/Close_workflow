@@ -43,7 +43,7 @@ def agy_calls(d):
 def test_gemini_4_hydrogen_pricing_and_estimate(monkeypatch):
     monkeypatch.delenv("FLOW_PRICE_GEMINI_4_HYDROGEN", raising=False)
     assert cost.PricingTable.from_env().rate_for("gemini-4-hydrogen") == (0.10, 0.40)
-    estimated = cost.CostEstimator().estimate("gemini-4-hydrogen", dict(input_tokens=1_000_000, output_tokens=1_000_000))
+    estimated = cost.CostEstimator().estimate("gemini-4-hydrogen", {"input_tokens": 1_000_000, "output_tokens": 1_000_000})
     assert estimated == pytest.approx(0.10 + 0.40)
 
 
@@ -52,7 +52,7 @@ def test_pricing_table_reads_flow_price_env(monkeypatch):
     assert cost.PricingTable.from_env().rate_for("gemini-4-hydrogen") == (1.0, 4.0)
     monkeypatch.setenv("FLOW_PRICE_EXAMPLE_MODEL_X", "2,8")
     assert cost.PricingTable.from_env().rate_for("example-model-x") == (2.0, 8.0)
-    estimated = cost.CostEstimator().estimate("gemini-4-hydrogen", dict(input_tokens=1_000_000, output_tokens=1_000_000))
+    estimated = cost.CostEstimator().estimate("gemini-4-hydrogen", {"input_tokens": 1_000_000, "output_tokens": 1_000_000})
     assert estimated == pytest.approx(1.0 + 4.0)
 
 
@@ -68,7 +68,7 @@ def test_token_counter_summary_against_a_budget(monkeypatch):
 
 def test_unknown_model_uses_the_fallback_rate():
     assert cost.PricingTable.from_env().rate_for("mystery-model-9") == cost.AGY_FALLBACK_RATE
-    estimated = cost.CostEstimator().estimate("mystery-model-9", dict(input_tokens=1000, output_tokens=500))
+    estimated = cost.CostEstimator().estimate("mystery-model-9", {"input_tokens": 1000, "output_tokens": 500})
     assert estimated == pytest.approx((1000 * 5.0 + 500 * 25.0) / 1_000_000)
 
 

@@ -10,7 +10,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from flow_engine import agents, bridge, gate, intake
+from flow_engine import agents, api, backup, bridge, gate, intake, notify, sandbox
 from flow_engine.cost import CostEstimator
 from flow_engine.resp import Redis, RedisError
 
@@ -18,6 +18,13 @@ ROOT = Path(os.environ.get("FLOW_HOME") or Path(__file__).resolve().parent.paren
 INCOMING, LOGS = ROOT / "incoming_tasks", ROOT / "logs"
 LOG = LOGS / "flow_engine.log"
 TTL = 30 * 24 * 3600  # task:<id> lives 30 days
+
+# Audit C3: backup reads the engine root through this seam (a call-time read of the engine.ROOT
+# global, so monkeypatching engine.ROOT still works) instead of importing engine itself.
+# agents and sandbox use the same seam: all three used to import engine (lazy) and close cycles.
+backup.set_engine_root(lambda: ROOT)
+agents.set_engine_root(lambda: ROOT)
+sandbox.set_engine_root(lambda: ROOT)
 
 
 def user():
@@ -107,6 +114,24 @@ def log(line):
     LOGS.mkdir(parents=True, exist_ok=True)
     with open(LOG, "a", encoding="utf-8") as f:
         f.write(line + "\n")
+
+
+# Audit C3: notify, sandbox and api write their JSON lines through this seam (reads the engine.LOG/LOGS
+# globals at call time, so monkeypatching them still redirects the writes) instead of importing engine.
+notify.set_log_sink(log)
+sandbox.set_log_sink(log)
+api.set_log_sink(log)
+
+# Audit C3: the listener's plan maintenance (resume stale runners, auto-revise awaiting plans) comes
+# through this seam instead of engine importing plan, which would close the engine<->plan cycle.
+# plan registers it at import time; the real listener path (cli `flow-task listen`) imports plan.
+_plan_maintenance = None
+
+
+def set_plan_maintenance(fn):
+    """Install the per-loop plan maintenance step (plan does this at import time)."""
+    global _plan_maintenance
+    _plan_maintenance = fn
 
 
 def _payload(message, parent_model=None, workdir=None):
@@ -261,7 +286,7 @@ def _execute(tid, message):
     _save_status(tid, status="running", started=now(), model=model)
     t0 = time.time()
     rec = {"event": "exec", "task_id": tid, "model": model}
-    tok = dict(input_tokens=0, cache_read=0, cache_create=0, output_tokens=0)
+    tok = {"input_tokens": 0, "cache_read": 0, "cache_create": 0, "output_tokens": 0}
     spent, attempt, ok, res, gate_out, first_fail, trace = 0.0, 0, False, agents.Result(False), "", "", []
     prompt = bridge.recall(message) + message
     estimator = CostEstimator()  # one pricing snapshot for this task's budget (cost.py is the single source of truth)
@@ -332,7 +357,6 @@ def _execute(tid, message):
     _save_status(tid, **{k: v for k, v in rec.items() if k not in ("event", "task_id")}, result=result, gate=gate_out[:1000], finished=now())
     log(json.dumps({"ts": now(), "user": user(), **rec}, ensure_ascii=False))
     try:  # SRS v3.0: best-effort notification; a broken notifier never fails the task
-        from flow_engine import notify
         notify.notify(rec["status"], tid, detail=rec.get("error", ""), cost_usd=rec.get("cost_usd"))
     except Exception:
         pass
@@ -503,15 +527,15 @@ def listen(poll=2.0):
     for d in (INCOMING / "processed", INCOMING / "failed", LOGS):
         d.mkdir(parents=True, exist_ok=True)
     print(f"listener watching {INCOMING}", flush=True)
-    from flow_engine import backup, plan  # late import: plan needs engine
     r = redis()
     done_since_snapshot = 0
     try:
         while True:
             # ponytail: tasks run one at a time; add a worker pool if queue depth matters
             intake.publish(ROOT, INCOMING, user())
-            plan.resume_stale()  # a plan runner that died mid-run is restarted here
-            plan.auto_revise_awaiting()  # SRS v3.0: 5 min without approval -> auto-draft, owner picks old or new
+            if _plan_maintenance is not None:
+                # plan registers this at import time: resume stale runners + auto-revise awaiting plans
+                _plan_maintenance()
             for p in sorted(INCOMING.glob("*.txt"), key=lambda p: p.stat().st_mtime):
                 if time.time() - p.stat().st_mtime > 1:  # still being written otherwise
                     before = _count_terminal()

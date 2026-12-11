@@ -5,6 +5,7 @@ logs/flow_engine.log) and never breaks the task. Config comes from env only —
 no secret is ever written to disk by this module.
 """
 
+import datetime
 import json
 import os
 import smtplib
@@ -12,8 +13,18 @@ import urllib.error
 import urllib.request
 from email.message import EmailMessage
 
-from flow_engine import engine
 from flow_engine.secrets import redact
+
+# Audit C3: notify must not import engine (that edge closed the engine/notify/backup cycle).
+# The engine installs its JSON-line writer here; without it the outcome log line is skipped
+# (notifications and their results are unchanged — the line was always best-effort).
+_log_sink = None
+
+
+def set_log_sink(fn):
+    """Install the log-line writer (engine does this at import time; tests may point it elsewhere)."""
+    global _log_sink
+    _log_sink = fn
 
 
 def _telegram_token():
@@ -97,7 +108,8 @@ def notify(status, task_id, detail="", cost_usd=None, sha_pr=""):
     if smtp_enabled():
         ok, why = send_email(f"flow-task {status}: task {task_id}", text)
         outcomes["email"] = {"ok": ok, "detail": why}
-    if outcomes:
-        engine.log(json.dumps({"ts": engine.now(), "event": "notify", "task_id": str(task_id),
-                               "status": status, **outcomes}, ensure_ascii=False))
+    if outcomes and _log_sink is not None:
+        # same timestamp format as engine.now(); the seam keeps notify engine-free (audit C3)
+        _log_sink(json.dumps({"ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                              "event": "notify", "task_id": str(task_id), "status": status, **outcomes}, ensure_ascii=False))
     return outcomes

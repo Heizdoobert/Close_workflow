@@ -3,7 +3,6 @@ import fcntl
 import json
 import os
 import re
-import sys
 import time
 
 D = os.environ["FAKE_STATE_DIR"]

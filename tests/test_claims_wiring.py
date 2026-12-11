@@ -1,13 +1,13 @@
 """Claims check wired into the plan flow: analysis.md is written at create, run_claims runs once after integration, its blockers reach SHIP, and the report shows it."""
 
-import sys
 import json
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
-
 import test_plan
+
 from flow_engine import claims, method, plan
 
 env = test_plan.env

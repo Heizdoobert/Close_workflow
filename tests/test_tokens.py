@@ -5,10 +5,10 @@ The plan tests use the fake-agent fixture of test_plan.py (POSIX shell launchers
 import sys
 
 import pytest
+from test_api_backend import server  # noqa: F401  (the shared fake API server fixture)
+from test_plan import env, step  # noqa: F401  (env is the shared fake-agent fixture)
 
 from flow_engine import agents, api, cost, plan
-from test_api_backend import server  # the shared fake API server fixture
-from test_plan import env, step  # the shared fake-agent fixture
 
 ANTHROPIC_MODEL = "anthropic/claude-haiku"
 REFUSED = "invalid argument: token budget too small for this call"

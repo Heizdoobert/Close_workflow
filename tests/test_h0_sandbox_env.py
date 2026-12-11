@@ -1,8 +1,9 @@
 """H0: the test-code environment drops every secret name, and wrap(claude=False) hides claude's config."""
 
-import sys
-import pytest
 import os
+import sys
+
+import pytest
 
 from flow_engine import sandbox, secrets
 

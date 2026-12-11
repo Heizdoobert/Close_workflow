@@ -66,7 +66,7 @@ def test_gemini_flash_matches_its_family_rate():
 
 
 def test_cache_tokens_are_billed_at_the_input_rate():
-    estimated = cost.CostEstimator().estimate("gpt-oss-120b-medium", dict(input_tokens=100, cache_read=200, cache_create=300, output_tokens=0))
+    estimated = cost.CostEstimator().estimate("gpt-oss-120b-medium", {"input_tokens": 100, "cache_read": 200, "cache_create": 300, "output_tokens": 0})
     assert estimated == pytest.approx(600 * 0.15 / 1_000_000)
 
 

@@ -3,12 +3,26 @@
 import json
 import os
 import shutil
-import subprocess
-import sys
 import sqlite3
+import sys
 from pathlib import Path
 
-from flow_engine import __version__, agents, auditlog, bench, bridge, doctor_api, engine, gate, intake, interview, orchestrator, plan, sandbox, selftest
+from flow_engine import (
+    __version__,
+    agents,
+    auditlog,
+    bench,
+    bridge,
+    doctor_api,
+    engine,
+    gate,
+    intake,
+    interview,
+    orchestrator,
+    plan,
+    sandbox,
+    selftest,
+)
 from flow_engine.resp import RedisError
 
 USAGE = ('usage: flow-task "<task message>"      store a task (with FLOW_EXEC=1 also run it)\n'

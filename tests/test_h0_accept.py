@@ -1,8 +1,9 @@
 """The plan acceptance command runs agent code: sandboxed without claude's credentials or API keys, with an explicit timeout."""
 
-import sys
-import pytest
 import subprocess
+import sys
+
+import pytest
 
 from flow_engine import plan, sandbox
 

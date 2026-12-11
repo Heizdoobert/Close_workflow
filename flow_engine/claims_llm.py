@@ -68,9 +68,8 @@ def _verifiable(f, machine_rows, wt):
         return False
     text = f["item"] + " " + f["evidence"]
     for row in machine_rows:
-        if isinstance(row, dict) and row.get("match") is False:
-            if re.search(r"\b" + re.escape(str(row.get("step"))) + r"\b", text):
-                return True
+        if isinstance(row, dict) and row.get("match") is False and re.search(r"\b" + re.escape(str(row.get("step"))) + r"\b", text):
+            return True
     m = re.search(r"([^\s:'\"`()]+):(\d+)", f["evidence"])
     if m and wt is not None:
         p = inside_root(wt, m.group(1))

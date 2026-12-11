@@ -1,9 +1,7 @@
 import json
-import os
 import stat
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -109,7 +107,8 @@ def test_single_instance_lock(tmp_path, monkeypatch):
 
 
 def test_gate_skips_missing_tools_and_catches_syntax(tmp_path, monkeypatch):
-    run = lambda *c: subprocess.run(c, cwd=tmp_path, check=True, capture_output=True)
+    def run(*c):
+        return subprocess.run(c, cwd=tmp_path, check=True, capture_output=True)
     run("git", "init", "-q")
     run("git", "-c", "user.email=a@b", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "i")
     monkeypatch.setattr(gate.shutil, "which", lambda n: None)

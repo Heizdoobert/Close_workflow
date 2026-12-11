@@ -29,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `flow-task bench` trace events carry `error` and `denied` from the tool results, so a refused call is no longer mistaken for a real one.
 - `flow-task bench run` records `turns` and `denied` per task; `change` takes `--predict none` and `--risk`; `compare` prints cost and turn totals, splits expected and unexpected regressions and warns when a newer run is incomplete.
 - `flow-task bench analyze` groups failing tasks by turn, labels refused calls and names a saturated bench when no task fails.
+- Structure audit 2026-12-10 (C2): mypy **strict** on the pure-stdlib subset `flow_engine.{secrets, claims, cost, apiprice}` — `[tool.mypy]` in pyproject.toml, annotations added with no behavior change (921 passed / 6 skipped before and after), new CI job pinned to mypy 1.20.2 (mypy 2.x dropped Python 3.9 targets).
+- Structure audit 2026-12-10 (C3): all 12 import cycles in `flow_engine` broken — new leaf module `flow_engine/planbase.py` (`PlanError`, `extract_json`, `repo()`, re-exported by `plan` so the public names are unchanged) plus call-time seams: `engine.set_engine_root` / `engine.set_log_sink` (used by `backup`, `notify`, `sandbox`, `api`), `agents.set_root`, `journal.set_plans_dir`, `interview.set_create`, `engine.set_plan_maintenance`. `tests/test_import_acyclic.py` is the standing guard: the import graph (top-level and lazy imports) must have no strongly connected component of more than one module, and the cut edges stay cut.
+- Structure audit 2026-12-10 (C5): `CONSTRAINTS.md` (quality bar, defaults confirmed 2026-12-11), `docs/public-api.md` (46 de-facto public names exercised only by tests — do not rename), and `INSTALL.md` section 7 (runtime SQLite files at the repo root: `intake.sqlite3`, `queue.sqlite3` are engine state; `q.sqlite3` is a bench byproduct).
 
 - Claims layer (anti-lying) before SHIP: step PASS/FAIL claims rerun at the step commit, `analysis.md` hash checked, one LLM cross-check; an unrun check is NO-GO (`FLOW_CLAIMS`, `FLOW_CLAIMS_USD`).
 - `pyproject.toml` declares the Apache-2.0 license.
@@ -45,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Loki, Promtail and Grafana (`docker-compose-logging.yml`, `loki/`, `promtail/`, `grafana/`, `install.py --no-central-log`). Logs stay in `logs/flow_engine.log` as JSON lines.
 - `legacy/` and its layout test. Git history keeps the files.
 - CI matrix cut from 7 legs to 3 (ubuntu 3.12, windows 3.12, ubuntu-22.04 3.9); macOS and 3.10 legs dropped. Dependabot no longer watches pip (no runtime dependencies).
+- Dead code removed with reference proof (structure audit 2026-12-10): `flow_engine.cost.sum_tokens` and `flow_engine.bench._denied_at` had zero references anywhere in the repo (code, tests, harness, docs).
 
 ## [0.5.0]
 

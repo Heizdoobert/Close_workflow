@@ -4,9 +4,9 @@ import json
 import sys
 
 import pytest
+from test_plan import env, step  # noqa: F401  (env is the shared fake-agent fixture)
 
 from flow_engine import cli, journal, plan
-from test_plan import env, step  # noqa: F401  (env is the shared fake-agent fixture)
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fake binaries are POSIX scripts")
 FAKE_KEY = "sk-ant-FAKE1234567890ABCDEF"

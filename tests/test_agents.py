@@ -44,7 +44,7 @@ def fakes(tmp_path, monkeypatch):
 
 def calls(d):
     p = d / "calls.log"
-    return [l.split("\t") for l in p.read_text().splitlines()] if p.exists() else []
+    return [line.split("\t") for line in p.read_text().splitlines()] if p.exists() else []
 
 
 def run(chain, d):

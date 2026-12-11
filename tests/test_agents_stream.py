@@ -231,8 +231,6 @@ def test_tool_result_and_denial_with_unknown_ids_are_ignored(fake_claude):
 
 def test_effort_env_var_reaches_the_cli(tmp_path, monkeypatch):
     """FLOW_CLAUDE_EFFORT is forwarded as --effort; unset keeps the CLI default (no flag)."""
-    seen = {}
-
     def make_capture():
         cap = tmp_path / "args.txt"
         exe = tmp_path / "claude-cap"

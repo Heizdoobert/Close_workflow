@@ -4,9 +4,9 @@ import json
 import sys
 
 import pytest
+from test_plan import env, step  # noqa: F401  (env is the shared fake-agent fixture)
 
 from flow_engine import cli, interview, plan
-from test_plan import env, step  # noqa: F401  (env is the shared fake-agent fixture)
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fake binaries are POSIX scripts")
 KEY = "sk-ant-FAKE1234567890ABCDEF"
@@ -114,7 +114,7 @@ def test_report_and_step_agents_carry_the_brief(env, monkeypatch):
     assert "non-goals: no alerting" in next(p for p in seen if "Your step [" in p)
     rep = (env.home / "plans" / pid / "report.md").read_text(encoding="utf-8")
     assert "Làm rõ yêu cầu" in rep and "no alerting" in rep
-    row = next(l for l in rep.splitlines() if l.startswith("| 1 "))
+    row = next(line for line in rep.splitlines() if line.startswith("| 1 "))
     assert "OK" in row and "0 câu hỏi" in row and "agent tự báo" in row
 
 
@@ -171,7 +171,7 @@ def test_why_impact_and_risks_reach_the_planner_the_step_agents_and_the_report(e
     assert "must not change: auth.log stays untouched" in next(p for p in seen if "Your step [" in p)
     rep = (env.home / "plans" / pid / "report.md").read_text(encoding="utf-8")
     assert "Vì sao (vấn đề gốc)" in rep and "log rotated at midnight" in rep and "Bao phủ 7 mục" in rep
-    assert "7/7 mục" in next(l for l in rep.splitlines() if l.startswith("| 1 "))
+    assert "7/7 mục" in next(line for line in rep.splitlines() if line.startswith("| 1 "))
 
 
 def test_an_unusable_agent_reply_is_an_error_message_not_a_traceback(env, monkeypatch, capsys):

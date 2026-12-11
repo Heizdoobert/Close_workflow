@@ -1,8 +1,6 @@
 """BR-4 (SRS v3.0): the per-task budget pool lives in SQLite and is raised only with a reason."""
 
 import json
-import os
-import sys
 
 import pytest
 

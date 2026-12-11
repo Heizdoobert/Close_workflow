@@ -14,7 +14,19 @@ import subprocess
 import threading
 import time
 
-from flow_engine import agents, apiclient, apilog, apiprice, engine
+from flow_engine import apiclient, apilog, apiprice
+from flow_engine.result import Result
+
+# Audit C3: api must not import engine (that edge closed the agents->api->engine->agents cycle).
+# engine installs its JSON-line writer here at import time; without it the attempt log line is
+# skipped (it was always best-effort — a logging failure must never fail the call).
+_log_sink = None
+
+
+def set_log_sink(fn):
+    """Install the JSON-line writer (engine does this at import time)."""
+    global _log_sink
+    _log_sink = fn
 
 DEFAULT_BASE = {"anthropic": "https://api.anthropic.com", "openai": "https://api.openai.com"}
 KEY_ENV = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
@@ -29,7 +41,7 @@ _lock = threading.Lock()
 
 
 def _fail(msg, name, transient=False, retry_after=0.0, tokens=None, budget=False):
-    return agents.Result(False, error=msg[:400], transient=transient, backend=name, retry_after=retry_after, tokens=dict(tokens or {}), budget=budget)
+    return Result(False, error=msg[:400], transient=transient, backend=name, retry_after=retry_after, tokens=dict(tokens or {}), budget=budget)
 
 
 def git_env():
@@ -91,7 +103,8 @@ def _breaker_ok(provider):
 def _log(o, provider, model, usage, cost, started, status):
     """One JSON line for this attempt (apilog.line): no prompt, no key."""
     latency_ms = (time.monotonic() - started) * 1000
-    engine.log(apilog.line(getattr(o, "role", ""), f"api:{provider}", model, usage, cost, latency_ms, status))
+    if _log_sink is not None:
+        _log_sink(apilog.line(getattr(o, "role", ""), f"api:{provider}", model, usage, cost, latency_ms, status))
 
 
 def run_api(model, prompt, o):
@@ -119,7 +132,7 @@ def run_api(model, prompt, o):
         hit = cache.get(ckey) if ckey else None
     if hit is not None:
         _log(o, provider, model, {}, 0.0, started, "cache_hit")
-        return agents.Result(True, hit, 0.0, {"cache_hit": 1}, backend=name)
+        return Result(True, hit, 0.0, {"cache_hit": 1}, backend=name)
     if not _breaker_allows(provider):
         return _fail("breaker open", name, transient=True)
     max_tokens = int(os.environ.get("FLOW_API_MAX_TOKENS", "4096"))
@@ -153,4 +166,4 @@ def run_api(model, prompt, o):
     if ckey:
         with _lock:
             cache[ckey] = out["text"]
-    return agents.Result(True, out["text"], priced or 0.0, tokens, backend=name)
+    return Result(True, out["text"], priced or 0.0, tokens, backend=name)

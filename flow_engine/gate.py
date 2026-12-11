@@ -14,7 +14,7 @@ import sys
 import tempfile
 
 from flow_engine import audit, bridge, sandbox
-from flow_engine.audit import is_test_file  # noqa: F401  (re-exported: the constraints gate and the tests use gate.is_test_file)
+from flow_engine.audit import is_test_file
 from flow_engine.secrets import no_secret_env, redact, scan_line, secret_file_name
 
 
@@ -45,7 +45,7 @@ def _changed(root, *exts):
 
 
 # Markers are written with a character class (e.g. "[o]") so this line's own diff does not match the gate it defines.
-WEAK = re.compile(r"^\+.*(@ts-ign[o]re|eslint-disabl[e]|type:\s*ignore|pytest\.mark\.(skip|xfail)|\bxit\(|\bit\.skip|no[q]a|no[s]ec\b|gitleaks:allo[w])", re.M)
+WEAK = re.compile(r"^\+.*(@ts-ign[o]re|eslint-disabl[e]|type:\s*ignore|pytest\.mark\.(skip|xfail)|\bxit\(|\bit\.skip|no[q]a|no[s]ec\b|gitleaks:allo[w])", re.MULTILINE)
 REEXPORT = re.compile(r"no[q]a:\s*F401\b")
 DROPPED = re.compile(r"^-\s*(def test_|it\(|test\()")
 ASSERT = re.compile(r"^\s*assert\b")
@@ -54,18 +54,18 @@ ASSERT = re.compile(r"^\s*assert\b")
 def _per_file(diff):
     """Per file of a -U0 diff: added-minus-removed assert lines (test files only) and weak-marker hits. Hunk bodies only, so '+++'/'---' content still counts."""
     stats, cur, in_hunk = {}, None, False
-    for l in diff.splitlines():
-        if l.startswith("diff --git "):
-            cur, in_hunk = l.rsplit(" b/", 1)[-1], False
+    for line in diff.splitlines():
+        if line.startswith("diff --git "):
+            cur, in_hunk = line.rsplit(" b/", 1)[-1], False
             stats.setdefault(cur, {"asserts": 0, "weak": 0, "lines": []})
-        elif l.startswith("@@"):
+        elif line.startswith("@@"):
             in_hunk = True
-        elif in_hunk and cur and l[:1] in ("+", "-"):
-            if is_test_file(cur) and ASSERT.match(l[1:]):
-                stats[cur]["asserts"] += 1 if l[0] == "+" else -1
-            if l[0] == "+" and WEAK.match(l) and not (os.path.basename(cur) == "__init__.py" and REEXPORT.search(l)):  # `import x  # noqa: F401` is how a package re-exports
+        elif in_hunk and cur and line[:1] in ("+", "-"):
+            if is_test_file(cur) and ASSERT.match(line[1:]):
+                stats[cur]["asserts"] += 1 if line[0] == "+" else -1
+            if line[0] == "+" and WEAK.match(line) and not (os.path.basename(cur) == "__init__.py" and REEXPORT.search(line)):  # `import x  # noqa: F401` is how a package re-exports
                 stats[cur]["weak"] += 1
-                stats[cur]["lines"].append(l[1:].strip()[:80])
+                stats[cur]["lines"].append(line[1:].strip()[:80])
     return stats
 
 
@@ -83,9 +83,9 @@ def constraints(root="."):
     root = os.path.abspath(root)
     diff = _snapshot_diff(root, "-U0")
     hits = WEAK.findall(diff)
-    dropped = [l for l in diff.splitlines() if not l.startswith("---") and DROPPED.match(l)]
-    deleted = [l.split("\t", 1)[1] for l in _snapshot_diff(root, "--name-status", "--diff-filter=D").splitlines()
-               if "\t" in l and is_test_file(l.split("\t", 1)[1])]
+    dropped = [line for line in diff.splitlines() if not line.startswith("---") and DROPPED.match(line)]
+    deleted = [line.split("\t", 1)[1] for line in _snapshot_diff(root, "--name-status", "--diff-filter=D").splitlines()
+               if "\t" in line and is_test_file(line.split("\t", 1)[1])]
     stats = _per_file(diff)
     net = sum(s["asserts"] for f, s in stats.items() if is_test_file(f))
     files = sorted({f for f, s in stats.items() if s["weak"] or (is_test_file(f) and s["asserts"] < 0)} | set(deleted))
@@ -93,7 +93,7 @@ def constraints(root="."):
     scanner = [f for f in _changed_names(root) if os.path.basename(f).startswith(".gitleaks")]  # .gitleaks.toml / .gitleaksignore can hide a key
     files = sorted(set(files) | set(scanner))
     ok = not hits and not dropped and not deleted and net >= 0 and not scanner
-    findings = [f"{f} adds a suppression marker: {l}" for f, s in stats.items() for l in s["lines"]] + [f"removed test line: {l[1:60]}" for l in dropped] + [f"{d} was deleted" for d in deleted] + [f"{f} changes the secret scanner config" for f in scanner]
+    findings = [f"{f} adds a suppression marker: {line}" for f, s in stats.items() for line in s["lines"]] + [f"removed test line: {line[1:60]}" for line in dropped] + [f"{d} was deleted" for d in deleted] + [f"{f} changes the secret scanner config" for f in scanner]
     if net < 0:
         findings.append(f"net {net} assert lines in test files: put the assertions back")
     return {"ok": ok, "weakened": hits, "removed_tests": len(dropped), "assert_net": net,
@@ -109,20 +109,20 @@ def _changed_names(root, ref="HEAD"):
 
 def _deleted(root, ref="HEAD"):
     """Paths the diff against `ref` deletes or renames away."""
-    return {l.split("\t")[1] for l in _git(root, ["diff", "--name-status", "-M", ref]).stdout.splitlines() if l[:1] in ("D", "R") and "\t" in l}
+    return {line.split("\t")[1] for line in _git(root, ["diff", "--name-status", "-M", ref]).stdout.splitlines() if line[:1] in ("D", "R") and "\t" in line}
 
 
 def _added_lines(root, ref="HEAD"):
     """(file, line number, text) for each added line of the diff against `ref`, plus every text line of each untracked file. Binary files are skipped."""
     lines, cur, new_no, in_hunk = [], None, 0, False
-    for l in _git(root, ["diff", ref, "-U0"]).stdout.splitlines():
-        if l.startswith("diff --git "):
-            cur, in_hunk = l.rsplit(" b/", 1)[-1], False
-        elif l.startswith("@@"):
-            m = re.search(r"\+(\d+)", l)
+    for line in _git(root, ["diff", ref, "-U0"]).stdout.splitlines():
+        if line.startswith("diff --git "):
+            cur, in_hunk = line.rsplit(" b/", 1)[-1], False
+        elif line.startswith("@@"):
+            m = re.search(r"\+(\d+)", line)
             in_hunk, new_no = True, int(m.group(1)) if m else 0
-        elif in_hunk and cur and l.startswith("+"):
-            lines.append((cur, new_no, l[1:]))
+        elif in_hunk and cur and line.startswith("+"):
+            lines.append((cur, new_no, line[1:]))
             new_no += 1
     for f in _run(root, ["git", "ls-files", "-o", "--exclude-standard", "-z"]).stdout.split("\0"):
         path = os.path.join(root, f)
@@ -158,7 +158,7 @@ def blast_radius(root, allowed):
         if kind[:1] in ("D", "R") and paths[0] not in allowed and "__pycache__" not in paths[0] and not paths[0].endswith(".pyc"):
             gone.append(paths[0])
     readded = {m.group(1) for _f, _n, text in _added_lines(root) if (m := DEF.match(text))}
-    removed = {m.group(1) for l in _git(root, ["diff", "HEAD", "-U0", "-M", "--", "*.py"]).stdout.splitlines() if l.startswith("-") and (m := DEF.match(l[1:]))} - readded
+    removed = {m.group(1) for line in _git(root, ["diff", "HEAD", "-U0", "-M", "--", "*.py"]).stdout.splitlines() if line.startswith("-") and (m := DEF.match(line[1:]))} - readded
     orphaned = []
     for name in sorted(removed):
         users = _run(root, ["git", "grep", "-l", "-w", "-F", "--untracked", "-e", name, "--", "*.py"]).stdout.split()
@@ -201,7 +201,9 @@ def _run_gates(root, allowed):
     gates["syntax"] = {"ok": not bad, "files": bad}
 
     if _run(root, ["git", "ls-files", "test_*.py", "*_test.py", "tests/*"]).stdout.strip():
-        from flow_engine import agents  # inside the function: agents imports sandbox and secrets, so a top-level import would cycle
+        from flow_engine import (
+            agents,  # inside the function: agents imports sandbox and secrets, so a top-level import would cycle
+        )
         timeout = int(os.environ.get("FLOW_GATE_TESTS_TIMEOUT", "1200"))
         cmd = [sys.executable, "-m", "pytest", "-q", "-x", "--no-header"]
         if sandbox.available() is not None and os.environ.get("FLOW_GATE_SANDBOX", "1") != "0":

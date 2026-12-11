@@ -3,7 +3,11 @@
 Outputs reports/sprint1_analysis.md and reports/sprint1_analysis.json.
 Touches nothing: reads plans/*/state.json, incoming_tasks/failed/*.txt, logs/*.log only.
 """
-import json, glob, collections, os, re, sys
+import collections
+import glob
+import json
+import os
+import re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(ROOT)

@@ -4,9 +4,9 @@ import json
 import subprocess
 from types import SimpleNamespace
 
+import fake_api
 import pytest
 
-import fake_api
 from flow_engine import agents, api, apilog, engine
 
 KEY = "sk-planted-SECRET-do-not-leak"

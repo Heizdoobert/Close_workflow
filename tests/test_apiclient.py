@@ -5,9 +5,9 @@ import http.server
 import socket
 import threading
 
+import fake_api
 import pytest
 
-import fake_api
 from flow_engine import apiclient
 
 KEY = "sk-test-SECRET-do-not-leak"

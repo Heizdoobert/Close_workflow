@@ -3,3 +3,23 @@
 !.env.example
 *.log
 logs/
+
+# --- build/cache artifacts (2026-12-10 tidy) ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# --- live runtime state (never commit) ---
+*.sqlite3
+.listener.lock*
+.deployed_commit
+.ollama_key
+config.toml
+incoming_tasks/
+plans/
+reports/
+harness/runs/
+vendor/
+.agent/artifacts/
+.agent/harness/

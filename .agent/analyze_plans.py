@@ -1,5 +1,7 @@
 """Data analyst pass over Close_workflow plans/ — real metrics, no guessing."""
-import json, glob, collections
+import collections
+import glob
+import json
 
 rows = []
 for f in sorted(glob.glob('plans/*/state.json')):

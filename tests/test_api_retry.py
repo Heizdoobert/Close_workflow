@@ -2,9 +2,9 @@
 
 import time
 
+import fake_api
 import pytest
 
-import fake_api
 from flow_engine import agents, api
 
 KEY = "sk-planted-SECRET-do-not-leak"

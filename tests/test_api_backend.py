@@ -3,11 +3,10 @@
 import json
 import subprocess
 import time
-
-import pytest
+import urllib.request
 
 import fake_api
-import urllib.request
+import pytest
 
 from flow_engine import agents, api, apiclient
 

@@ -4,9 +4,9 @@ import sys
 import tempfile
 
 import pytest
-
-from flow_engine import cli, plan, selftest
 from test_plan import env, step  # noqa: F401  (env is the shared fake-agent fixture)
+
+from flow_engine import cli, selftest
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fake binaries are POSIX scripts")
 MODULES = {"slug.py": "def slugify(t):\n    return t\n", "wordcount.py": "def top_words(t, n):\n    return []\n", "roman.py": "def to_roman(n):\n    return 'I'\n"}

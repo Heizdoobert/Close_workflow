@@ -11,7 +11,7 @@ def tracked(*patterns):
     r = subprocess.run(["git", "ls-files", "-s", "--", *patterns], cwd=ROOT, capture_output=True, text=True)
     if r.returncode:
         pytest.skip("not a git checkout")
-    return [l.split(None, 3) for l in r.stdout.splitlines()]
+    return [line.split(None, 3) for line in r.stdout.splitlines()]
 
 
 def test_shell_entry_points_are_executable_in_git():

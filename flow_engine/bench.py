@@ -318,13 +318,6 @@ def _rewards(n):
     return {name: int(item.get('reward', 0)) for name, item in data['tasks'].items()}
 
 
-def _denied_at(trace_path, turn=None):
-    """Denied tool events. turn=None counts the whole task; a turn number counts only that turn
-    (bench-todo: the analyze label used to mix a per-turn turn number with a whole-task denied count)."""
-    return sum(1 for item in _tool_events(trace_path)
-               if item.get('denied') is True and (turn is None or item.get('turn', item.get('step', 0)) == turn))
-
-
 def _check_manifest(manifest, n):
     bad = BenchError(f'bad manifest for run {n}')
     if not isinstance(manifest, dict):
