@@ -42,6 +42,19 @@ jobs:
       - name: installer smoke (no Docker, no model download)
         run: python install.py --no-docker --no-embed
 
+  mypy:
+    # Audit 2026-12-10 (C2): strict typing on the pure-stdlib subset (see [tool.mypy] in pyproject.toml).
+    # mypy 2.x dropped Python 3.9 targets, so pin the 1.x line that supports the requires-python floor.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -e . "mypy==1.20.2"
+      - name: mypy (strict subset)
+        shell: bash
+        run: mypy flow_engine/secrets.py flow_engine/claims.py flow_engine/cost.py flow_engine/apiprice.py
+
   secrets:
     runs-on: ubuntu-latest
     steps:

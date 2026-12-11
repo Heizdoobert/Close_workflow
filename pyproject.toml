@@ -51,3 +51,28 @@ select = [
 # (`from test_plan import env, step`); pytest discovers fixtures by name, so the
 # import is load-bearing even when a same-named parameter shadows it -> F811 noise.
 "tests/**" = ["F811"]
+
+[tool.mypy]
+# Audit 2026-12-10 (C2): strict typing on the pure-stdlib subset (secrets, claims,
+# cost, apiprice). python_version follows the requires-python floor (>=3.9):
+# annotations must stay 3.9-compatible (claims.py already uses
+# `from __future__ import annotations`; the other modules do the same).
+python_version = "3.9"
+# Everything else stays non-strict: strict-on-whole-repo is deferred (F3 remainder).
+warn_unused_configs = true
+
+[[tool.mypy.overrides]]
+module = "flow_engine.secrets"
+strict = true
+
+[[tool.mypy.overrides]]
+module = "flow_engine.claims"
+strict = true
+
+[[tool.mypy.overrides]]
+module = "flow_engine.cost"
+strict = true
+
+[[tool.mypy.overrides]]
+module = "flow_engine.apiprice"
+strict = true

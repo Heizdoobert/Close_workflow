@@ -1,11 +1,15 @@
 """Secret shapes shared by the redaction of stored text and the secrets gate (stdlib only, no imports from the engine)."""
 
+from __future__ import annotations
+
 import fnmatch
 import os
 import re
+from collections.abc import Mapping
+from typing import Any
 
 # likely secrets; masked before anything is written to state, reports or recipes (the goal in plan.json is user input, left as is)
-SECRET_PATTERNS = [
+SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"), "[REDACTED]"),
     (re.compile(r"\bsk-(?:ant-)?[A-Za-z0-9_\-]{12,}"), "[REDACTED]"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
@@ -15,7 +19,7 @@ SECRET_PATTERNS = [
     # keyword-free credential shapes: a value that is itself a known secret (no `key=` next to it). Both have a
     # distinctive fixed form, so they do not match a git SHA, UUID, file path or task id (see tests).
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "[REDACTED]"),
-    (re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"), "[REDACTED]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\b"), "[REDACTED]"),
 ]
 # one name per SECRET_PATTERNS entry, shown in gate findings
 RULE_NAMES = ["private-key", "sk-key", "aws-key", "github-token", "bearer-token", "assigned-secret", "slack-token", "jwt"]
@@ -27,24 +31,24 @@ SECRET_ENV = re.compile(r"(?i)^(?!GIT_CONFIG_KEY_\d+$).*(KEY|TOKEN|SECRET|PASSW|
 KEEP_AUTH = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN')
 
 
-def redact(text):
+def redact(text: Any) -> str:
     """Mask likely secrets (keys, tokens, passwords, private key blocks) in text; the surrounding words stay."""
-    text = "" if text is None else str(text)
+    out: str = "" if text is None else str(text)
     for rx, repl in SECRET_PATTERNS:
-        text = rx.sub(repl, text)
-    return text
+        out = rx.sub(repl, out)
+    return out
 
 
-def redact_shapes(text):
+def redact_shapes(text: Any) -> str:
     """Mask only the secrets with a fixed shape (private key block, sk-, AKIA, gh tokens). For code a model must read: the assigned-secret rule would also rewrite `token = self.next_token()`."""
-    text = "" if text is None else str(text)
+    out: str = "" if text is None else str(text)
     for (rx, repl), name in zip(SECRET_PATTERNS, RULE_NAMES):
         if name in SHAPE_RULES:
-            text = rx.sub(repl, text)
-    return text
+            out = rx.sub(repl, out)
+    return out
 
 
-def redact_obj(o):
+def redact_obj(o: Any) -> Any:
     """redact() applied to every string inside a JSON-able value. Never redact the serialised text instead: a mask that swallows a closing quote or brace leaves a file that no longer parses."""
     if isinstance(o, dict):
         return {redact_obj(k) if isinstance(k, str) else k: redact_obj(v) for k, v in o.items()}
@@ -53,7 +57,7 @@ def redact_obj(o):
     return redact(o) if isinstance(o, str) else o
 
 
-def redact_deep(o):
+def redact_deep(o: Any) -> Any:
     """Recursive redaction of a JSON-able value: every string value AND every dict key goes through
     redact(); the shape is preserved (dict stays dict, list stays list, scalars pass through) and the
     input is never mutated. Same traversal as redact_obj, exposed as the documented deep-walk entry
@@ -61,24 +65,24 @@ def redact_deep(o):
     return redact_obj(o)
 
 
-def detect_secrets(text):
+def detect_secrets(text: Any) -> list[str]:
     """Rule names that match in a text (order of SECRET_PATTERNS). The single fail-closed primitive:
     `scan_line` is its one-line view, `has_secret` its boolean. A non-empty result means 'treat as a secret'."""
     line = "" if text is None else str(text)
     return [name for (rx, _), name in zip(SECRET_PATTERNS, RULE_NAMES) if rx.search(line)]
 
 
-def scan_line(line):
+def scan_line(line: Any) -> list[str]:
     """Names of the secret rules that match one line of text. Never returns the matched text."""
     return detect_secrets(line)
 
 
-def has_secret(text):
+def has_secret(text: Any) -> bool:
     """True when any secret shape is present in the text. Gate and writers use this to fail closed instead of guess."""
     return bool(detect_secrets(text))
 
 
-def secret_file_name(path):
+def secret_file_name(path: str) -> bool:
     """True when the file name (not its content) looks like a secret file."""
     base = os.path.basename(path)
     if base in SECRET_FILE_SAFE:
@@ -86,7 +90,7 @@ def secret_file_name(path):
     return any(fnmatch.fnmatchcase(base, g) for g in SECRET_FILE_GLOBS)
 
 
-def agent_env(extra=None):
+def agent_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
     """Environment for a sub-agent: no name that matches SECRET_ENV, except KEEP_AUTH and FLOW_AGENT_ENV_KEEP."""
     keep = set(KEEP_AUTH) | {n.strip() for n in os.environ.get('FLOW_AGENT_ENV_KEEP', '').split(',') if n.strip()}
     env = {k: v for k, v in os.environ.items() if k in keep or not SECRET_ENV.search(k)}
@@ -95,6 +99,6 @@ def agent_env(extra=None):
     return env
 
 
-def no_secret_env():
+def no_secret_env() -> dict[str, str]:
     """Environment for test code and acceptance commands: every name that matches SECRET_ENV is dropped, with no exception."""
     return {k: v for k, v in os.environ.items() if not SECRET_ENV.search(k)}

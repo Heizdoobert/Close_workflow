@@ -12,6 +12,7 @@ import os
 import pathlib
 import re
 import tempfile
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from flow_engine.secrets import redact
@@ -21,7 +22,7 @@ def _s(value: Any) -> str:
     return "" if value is None else str(value)
 
 
-def _analysis_lines(analysis: dict) -> list[str]:
+def _analysis_lines(analysis: Mapping[str, Any]) -> list[str]:
     lines = ["# Phân tích (analysis)", "", "## Research"]
     for item in analysis.get("research") or []:
         if isinstance(item, dict):
@@ -30,7 +31,8 @@ def _analysis_lines(analysis: dict) -> list[str]:
     for item in analysis.get("alternatives") or []:
         if isinstance(item, dict):
             lines.append(f"- {_s(item.get('option'))}: {_s(item.get('rejected_because'))}")
-    blast = analysis.get("blast_radius") if isinstance(analysis.get("blast_radius"), dict) else {}
+    blast_raw = analysis.get("blast_radius")
+    blast: dict[str, Any] = blast_raw if isinstance(blast_raw, dict) else {}
     lines += ["", "## Fix", _s(analysis.get("fix")), "", "## Blast radius"]
     for path in blast.get("affected") or []:
         lines.append(f"- affected: {_s(path)}")
@@ -38,12 +40,12 @@ def _analysis_lines(analysis: dict) -> list[str]:
     return lines
 
 
-def analysis_text(analysis) -> str:
+def analysis_text(analysis: Mapping[str, Any]) -> str:
     """The exact text write_analysis stores: the analysis block as Markdown, redacted."""
     return redact("\n".join(_analysis_lines(analysis)))
 
 
-def write_analysis(d, analysis):
+def write_analysis(d: str | pathlib.Path, analysis: Any) -> pathlib.Path | None:
     """Write d/analysis.md (atomically, redacted) from the plan's analysis block. Returns the path, or None when there is no analysis."""
     if not analysis or not isinstance(analysis, dict):
         return None
@@ -62,7 +64,7 @@ def write_analysis(d, analysis):
     return target
 
 
-def file_sha(path):
+def file_sha(path: str | pathlib.Path) -> str | None:
     """SHA-256 of the file's text (utf-8), or None when the file does not exist."""
     if not os.path.exists(path):
         return None
@@ -70,14 +72,14 @@ def file_sha(path):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def expected_sha(analysis):
+def expected_sha(analysis: Any) -> str | None:
     """SHA-256 of analysis_text(analysis), or None when there is no analysis."""
     if not analysis or not isinstance(analysis, dict):
         return None
     return hashlib.sha256(analysis_text(analysis).encode("utf-8")).hexdigest()
 
 
-def check_analysis(d, state, analysis) -> list:
+def check_analysis(d: str | pathlib.Path, state: Mapping[str, Any] | None, analysis: Any) -> list[str]:
     """Blocker when d/analysis.md no longer matches the hash taken when the plan was made (state's analysis_sha first)."""
     expected = (state or {}).get("analysis_sha") or expected_sha(analysis)
     if not expected:
@@ -88,7 +90,7 @@ def check_analysis(d, state, analysis) -> list:
     return []
 
 
-def inside_root(root, rel):
+def inside_root(root: str | pathlib.Path, rel: Any) -> pathlib.Path | None:
     """The real file at rel under root, or None when rel is not a relative path to a file that stays inside root (symlinks resolved)."""
     rel = "" if rel is None else str(rel)
     if not rel or "\\" in rel or rel.startswith("/") or re.match(r"^[A-Za-z]:", rel):
@@ -108,7 +110,7 @@ def inside_root(root, rel):
     return pathlib.Path(real)
 
 
-def check_research(analysis, wt) -> list[str]:
+def check_research(analysis: Any, wt: str | pathlib.Path) -> list[str]:
     """Problems with the research files: each must be a relative path to an existing file inside the worktree."""
     problems = []
     for item in (analysis or {}).get("research") or []:
@@ -118,7 +120,7 @@ def check_research(analysis, wt) -> list[str]:
     return problems
 
 
-def machine_check(plan, state, accept, wt, claimed) -> dict:
+def machine_check(plan: Mapping[str, Any], state: Mapping[str, Any] | None, accept: Callable[..., Mapping[str, Any]], wt: str | pathlib.Path, claimed: Mapping[str, Any] | None) -> dict[str, Any]:
     """Rerun the acceptance of every finished step and compare it with the claimed PASS/FAIL (None = no claim, no comparison)."""
     rows, blockers = [], []
     steps_state = (state or {}).get("steps") or {}
