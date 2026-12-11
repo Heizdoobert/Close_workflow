@@ -22,6 +22,7 @@ TTL = 30 * 24 * 3600  # task:<id> lives 30 days
 # Audit C3: backup reads the engine root through this seam (a call-time read of the engine.ROOT
 # global, so monkeypatching engine.ROOT still works) instead of importing engine itself.
 backup.set_engine_root(lambda: ROOT)
+agents.set_engine_root(lambda: ROOT)
 
 
 def user():

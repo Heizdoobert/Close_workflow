@@ -43,6 +43,18 @@ BASH_ALLOW = os.environ.get("FLOW_BASH_ALLOW", "Bash(python3:*) Bash(python:*) B
 # errors no retry can fix: fail loudly instead of looping forever
 PERMANENT = re.compile(r"\b(401|403)\b|api key|unauthori[sz]ed|forbidden|expired|invalid (model|argument)|(model|command) .{0,40}not found|unknown model|unsupported model|billing|"
                        r"OCI runtime|no such file or directory|exec failed|permission denied|docker daemon|not found in \$PATH", re.IGNORECASE)
+# Audit C3: agents must not import engine (that edge closed the engine/agents cycle).
+# engine hands in its ROOT through this seam (a call-time read of the engine.ROOT global, so
+# monkeypatching engine.ROOT still works); the fallback is the same expression as engine.ROOT.
+_engine_root = None
+
+
+def set_engine_root(fn):
+    """Install the engine-root getter (engine does this at import time)."""
+    global _engine_root
+    _engine_root = fn
+
+
 def code_model() -> str:
     return backend_setting("FLOW_CODE_MODEL", "code_model")
 
@@ -463,8 +475,11 @@ def ollama_api_key():
     key = os.environ.get("OLLAMA_API_KEY", "").strip()
     if key:
         return key
-    from flow_engine import engine  # lazy: engine imports this module at load time
-    f = engine.ROOT / ".ollama_key"
+    if _engine_root is not None:
+        root = _engine_root()
+    else:  # standalone fallback (no engine import): the same expression as engine.ROOT
+        root = Path(os.environ.get("FLOW_HOME") or Path(__file__).resolve().parent.parent)
+    f = root / ".ollama_key"
     if f.is_file():
         return f.read_text(encoding="utf-8").strip()
     return ""
