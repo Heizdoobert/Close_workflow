@@ -5,6 +5,7 @@ Complements test_claims.py; these pin the exact text, the None/empty defaults an
 
 import hashlib
 import os
+import sys
 
 import pytest
 
@@ -178,13 +179,17 @@ def test_a_file_literally_named_none_is_not_the_research_for_none(tmp_path):
 
 @pytest.mark.parametrize("name", ["flow_engine\\claims.py", "a\\b.py"])
 def test_a_real_file_with_a_backslash_in_its_name_is_still_rejected(tmp_path, name):
-    (tmp_path / name).write_text("x\n")  # legal file name on Linux
+    # Windows reads the backslash as a separator, so no such file can exist there; the string rule still runs.
+    if sys.platform != "win32":
+        (tmp_path / name).write_text("x\n")  # legal file name on Linux
     assert claims.inside_root(tmp_path, name) is None
 
 
 @pytest.mark.parametrize("name", ["C:x.py", "c:x.py", "Z:y.txt"])
 def test_a_real_file_with_a_drive_letter_prefix_is_still_rejected(tmp_path, name):
-    (tmp_path / name).write_text("x\n")
+    # On Windows "Z:" is a drive that may not exist, so the file is only written on POSIX; the rule is checked either way.
+    if sys.platform != "win32":
+        (tmp_path / name).write_text("x\n")
     assert claims.inside_root(tmp_path, name) is None
 
 

@@ -27,6 +27,8 @@ HERE = Path(__file__).resolve().parent
 KEY = "sk-e2e-not-a-real-key"
 MODEL = "anthropic/claude-haiku"
 CLAUDE = "claude:claude-haiku-5-5"
+# The fake CLI is a shell launcher (#!/bin/sh): Windows cannot run it (WinError 193).
+POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="fake claude is a POSIX shell launcher")
 ANSWER = "Read `src/app.py:2` and `src/app.py:99`; `src/missing.py` was removed.\n"
 
 # fake_claude.py only answers step, plan, interview, persona, scout and review prompts; a plain task
@@ -65,6 +67,7 @@ def exec_records(log_path, tid):
     return [r for r in map(json.loads, lines) if r.get("event") == "exec" and r.get("task_id") == tid]
 
 
+@POSIX_ONLY
 def test_enqueue_listener_done_with_cited_missing(tmp_path, monkeypatch):
     home, work = tmp_path / "home", tmp_path / "work"
     (work / "src").mkdir(parents=True)
@@ -134,6 +137,7 @@ def api_world(monkeypatch, tmp_path):
     api.breaker_at.clear()
 
 
+@POSIX_ONLY
 def test_api_503s_open_breaker_and_claude_fallback_answers(api_world, tmp_path, monkeypatch):
     srv = api_world
     monkeypatch.setenv("FAKE_REVIEW", '{"review":[],"simplify":[],"edge_cases":["answered by claude fallback"]}')

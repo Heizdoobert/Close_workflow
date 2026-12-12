@@ -5,6 +5,7 @@ the slice, the fallback or the error type is caught.
 """
 
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -74,7 +75,8 @@ def test_empty_flow_workdir_falls_back_to_the_git_repo_of_cwd(monkeypatch, tmp_p
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     monkeypatch.setenv("FLOW_WORKDIR", "")
     monkeypatch.chdir(tmp_path)
-    assert repo() == str(tmp_path.resolve())
+    # git prints forward slashes on Windows (C:/Users/...): compare as paths, not strings
+    assert Path(repo()).resolve() == tmp_path.resolve()
 
 
 def test_cwd_inside_a_git_repo_gives_its_top_level(monkeypatch, tmp_path):
@@ -83,7 +85,8 @@ def test_cwd_inside_a_git_repo_gives_its_top_level(monkeypatch, tmp_path):
     sub.mkdir(parents=True)
     monkeypatch.delenv("FLOW_WORKDIR", raising=False)
     monkeypatch.chdir(sub)
-    assert repo() == str(tmp_path.resolve())
+    # git prints forward slashes on Windows (C:/Users/...): compare as paths, not strings
+    assert Path(repo()).resolve() == tmp_path.resolve()
 
 
 def test_cwd_outside_any_repo_is_a_plan_error(monkeypatch, tmp_path):
