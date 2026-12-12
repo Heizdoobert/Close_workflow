@@ -197,7 +197,6 @@ def test_apiprice_cost_of_is_linear_and_monotone(pin, pout, a, b):
     assert cab >= max(ca, cb) - 1e-9
 
 
-# contract pending: CLAUDE.md says unknown, cost.py:27 uses a deliberate high fallback
 @PROP
 @given(
     model=st.from_regex(r"[a-z]{3,8}/[a-z]{3,8}", fullmatch=True).filter(
@@ -208,15 +207,14 @@ def test_apiprice_cost_of_is_linear_and_monotone(pin, pout, a, b):
     ).filter(lambda u: sum(u.values()) > 0),
 )
 def test_unpriced_model_is_unknown_or_fallback_never_zero(model, usage):
-    """Kills: returning 0.0 for a model with no price (must be None in apiprice, a positive fallback in cost).
-    Only priced kinds are used: cost.estimate does not bill thinking or unknown kinds."""
+    """Kills: returning 0.0 or a guessed rate for a model with no price (must be None in apiprice and in cost).
+    Only priced kinds are used: cost.estimate does not bill unknown kinds."""
     with pytest.MonkeyPatch.context() as mp:
         mp.delenv(apiprice._env_name(model), raising=False)
         assert apiprice.cost_of(model, usage) is None
     est = cost.CostEstimator(cost.PricingTable(prices={}, environ={}))
     value = est.estimate(model, usage)
-    # both readings pass: None (unknown) or a positive fallback; 0 or negative never
-    assert value is None or (math.isfinite(value) and value > 0)
+    assert value is None  # unknown: never 0, never a guessed rate
 
 
 @PROP

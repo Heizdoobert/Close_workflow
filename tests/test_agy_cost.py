@@ -50,12 +50,12 @@ def test_known_model_cost_is_nonzero_and_uses_its_rate(fake_agy, monkeypatch):
     assert res.cost == pytest.approx(0.10 + 0.40)  # 1M input at 0.10 + 1M output at 0.40 (hydrogen rates in cost.py)
 
 
-def test_unknown_model_uses_fallback_rate(fake_agy, monkeypatch):
+def test_unknown_model_cost_is_unknown(fake_agy, monkeypatch):
     set_tokens(monkeypatch, 1000, 500)
     res = agents.run_agy("mystery-model-9", "hello", agents.Opts(str(fake_agy), budget=5.0))
     assert res.ok
-    assert cost.PricingTable.from_env().rate_for("mystery-model-9") == cost.AGY_FALLBACK_RATE
-    assert res.cost == pytest.approx((1000 * 5.0 + 500 * 25.0) / 1_000_000)
+    assert cost.PricingTable.from_env().rate_for("mystery-model-9") is None
+    assert res.cost is None  # unknown, never a guessed or zero number
 
 
 def test_gemini_flash_matches_its_family_rate():

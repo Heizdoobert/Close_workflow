@@ -25,7 +25,7 @@ from pathlib import Path
 
 from flow_engine import sandbox, secrets
 from flow_engine.backend_config import backend_setting
-from flow_engine.cost import CostEstimator
+from flow_engine.cost import estimate_spent
 from flow_engine.result import (
     Result,  # now lives in flow_engine/result.py (leaf); api.py imports it directly — no more agents<->api cycle (audit C3)
 )
@@ -68,7 +68,7 @@ def agy_default_model() -> str:
 
 
 # USD pricing for agy models lives in flow_engine/cost.py (PricingTable there is the single source of truth,
-# including the deliberately high fallback rate for a model not in the table).
+# a model not in the table has an unknown cost (None), never a guessed rate).
 
 
 @dataclass
@@ -403,12 +403,12 @@ def run_agy(model, prompt, o):
     tokens = {"input_tokens": u.get("input_tokens", 0), "cache_read": u.get("cache_read_tokens", 0), "cache_create": 0, "output_tokens": u.get("output_tokens", 0),
                   "thinking": u.get("thinking_tokens", 0)}
     sid = r.get("conversation_id", "") or o.resume
-    cost = CostEstimator().estimate(model, tokens)  # agy reports tokens, not dollars: the cost is estimated from the pricing table in cost.py
+    cost = estimate_spent(model, tokens)  # agy reports tokens, not dollars: estimated from cost.py. None = unknown (unpriced or malformed price): the call is already paid, so never raise here
     if r.get("status") != "SUCCESS":
         res = _fail(f"{r.get('status')}: {r.get('response', '')}", name)
         res.session, res.tokens, res.cost = sid, tokens, cost
         return res
-    if cost > o.budget:
+    if cost is not None and cost > o.budget:  # an unknown cost cannot be checked against the USD cap; the token budget still applies
         return Result(False, error=f"agy budget exceeded: estimated ${cost:.4f} > budget ${o.budget:.2f}", cost=cost, tokens=tokens,
                       backend=name, session=sid, over_budget=True)
     return Result(True, r.get("response", ""), cost, tokens, backend=name, session=sid)
@@ -633,7 +633,7 @@ def call(chain, prompt, o, trace=None, sleep=time.sleep):
     base, cap = float(os.environ.get("FLOW_BACKOFF_BASE", "2")), float(os.environ.get("FLOW_BACKOFF_CAP", "30"))
     pin_cap = float(os.environ.get("FLOW_PIN_BACKOFF_CAP", "60"))
     trace = trace if trace is not None else []
-    spent, tokens, last = 0.0, {}, Result(False, error="no backend configured")
+    spent, tokens, last, unknown = 0.0, {}, Result(False, error="no backend configured"), 0
     for i, raw in enumerate(chain):
         pinned, prefer = raw.endswith("!"), raw.endswith("+")
         spec = raw.rstrip("!+")
@@ -650,7 +650,7 @@ def call(chain, prompt, o, trace=None, sleep=time.sleep):
             if o.budget_exhausted and o.budget_exhausted(tokens):
                 trace.append({"t": time.time(), "backend": spec, "attempt": attempt + 1, "ok": False, "transient": False,
                               "action": "token budget exhausted", "error": "plan token budget used up"})
-                return Result(False, error="plan token budget used up", backend=spec, budget=True), spent, tokens
+                return Result(False, error="plan token budget used up", backend=spec, budget=True, unknown_cost=unknown), spent, tokens
             if attempt == 0:
                 if name == "claude" and not model:
                     model = backend_setting("FLOW_CLAUDE_MODEL", "claude_model")
@@ -658,20 +658,22 @@ def call(chain, prompt, o, trace=None, sleep=time.sleep):
                     try:
                         model = _confirm_model(name, model)
                     except (ValueError, EOFError, OSError) as exc:
-                        return Result(False, error=str(exc), backend=spec), spent, tokens
+                        return Result(False, error=str(exc), backend=spec, unknown_cost=unknown), spent, tokens
                     spec = f"{name}:{model}"
             res = fn(model or None, prompt_now, oo)
-            spent += res.cost
+            spent += res.cost or 0.0  # an unknown cost (None) adds nothing here; cost.warn_unknown logged it
+            if res.cost is None:
+                unknown += 1
             for k, v in res.tokens.items():
                 tokens[k] = tokens.get(k, 0) + v
             ev = {"t": time.time(), "backend": spec, "attempt": attempt + 1, "ok": res.ok, "error": res.error[:200], "transient": res.transient}
             last = res
             if res.ok:
                 trace.append({**ev, "action": "done"})
-                return res, spent, tokens
+                return replace(res, unknown_cost=unknown), spent, tokens
             if res.over_budget:  # the budget is the limit, not the backend: no retry and no fallback
                 trace.append({**ev, "action": "over budget: stop"})
-                return last, spent, tokens
+                return replace(last, unknown_cost=unknown), spent, tokens
             permanent = PERMANENT.search(res.error) is not None and not res.transient
             # pinned/preferred: any error that a retry could cure is retried; others only when transient
             retryable = (res.transient or (pinned or prefer)) and not permanent
@@ -688,10 +690,10 @@ def call(chain, prompt, o, trace=None, sleep=time.sleep):
                 continue
             if res.budget:
                 trace.append({**ev, "action": "token budget used up: no fallback to a backend that cannot be capped"})
-                return last, spent, tokens
+                return replace(last, unknown_cost=unknown), spent, tokens
             if pinned:
                 trace.append({**ev, "action": "pinned model: no fallback to another model" + (" (permanent error)" if permanent else " (retries exhausted)")})
-                return last, spent, tokens
+                return replace(last, unknown_cost=unknown), spent, tokens
             trace.append({**ev, "action": "fallback to next backend" if i < len(chain) - 1 else "give up"})
             break
-    return last, spent, tokens
+    return replace(last, unknown_cost=unknown), spent, tokens

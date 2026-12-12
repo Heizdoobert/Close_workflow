@@ -335,7 +335,7 @@ def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None)
     d.mkdir(parents=True)
     chain = agents.chain_from_env(None, parent_model, "general")
     ctx = (interview.text(brief) if brief else "") + bridge.recall(goal)
-    trace, cost, calls = [], 0.0, []
+    trace, cost, calls, unknown = [], 0.0, [], 0
     token_limit = _token_budget()
 
     def planning_budget_exhausted(pending):
@@ -345,7 +345,8 @@ def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None)
     if os.environ.get("FLOW_MAP", "1") == "1" and code_chain[:1] != chain[:1]:  # the hands search the repo, the head plans from their quoted facts
         res, c, tok = agents.call(code_chain, method.map_prompt(goal), agents.Opts(wd, agents.READ_TOOLS, float(os.environ.get("FLOW_MAP_USD", "0.10")), int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=planning_budget_exhausted), trace)
         cost += c
-        calls.append({"role": "map", "backend": res.backend, **tok})
+        unknown += res.unknown_cost
+        calls.append({"role": "map", "backend": res.backend, **_unknown_row(res.unknown_cost), **tok})
         if not res.ok:  # Gemini must get its hands from GPT-OSS: no GPT-OSS, no plan
             raise PlanError(f"GPT-OSS map call failed: {redact(res.error)[:200]}")
         try:
@@ -359,7 +360,8 @@ def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None)
         prompt = base + (f"\n\nYour previous reply was rejected ({why}). Reply with ONLY the corrected JSON object." if why else "")
         res, c, tok = agents.call(chain, prompt, agents.Opts(wd, agents.READ_TOOLS, float(os.environ.get("FLOW_PLAN_USD", "0.30")), int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=planning_budget_exhausted), trace)
         cost += c
-        calls.append({"role": "planner", "backend": res.backend, **tok})
+        unknown += res.unknown_cost
+        calls.append({"role": "planner", "backend": res.backend, **_unknown_row(res.unknown_cost), **tok})
         if not res.ok:
             raise PlanError(f"planner failed: {res.error}")
         try:
@@ -381,7 +383,7 @@ def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None)
     if dirty:
         plan["dirty_files"] = dirty[:20]
     state = {"id": pid, "status": "awaiting_approval", "goal": goal, "created": engine.now(), "parent_model": parent_model or os.environ.get("FLOW_PARENT_MODEL", ""),
-             "plan_cost_usd": round(cost + (brief or {}).get("cost_usd", 0), 6), "plan_trace": trace, "calls": calls, "tokens": _sum_tokens(calls), "steps": {s["id"]: {"status": "pending"} for s in plan["steps"]}}
+             "plan_cost_usd": round(cost + (brief or {}).get("cost_usd", 0), 6), "cost_unknown_calls": unknown, "plan_trace": trace, "calls": calls, "tokens": _sum_tokens(calls), "steps": {s["id"]: {"status": "pending"} for s in plan["steps"]}}
     if dirty:
         state["dirty_files"] = dirty[:20]
     for e in trace:  # an agent error can echo an API key
@@ -780,11 +782,14 @@ class Ctx:
             except RuntimeError:
                 time.sleep(0.05)
 
-    def add_cost(self, cost, tokens, sid=None, role="", backend=""):
-        """role + backend put the call in state["calls"]: who spent which tokens on which model."""
+    def add_cost(self, cost, tokens, sid=None, role="", backend="", unknown=0):
+        """role + backend put the call in state["calls"]: who spent which tokens on which model.
+        unknown = attempts whose USD cost was unknown: their row gets cost_usd None and the plan counts them (cost is a lower bound)."""
         with self.slock:
             if role:
-                self.state.setdefault("calls", []).append({"role": role, "backend": backend, **tokens})
+                self.state.setdefault("calls", []).append({"role": role, "backend": backend, **_unknown_row(unknown), **tokens})
+            if unknown:
+                self.state["cost_unknown_calls"] = self.state.get("cost_unknown_calls", 0) + unknown
             self.state["cost_usd"] = self.state.get("cost_usd", 0) + cost
             if sid in self.reserved:
                 self.reserved[sid] = max(0.0, self.reserved[sid] - cost)
@@ -1010,7 +1015,7 @@ def do_step(ctx, step, rescues_used=0):
         res, cost, tok = agents.call(ctx.code_chain, prompt, o, ev["api"])
         with ctx.slock:
             ev["agent_pgids"] = [g for g in ev.get("agent_pgids", []) if g not in started]
-        ctx.add_cost(cost, tok, sid, f"step:{sid}", res.backend)
+        ctx.add_cost(cost, tok, sid, f"step:{sid}", res.backend, unknown=res.unknown_cost)
         ev["backend"] = res.backend or ev.get("backend", "")
         if not res.ok:
             error = redact(res.error)
@@ -1303,7 +1308,7 @@ def scout_pass(ctx):
     wt, base = str(ctx.plan_wt), ctx.plan["base"]
     changed = git(wt, "diff", "--name-only", f"{base}..HEAD").stdout.splitlines()
     res, cost, tok = agents.call(ctx.explorer_chain, method.scout_prompt(ctx.plan["goal"], (ctx.plan.get("analysis") or {}).get("spec", ""), changed), agents.Opts(wt, agents.READ_TOOLS, cap, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted), [])
-    ctx.add_cost(cost, tok, role="scout", backend=res.backend)
+    ctx.add_cost(cost, tok, role="scout", backend=res.backend, unknown=res.unknown_cost)
     if not res.ok:
         return {"status": "not_run", "error": redact(res.error)[:200]}
     try:
@@ -1318,7 +1323,7 @@ def _json_call(ctx, chain, prompt, opts, role):
     err = ""
     for attempt in (0, 1):
         res, cost, tok = agents.call(chain, prompt + ("\n\nYour previous reply was not a JSON object. Reply with the JSON object only, no prose, no code fence." if attempt else ""), opts, [])
-        ctx.add_cost(cost, tok, role=role, backend=res.backend)
+        ctx.add_cost(cost, tok, role=role, backend=res.backend, unknown=res.unknown_cost)
         if not res.ok:
             raise PlanError(redact(res.error)[:200])
         try:
@@ -1399,7 +1404,7 @@ def run_claims(ctx):
     else:
         llm = claims_llm.review(ctx.chain, claims.analysis_text(analysis), _claims_text(ctx), mc["rows"], cap,
                                 lambda chain, p, c: agents.call(chain, p, agents.Opts(wt, agents.READ_TOOLS, c, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted), []), wt=wt)
-        ctx.add_cost(llm.get("cost", 0), llm.get("tokens") or {})
+        ctx.add_cost(llm.get("cost", 0), llm.get("tokens") or {}, unknown=llm.get("cost_unknown", 0))
     return {"status": "ok", "machine": mc, "llm": llm, "blockers": mc["blockers"]}
 
 
@@ -1563,7 +1568,7 @@ def report(pid):
     steps = {s["id"]: s for s in plan["steps"]}
     L = [f"# Báo cáo kế hoạch {pid}: {st['status'].upper()}", "", f"- Mục tiêu: {plan['goal']}", f"- Branch để review: `flow/{pid}` (base `{plan['base'][:10]}`)",
          f"- Model/backend: {st.get('parent_model') or 'default'} | chain thực tế: {sorted({v.get('backend', '') for v in st['steps'].values() if v.get('backend')})}",
-         f"- Chi phí: ${st.get('cost_usd', 0) + st.get('plan_cost_usd', 0):.4f} | thời gian: {st.get('duration_s', '?')}s | plan hash `{st.get('plan_hash', '')}`", ""]
+         f"- Chi phí: {_cost_text(st)} | thời gian: {st.get('duration_s', '?')}s | plan hash `{st.get('plan_hash', '')}`", ""]
     pt = [e for e in st.get("plan_trace", []) if e["action"] != "done"]
     L += [f"- Lập kế hoạch bởi: {[e['backend'] for e in st.get('plan_trace', []) if e['action'] == 'done']}"] + [f"  - API {e['backend']} lần {e['attempt']}: {e['error'][:120]} → {e['action']}" for e in pt]
     L += ["", "## Làm rõ yêu cầu (phỏng vấn)", ""] + interview.report_md(plan.get("brief"))
@@ -1643,6 +1648,20 @@ def report(pid):
     (d / "report.md").write_text(redact("\n".join(L) + "\n"), encoding="utf-8")
     _atomic(d / "report.json", json.dumps(redact_obj({"plan": plan, "state": st}), indent=2, ensure_ascii=False))
     return d / "report.md"
+
+
+def _unknown_row(unknown):
+    """A ledger row of a call with an unknown USD cost: cost_usd None (never 0). Known calls keep the row as before."""
+    return {"cost_usd": None} if unknown else {}
+
+
+def _cost_text(st):
+    """The plan's USD total. With unknown-cost calls it is a lower bound: those calls' tokens count, their USD does not."""
+    text = f"${st.get('cost_usd', 0) + st.get('plan_cost_usd', 0):.4f}"
+    n = st.get("cost_unknown_calls", 0)
+    if n:
+        text += f" (cận dưới: {n} lượt chưa có giá USD, không tính vào tổng)"
+    return text
 
 
 def _token_md(st):

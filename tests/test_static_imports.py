@@ -23,7 +23,7 @@ MODULES = {path.stem: path for path in PACKAGE.glob("*.py")}
 STDLIB_ROOTS = {
     "__future__", "ast", "codecs", "collections", "concurrent", "contextlib",
     "csv", "ctypes", "dataclasses", "datetime", "email", "fcntl", "fnmatch",
-    "functools", "hashlib", "http", "io", "json", "math", "msvcrt", "os",
+    "functools", "hashlib", "http", "io", "json", "logging", "math", "msvcrt", "os",
     "pathlib", "random", "re", "secrets", "shlex", "shutil", "signal",
     "smtplib", "socket", "sqlite3", "subprocess", "sys", "tarfile",
     "tempfile", "threading", "time", "tomllib", "typing", "urllib", "uuid",

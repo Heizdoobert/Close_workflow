@@ -14,7 +14,7 @@ from typing import Any
 class Result:
     ok: bool
     text: str = ""
-    cost: float = 0.0
+    cost: float | None = 0.0  # None = unknown (the model has no known price): never a guessed number
     tokens: dict[str, Any] = field(default_factory=dict)
     error: str = ""
     transient: bool = False
@@ -23,3 +23,4 @@ class Result:
     over_budget: bool = False  # the call's cost exceeded its budget: never retried, never handed to another backend
     retry_after: float = 0.0  # seconds the server asked us to wait (HTTP Retry-After); call() waits at least this long, still under its ceiling
     budget: bool = False  # the plan's token budget refused this call: no later backend may take it over, a CLI call cannot be capped
+    unknown_cost: int = 0  # attempts behind this result whose USD cost was unknown (no price): their tokens count, their USD is not in cost
