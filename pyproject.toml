@@ -168,6 +168,10 @@ pytest_add_cli_args_test_selection = [
     "tests/test_apiprice.py",
     "tests/test_claims.py",
     "tests/test_tokens.py",
+    "tests/test_mut_journal.py",
+    "tests/test_mut_planbase.py",
+    "tests/test_mut_method.py",
+    "tests/test_mut_claims.py",
 ]
 # Timeouts count as killed (reported separately). Generous: a slow mutant is
 # not a surviving one.
