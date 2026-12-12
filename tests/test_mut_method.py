@@ -127,6 +127,13 @@ def test_brief_says_nothing_existing_when_nothing_is_affected():
     assert "affected, must keep working: nothing existing" in method.brief(a)
 
 
+def test_brief_is_capped_at_its_byte_limit():
+    a = method.clean(analysis(spec="é" * 1000))
+    out = method.brief(a, limit=100)
+    assert len(out.encode("utf-8")) <= 100  # the whole returned text, trailing newline included
+    out.encode("utf-8")  # still valid text
+
+
 def test_brief_of_an_empty_analysis_is_empty():
     assert method.brief(None) == ""
     assert method.brief({}) == ""

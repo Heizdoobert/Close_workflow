@@ -17,7 +17,7 @@ class PlanError(Exception):
 
 
 def extract_json(text: str) -> dict[str, Any]:
-    t = re.sub(r"^```[\w-]*\n|\n```s*$", "", text.strip())
+    t = re.sub(r"^```[\w-]*\n|\n```\s*$", "", text.strip())
     i, j = t.find("{"), t.rfind("}")
     if i < 0 or j <= i:
         raise PlanError("reply contains no JSON object")

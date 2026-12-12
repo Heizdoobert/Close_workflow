@@ -76,7 +76,7 @@ def brief(a: Any, limit: int = 1100) -> str:
         return ""
     t = (f"Plan analysis (follow it):\nfix: {_cut(a['fix'], 250)}\naffected, must keep working: {_cut('; '.join(a['blast_radius']['affected']) or 'nothing existing', 250)}\n"
          f"spec: {_cut(a['spec'], 450)}\n")
-    return _cut(t, limit) + "\n"
+    return _cut(t, max(0, limit - 1)) + "\n"  # the newline is part of the limit
 
 
 def md(a: Any, each: int = 120) -> list[str]:
