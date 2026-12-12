@@ -7,12 +7,15 @@ through here; claude and the api backend report their own USD and keep it.
 
 Prices are estimates, not the provider's price list, and can be overridden per model with
 FLOW_PRICE_<MODEL> (the apiprice.py naming): either "input,output" or the 4-part
-"input,cache_read,cache_create,output" form, in USD per million tokens. A model with no price uses the
-fallback rate, deliberately high so an unknown model cannot overspend silently.
+"input,cache_read,cache_create,output" form, in USD per million tokens. A model with no price has an
+UNKNOWN cost: estimate() returns None (never 0, never a guessed rate). Callers keep the token budget
+(exact) and skip only the USD cap; warn_unknown() logs that once per model.
 """
 
 from __future__ import annotations
 
+import logging
+import math
 import os
 import re
 from collections.abc import Iterable, Iterator, Mapping
@@ -24,8 +27,9 @@ BILLED_TOKENS = ("input_tokens", "cache_create", "output_tokens", "thinking")  #
 # model id; the longest matching key wins. These are estimates: check them against the provider's price list.
 DEFAULT_PRICES: dict[str, tuple[float, float]] = {r"gpt-?oss.*120b": (0.15, 0.60), r"gemini.*flash": (0.30, 2.50), "gemini-4-hydrogen": (0.10, 0.40)}
 AGY_PRICES = DEFAULT_PRICES  # backward-compatible alias: the table moved here from agents.py
-FALLBACK_RATE = (5.0, 25.0)  # a model not in the table is billed at this rate, deliberately high
-AGY_FALLBACK_RATE = FALLBACK_RATE
+
+_log = logging.getLogger("flow_engine.cost")
+_warned: set[str] = set()  # models whose unknown cost was already logged in this process
 
 _BACKEND_PREFIX = re.compile(r"^(agy|claude|opencode|api):(.+)$")
 
@@ -47,22 +51,31 @@ def _rate_tuple(value: object, what: str = "price") -> tuple[float, float]:
     try:
         parts = tuple(cast("Iterable[float]", value))
     except TypeError:
-        raise ValueError(f"{what} needs (input, output) USD per million tokens, got {value!r}")
+        raise ValueError(f"{what} needs (input, output) USD per million tokens")
     if len(parts) == 2:
-        return (parts[0], parts[1])
+        return _finite_rate(what, (parts[0], parts[1]), value)
     if len(parts) == 4:  # apiprice form (input, cache_read, cache_create, output): cache is billed at the input rate here
-        return (parts[0], parts[3])
-    raise ValueError(f"{what} needs 2 (input,output) or 4 (input,cache_read,cache_create,output) numbers, got {value!r}")
+        return _finite_rate(what, (parts[0], parts[3]), value)
+    raise ValueError(f"{what} needs 2 (input,output) or 4 (input,cache_read,cache_create,output) numbers")
+
+
+def _finite_rate(what: str, rate: Iterable[object], raw: object) -> tuple[float, float]:
+    """A price must be a finite number >= 0: nan/inf/negative would make the USD stop checks never fire."""
+    nums = tuple(float(x) for x in rate)  # type: ignore[arg-type]
+    if not all(math.isfinite(n) and n >= 0 for n in nums):
+        raise ValueError(f"{what} needs finite prices >= 0")
+    return (nums[0], nums[1])
 
 
 def _parse_price_env(name: str, raw: str) -> tuple[float, float]:
     parts = [p.strip() for p in str(raw).split(",")]
     if len(parts) not in (2, 4) or any(p == "" for p in parts):
-        raise ValueError(f"{name} needs 2 (input,output) or 4 (input,cache_read,cache_create,output) numbers, got {raw!r}")
+        raise ValueError(f"{name} needs 2 (input,output) or 4 (input,cache_read,cache_create,output) numbers")
     try:
         nums = tuple(float(p) for p in parts)
     except ValueError as e:
-        raise ValueError(f"{name} needs numeric prices, got {raw!r}") from e
+        raise ValueError(f"{name} needs numeric prices") from e
+    _finite_rate(name, nums, raw)  # every part, the cache rates too: a nan there is still a malformed config
     return (nums[0], nums[1]) if len(nums) == 2 else (nums[0], nums[3])
 
 
@@ -154,11 +167,9 @@ def token_summary(state: Mapping[str, object]) -> dict[str, object]:
 
 
 class PricingTable:
-    """model -> (input_per_m, output_per_m) USD, with regex keys, FLOW_PRICE_<MODEL> overrides and a fallback rate."""
+    """model -> (input_per_m, output_per_m) USD, with regex keys and FLOW_PRICE_<MODEL> overrides. No match = None (unknown)."""
 
-    def __init__(self, prices: Mapping[str, object] | None = None, fallback: object = None, *, fallback_rate: object = None, default_rate: object = None, env_prices: Mapping[str, object] | None = None, environ: Mapping[str, str] | None = None) -> None:
-        chosen = fallback if fallback is not None else fallback_rate if fallback_rate is not None else default_rate
-        self.fallback: tuple[float, float] = _rate_tuple(FALLBACK_RATE if chosen is None else chosen, "fallback rate")
+    def __init__(self, prices: Mapping[str, object] | None = None, *, env_prices: Mapping[str, object] | None = None, environ: Mapping[str, str] | None = None) -> None:
         self.prices: dict[str, tuple[float, float]] = {str(k): _rate_tuple(v, f"price for {k!r}") for k, v in (DEFAULT_PRICES if prices is None else prices).items()}
         self._env_prices: dict[str, tuple[str, str]] = {}  # normalized model key -> (env name, raw value), parsed lazily on lookup
         self._env_cache: dict[tuple[str, str], tuple[float, float]] = {}
@@ -169,7 +180,6 @@ class PricingTable:
                 self._env_prices[_norm_key(k)] = (name, v)
             else:
                 self.prices[str(k)] = _rate_tuple(v, f"price for {k!r}")
-        self.fallback_rate: tuple[float, float] = self.fallback
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> PricingTable:
@@ -224,15 +234,14 @@ class PricingTable:
                     continue
         return self.prices[max(keys, key=len)] if keys else None
 
-    def rate_for(self, model: str | None) -> tuple[float, float]:
-        """(input, output) USD per million tokens for a model id; the fallback rate when nothing matches."""
-        found = self._lookup(model)
-        return found if found is not None else self.fallback
+    def rate_for(self, model: str | None) -> tuple[float, float] | None:
+        """(input, output) USD per million tokens for a model id; None when no price is known."""
+        return self._lookup(model)
 
-    def rate(self, model: str | None) -> tuple[float, float]:
+    def rate(self, model: str | None) -> tuple[float, float] | None:
         return self.rate_for(model)
 
-    def price_for(self, model: str | None) -> tuple[float, float]:
+    def price_for(self, model: str | None) -> tuple[float, float] | None:
         return self.rate_for(model)
 
     def get(self, model: str | None, default: tuple[float, float] | None = None) -> tuple[float, float] | None:
@@ -240,7 +249,10 @@ class PricingTable:
         return found if found is not None else default
 
     def __getitem__(self, model: str) -> tuple[float, float]:
-        return self.rate_for(model)
+        found = self.rate_for(model)
+        if found is None:
+            raise KeyError(model)
+        return found
 
     def __contains__(self, model: str | None) -> bool:
         return self._lookup(model) is not None
@@ -261,34 +273,36 @@ class PricingTable:
         return len(self.prices)
 
     def __repr__(self) -> str:
-        return f"PricingTable({self.prices!r}, fallback={self.fallback!r})"
+        return f"PricingTable({self.prices!r})"
 
 
 class CostEstimator:
     """Estimated USD for one call from its token counts and a PricingTable (from_env by default)."""
 
-    def __init__(self, pricing: PricingTable | Mapping[str, object] | CostEstimator | None = None, table: PricingTable | None = None, prices: Mapping[str, object] | None = None, fallback: object = None) -> None:
+    def __init__(self, pricing: PricingTable | Mapping[str, object] | CostEstimator | None = None, table: PricingTable | None = None, prices: Mapping[str, object] | None = None) -> None:
         if isinstance(pricing, PricingTable):
             self.pricing = pricing
         elif isinstance(table, PricingTable):
             self.pricing = table
         elif prices is not None or isinstance(pricing, dict):
-            self.pricing = PricingTable(pricing if isinstance(pricing, dict) else prices, fallback=fallback)
+            self.pricing = PricingTable(pricing if isinstance(pricing, dict) else prices)
         elif isinstance(pricing, CostEstimator):
             self.pricing = pricing.pricing
         else:
             self.pricing = PricingTable.from_env()
         self.table: PricingTable = self.pricing
 
-    def rate_for(self, model: str | None) -> tuple[float, float]:
+    def rate_for(self, model: str | None) -> tuple[float, float] | None:
         return self.pricing.rate_for(model)
 
-    def rate(self, model: str | None) -> tuple[float, float]:
+    def rate(self, model: str | None) -> tuple[float, float] | None:
         return self.rate_for(model)
 
-    def estimate(self, model: str | None, tokens: Mapping[str, int | float] | TokenCounter | int | float | None = None, **more: int | float) -> float:
-        """Estimated USD for one call. Cache reads and writes are billed at the input rate: a conservative estimate.
-        `tokens` is a token dict (or a TokenCounter); counts may also be passed as keywords."""
+    def estimate(self, model: str | None, tokens: Mapping[str, int | float] | TokenCounter | int | float | None = None, **more: int | float) -> float | None:
+        """Estimated USD for one call, or None when the model has no known price (cost unknown, never 0).
+        Cache reads and writes are billed at the input rate: a conservative estimate. Thinking tokens are billed at the
+        output rate (no separate thinking rate is known), so the USD estimate covers every kind BILLED_TOKENS counts.
+        `tokens` is a token dict (or a TokenCounter); counts may also be passed as keywords. A malformed FLOW_PRICE raises ValueError."""
         if isinstance(tokens, TokenCounter):
             src = dict(tokens.tokens)
         elif isinstance(tokens, dict):
@@ -300,21 +314,49 @@ class CostEstimator:
         else:
             raise TypeError(f"tokens must be a dict, a TokenCounter or a number, got {type(tokens).__name__}")
         src.update(more)
-        rate_in, rate_out = self.rate_for(model)
+        rates = self.rate_for(model)
+        if rates is None:
+            return None
+        rate_in, rate_out = rates
         billed_in = float(src.get("input_tokens", 0)) + float(src.get("cache_read", 0)) + float(src.get("cache_create", 0))
-        return (billed_in * rate_in + float(src.get("output_tokens", 0)) * rate_out) / 1_000_000
+        billed_out = float(src.get("output_tokens", 0)) + float(src.get("thinking", 0))
+        return (billed_in * rate_in + billed_out * rate_out) / 1_000_000
 
-    def cost(self, model: str | None, tokens: Mapping[str, int | float] | TokenCounter | int | float | None = None, **more: int | float) -> float:
+    def cost(self, model: str | None, tokens: Mapping[str, int | float] | TokenCounter | int | float | None = None, **more: int | float) -> float | None:
         return self.estimate(model, tokens, **more)
 
-    def estimate_cost(self, model: str | None, tokens: Mapping[str, int | float] | TokenCounter | int | float | None = None, **more: int | float) -> float:
+    def estimate_cost(self, model: str | None, tokens: Mapping[str, int | float] | TokenCounter | int | float | None = None, **more: int | float) -> float | None:
         return self.estimate(model, tokens, **more)
 
     def over_budget(self, model: str | None, tokens: Mapping[str, int | float] | TokenCounter | int | float | None, budget: float) -> bool:
-        return self.estimate(model, tokens) > budget
+        """False when the cost is unknown: the USD cap cannot be enforced then (the token budget still is)."""
+        est = self.estimate(model, tokens)
+        return est is not None and est > budget
 
     __call__ = estimate
 
 
-def estimate_cost(model: str | None, tokens: Mapping[str, int | float] | TokenCounter | int | float | None = None, pricing: PricingTable | Mapping[str, object] | None = None, **more: int | float) -> float:
+def estimate_cost(model: str | None, tokens: Mapping[str, int | float] | TokenCounter | int | float | None = None, pricing: PricingTable | Mapping[str, object] | None = None, **more: int | float) -> float | None:
     return CostEstimator(pricing).estimate(model, tokens, **more)
+
+
+def estimate_spent(model: str | None, tokens: Mapping[str, int | float] | TokenCounter | None) -> float | None:
+    """USD for a call that is ALREADY PAID: never raises. None = unknown (no price, or a malformed FLOW_PRICE_<MODEL>),
+    and the unknown is logged once per model. The ValueError text names the env var, never its value."""
+    try:
+        est = CostEstimator().estimate(model, tokens)
+    except ValueError as e:
+        _log.warning("malformed price, USD cost unknown for this call: %s", e)
+        return None
+    if est is None:
+        warn_unknown(model)
+    return est
+
+
+def warn_unknown(model: str | None) -> None:
+    """Log once per model that its USD cost is unknown. The token budget still applies; only the USD cap cannot."""
+    key = (model or "").strip().lower()
+    if key in _warned:
+        return
+    _warned.add(key)
+    _log.warning("no price for model %r: USD cost unknown (set FLOW_PRICE_<MODEL>); the token budget still applies, the USD cap does not", model)

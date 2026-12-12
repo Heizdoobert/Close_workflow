@@ -73,3 +73,32 @@ def test_only_one_thread_gets_the_probe(clock):
     [t.start() for t in threads]
     [t.join() for t in threads]
     assert got.count(True) == 1
+
+
+def test_a_hung_probe_goes_stale_and_another_caller_takes_over(clock, monkeypatch, tmp_path):
+    half_open(clock)
+    hung, release = threading.Event(), threading.Event()
+    sent, seen = [], []
+
+    def send(*a, **kw):
+        sent.append(1)
+        if len(sent) == 1:  # the first probe hangs until the test releases it
+            hung.set()
+            release.wait(5)
+            raise apiclient.ApiError("HTTP 500", 500, transient=True)
+        # the new owner's probe: the stale owner exits now; its finally must not free this claim
+        release.set()
+        stale_owner.join(5)
+        seen.append(("anthropic", "probe") in api.breaker_at)  # the new owner still holds the claim
+        return {"text": "hello", "truncated": False, "usage": {}}
+
+    monkeypatch.setattr(apiclient, "anthropic_call", send)
+    results = []
+    stale_owner = threading.Thread(target=lambda: results.append(run(tmp_path)))
+    stale_owner.start()
+    assert hung.wait(5)
+    assert run(tmp_path).error == "breaker open"  # a fresh claim still blocks the others
+    clock[0] += api.PROBE_STALE + 1  # the probe has been out longer than the stale bound
+    res = run(tmp_path)
+    assert res.ok and res.text == "hello"
+    assert seen == [True]

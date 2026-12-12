@@ -11,7 +11,8 @@ license = {text = "Apache-2.0"}
 dependencies = ["tomli; python_version < '3.11'"]
 
 [project.optional-dependencies]
-test = ["pytest"]
+test = ["pytest", "hypothesis>=6.100"]
+mutation = ["mutmut>=3.3.1,<4"]
 
 [project.scripts]
 flow-task = "flow_engine.cli:main"
@@ -123,3 +124,55 @@ strict = true
 [[tool.mypy.overrides]]
 module = "flow_engine.planprompts"
 strict = true
+
+# Shift-left batch: leaf modules with no flow_engine imports.
+[[tool.mypy.overrides]]
+module = "flow_engine.backend_config"
+strict = true
+
+[[tool.mypy.overrides]]
+module = "flow_engine.planbase"
+strict = true
+
+[tool.mutmut]
+# Mutation testing (mutmut 3.x, `pip install -e ".[mutation]"`, then `mutmut run`).
+# Only pure-logic modules: plan.py, agents.py, sandbox.py and engine.py are
+# subprocess/git heavy and would make one mutant run the multi-minute suite.
+source_paths = [
+    "flow_engine/secrets.py",
+    "flow_engine/method.py",
+    "flow_engine/cost.py",
+    "flow_engine/apiprice.py",
+    "flow_engine/planbase.py",
+    "flow_engine/journal.py",
+    "flow_engine/claims.py",
+]
+# mutmut copies only source_paths into mutants/; the package __init__ and the
+# modules the tests import (cli.py, engine.py ...) must come along too.
+also_copy = ["flow_engine"]
+# Fast test files only (property + boundary tests and their unit files).
+# test_twelve_steps.py and test_reflection_journal.py (~4 s each, fake-agent subprocess
+# runs) were dropped: they made a per-module job exceed the 60-min budget.
+# A mutant runs only the tests that cover it (mutmut stats run), so this list
+# bounds the stats run and every clean run.
+pytest_add_cli_args_test_selection = [
+    "-q",
+    "-p", "no:cacheprovider",
+    "tests/test_prop_secrets.py",
+    "tests/test_prop_method.py",
+    "tests/test_prop_cost.py",
+    "tests/test_prop_parsers.py",
+    "tests/test_prop_breaker.py",
+    "tests/test_integ_boundaries.py",
+    "tests/test_secrets_gate.py",
+    "tests/test_apiprice.py",
+    "tests/test_claims.py",
+    "tests/test_tokens.py",
+    "tests/test_mut_journal.py",
+    "tests/test_mut_planbase.py",
+    "tests/test_mut_method.py",
+    "tests/test_mut_claims.py",
+]
+# Timeouts count as killed (reported separately). Generous: a slow mutant is
+# not a surviving one.
+timeout_multiplier = 15.0

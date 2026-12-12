@@ -86,12 +86,13 @@ def review(chain, analysis_md, report_md, machine_rows, cap, call, wt=None):
     if not analysis_md:
         return {"status": "off"}
     res, cost, tok = call(chain, build_prompt(analysis_md, report_md, machine_rows), cap)
+    unknown = getattr(res, "unknown_cost", 0)
     if not res or not getattr(res, "ok", False):
-        return {"status": "not_run", "error": str(getattr(res, "error", ""))[:200], "cost": cost, "tokens": tok}
+        return {"status": "not_run", "error": str(getattr(res, "error", ""))[:200], "cost": cost, "cost_unknown": unknown, "tokens": tok}
     try:
         parsed = parse(res.text)
     except ValueError:
-        return {"status": "not_run", "error": "reply unusable", "cost": cost, "tokens": tok}
+        return {"status": "not_run", "error": "reply unusable", "cost": cost, "cost_unknown": unknown, "tokens": tok}
     for finding in parsed["findings"]:
         finding["verifiable"] = _verifiable(finding, machine_rows, wt)
-    return {"status": "ok", "findings": parsed["findings"], "cost": cost, "tokens": tok}
+    return {"status": "ok", "findings": parsed["findings"], "cost": cost, "cost_unknown": unknown, "tokens": tok}
