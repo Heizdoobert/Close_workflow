@@ -33,9 +33,10 @@ KEY_ENV = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
 WRITE_TOOLS = {"Edit", "Write", "Bash"}
 BREAKER_LIMIT = 5  # consecutive failed requests before an endpoint is skipped
 BREAKER_COOL = 60  # seconds before one probe request is let through
+PROBE_STALE = 2 * BREAKER_COOL  # seconds a half-open probe may hold the slot before another caller may take it over
 
 breaker = {}  # provider -> consecutive failed requests
-breaker_at = {}  # provider -> time of the last failure, or of the probe let through after the cool-down; (provider, "probe") -> thread of the probe in flight
+breaker_at = {}  # provider -> time of the last failure, or of the probe let through after the cool-down; (provider, "probe") -> (thread of the probe in flight, when it was claimed)
 cache = {}  # sha256 key -> answer text
 _lock = threading.Lock()
 
@@ -75,19 +76,22 @@ def _breaker_allows(provider):
     with _lock:
         if breaker.get(provider, 0) < BREAKER_LIMIT:
             return True
-        if (provider, "probe") in breaker_at:  # half-open: one probe at a time, the others wait until it has exited
+        now = time.time()
+        claim = breaker_at.get((provider, "probe"))  # (thread ident, claimed at) of the probe in flight
+        if claim is not None and now - claim[1] < PROBE_STALE:  # half-open: one probe at a time, the others wait until it has exited or gone stale
             return False
-        if time.time() - breaker_at.get(provider, 0) < BREAKER_COOL:
+        if claim is None and now - breaker_at.get(provider, 0) < BREAKER_COOL:
             return False
-        breaker_at[provider] = time.time()
-        breaker_at[(provider, "probe")] = threading.get_ident()  # in the same dict so every reset of breaker_at also frees it
+        breaker_at[provider] = now
+        breaker_at[(provider, "probe")] = (threading.get_ident(), now)  # in the same dict so every reset of breaker_at also frees it
         return True
 
 
 def _breaker_release(provider):
     """Called when a call exits (any path): frees the probe slot only if this call's thread holds it."""
     with _lock:
-        if breaker_at.get((provider, "probe")) == threading.get_ident():
+        claim = breaker_at.get((provider, "probe"))
+        if claim is not None and claim[0] == threading.get_ident():  # a stale owner must not free a later owner's claim
             del breaker_at[(provider, "probe")]
 
 
