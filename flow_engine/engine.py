@@ -11,7 +11,17 @@ import time
 from pathlib import Path
 from typing import Any
 
-from flow_engine import agents, api, backup, bridge, gate, intake, notify, sandbox
+from flow_engine import (
+    agents,
+    api,
+    backup,
+    bridge,
+    filelock,
+    gate,
+    intake,
+    notify,
+    sandbox,
+)
 from flow_engine.cost import estimate_spent
 from flow_engine.resp import Redis, RedisError
 
@@ -374,13 +384,7 @@ def try_lock(path):
     """Hold an OS file lock for the process lifetime (released automatically on crash). None = someone else holds it."""
     f = open(path, "a+")
     try:
-        if os.name == "nt":
-            import msvcrt
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        filelock.acquire(f, blocking=False)
     except OSError:
         f.close()
         return None

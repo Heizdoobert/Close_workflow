@@ -171,9 +171,10 @@ def test_four_processes_append_whole_redacted_lines(plans_root, tmp_path):
 
     path = plans_root / pid / "journal" / f"{sid}.jsonl"
     raw = path.read_text(encoding="utf-8")
-    # Blank lines from the concurrent tail guard are tolerated; journal.read skips them.
-    lines = [x for x in raw.split("\n") if x]
-    rows = [json.loads(line) for line in lines]  # every line parses: no interleaving, no torn record
+    lines = raw.split("\n")
+    assert lines.pop() == ""  # the file ends with the newline of its last record
+    assert all(lines), "no blank lines: each record is one whole line"
+    rows = [json.loads(line) for line in lines]  # every line parses: no interleaving, no overwrite
     assert len(rows) == 4 * n
     for w in range(4):
         assert sorted(r["n"] for r in rows if r["worker"] == f"w{w}") == list(range(n))

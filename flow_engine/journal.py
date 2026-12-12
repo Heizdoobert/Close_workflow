@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 
+from flow_engine import filelock
 from flow_engine.secrets import redact
 
 # Audit C3: journal must not import plan (plan imports journal at load time — that closed a cycle).
@@ -48,13 +49,19 @@ def append(pid, sid, entry):
     line = json.dumps(_clean(entry), ensure_ascii=False) + "\n"
     # "a+b" is O_APPEND: every write lands at EOF. A crash can leave a torn last line with no "\n";
     # end it first so the new record is not glued onto the fragment (read() drops the fragment).
-    with open(p, "a+b") as f:
-        if f.seek(0, os.SEEK_END):
-            f.seek(-1, os.SEEK_END)
-            # ponytail: check-then-write is not atomic; concurrent appends may leave a blank line, read() skips it. flock if that matters.
-            if f.read(1) != b"\n":
-                f.write(b"\n")
-        f.write(line.encode("utf-8"))
+    # One lock per journal, on a sibling file (byte 0 for everyone): the tail check and the write are one critical
+    # section across processes. Locking the journal itself would not cover the bytes past EOF that a writer appends to.
+    with open(p.with_name(p.name + ".lock"), "a+b") as lk:
+        filelock.acquire(lk)
+        try:
+            with open(p, "a+b") as f:
+                if f.seek(0, os.SEEK_END):
+                    f.seek(-1, os.SEEK_END)
+                    if f.read(1) != b"\n":
+                        f.write(b"\n")
+                f.write(line.encode("utf-8"))
+        finally:
+            filelock.release(lk)
 
 
 def read(pid, sid):

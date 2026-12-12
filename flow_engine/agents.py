@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from flow_engine import sandbox, secrets
+from flow_engine import filelock, sandbox, secrets
 from flow_engine.backend_config import backend_setting
 from flow_engine.cost import estimate_spent
 from flow_engine.result import (
@@ -121,13 +121,7 @@ def _acquire_file_slot(n):
         for i in range(n):
             f = open(d / f"slot-{i}.lock", "a+")
             try:
-                if os.name == "nt":
-                    import msvcrt
-                    f.seek(0)
-                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                filelock.acquire(f, blocking=False)
                 return f
             except OSError:
                 f.close()
@@ -136,13 +130,7 @@ def _acquire_file_slot(n):
 
 def _release_file_slot(f):
     try:
-        if os.name == "nt":
-            import msvcrt
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(f, fcntl.LOCK_UN)
+        filelock.release(f)
     finally:
         f.close()
 
