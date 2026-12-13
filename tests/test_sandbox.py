@@ -467,3 +467,24 @@ def test_gates_require_a_sandbox_only_when_asked(tmp_path, monkeypatch):
     out = gate.run_gates(str(root))
     assert out["ok"] is False and out["gates"]["sandbox"]["ok"] is False
     assert "FLOW_GATE_SANDBOX=0" in out["gates"]["sandbox"]["findings"][0]
+
+
+def test_nonet_adds_unshare_net_only_for_the_test_policy(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    monkeypatch.setenv("FLOW_SANDBOX_NONET", "1")
+    no_claude = sandbox.wrap(["bash", "accept.sh"], str(wt), claude=False)
+    assert "--unshare-net" in no_claude and no_claude.index("--unshare-net") < no_claude.index("--")
+    with_claude = sandbox.wrap(["claude", "-p"], str(wt))  # agents need the API: the network stays
+    assert "--unshare-net" not in with_claude
+
+
+def test_nonet_is_off_by_default(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    monkeypatch.delenv("FLOW_SANDBOX_NONET", raising=False)
+    assert "--unshare-net" not in sandbox.wrap(["bash", "accept.sh"], str(wt), claude=False)
+    monkeypatch.setenv("FLOW_SANDBOX_NONET", "0")
+    assert "--unshare-net" not in sandbox.wrap(["bash", "accept.sh"], str(wt), claude=False)

@@ -205,6 +205,8 @@ class _BwrapAdapter:
             cmd += _claude_hidden()
         cmd += _hidden(wd)
         cmd += _no_signing(wd)
+        if not claude and os.environ.get("FLOW_SANDBOX_NONET") == "1":  # test and acceptance code gets no network
+            cmd.append("--unshare-net")
         return cmd + ["--die-with-parent", "--"] + list(argv)
 
 
