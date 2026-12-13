@@ -134,7 +134,8 @@ def map_prompt(goal: str) -> str:
 
 def parse_scout(obj: Any, wt: str) -> dict[str, Any]:
     """Keep a fact only when its quote is really a line of the file it names (inside the worktree); the line number is corrected to where the quote is."""
-    facts, raw, cache = [], [i for i in (obj.get("facts") if isinstance(obj.get("facts"), list) else []) if isinstance(i, dict)], {}
+    facts, raw = [], [i for i in (obj.get("facts") if isinstance(obj.get("facts"), list) else []) if isinstance(i, dict)]
+    cache: dict[str, list[str]] = {}
     for i in raw:
         f, quote = _s(i.get("file"), 300), _s(i.get("quote"), 200)
         line_hint = str(i.get("line", ""))

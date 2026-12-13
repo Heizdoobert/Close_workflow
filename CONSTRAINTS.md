@@ -59,18 +59,18 @@ và ghi lý do trong CHANGELOG.
 - secrets: `flow_engine/gate.py:139` (`secrets_builtin`), `flow_engine/secrets.py:68` (`detect_secrets`)
 - constraints and weakened bar: `flow_engine/gate.py:81` (`constraints`)
 - blast radius: `flow_engine/gate.py:150` (`blast_radius`)
-- security and code-verify: `flow_engine/audit.py:54` (`hardening`), `flow_engine/audit.py:169` (`verify`). A hard finding blocks: retry of the step and a SHIP blocker. A soft finding is a recommendation only.
-- claims file:line and pins: `flow_engine/audit.py:132-165` (`claims`) checks only that the cited file exists, the line is within its length, and the pin appears in a manifest. It does not check what the text says.
-- answer not in the schema: `not_run`, `flow_engine/method.py:174` (`parse_review`) and `flow_engine/method.py:270` (`parse_persona`)
-- merge decision: `flow_engine/method.py:295` (`decide`)
+- security and code-verify: `flow_engine/audit.py:56` (`hardening`), `flow_engine/audit.py:170` (`verify`). A hard finding blocks: retry of the step and a SHIP blocker. A soft finding is a recommendation only.
+- claims file:line and pins: `flow_engine/audit.py:133-165` (`claims`) checks only that the cited file exists, the line is within its length, and the pin appears in a manifest. It does not check what the text says.
+- answer not in the schema: `not_run`, `flow_engine/method.py:171` (`parse_review`, def 166) and `flow_engine/method.py:283` (`parse_persona`, def 278)
+- merge decision: `flow_engine/method.py:305` (`decide`)
 
 (b) Judgment zones. A model's view is used only with evidence attached:
-- review and persona finding text: a finding is kept only when its file is in the diff (`flow_engine/method.py:178`, `flow_engine/method.py:270`). Its line and text are not verified.
-- root cause and spec: presence is checked and the row says MỘT PHẦN (`flow_engine/method.py:222`). Truth is not checked. `flow_engine/method.py:39` (`problems`) checks only that each part is present and long enough, that a research file exists, and that alternatives and blast_radius have their fields.
+- review and persona finding text: a finding is kept only when its file is in the diff (`flow_engine/method.py:177` for review, `flow_engine/method.py:290` for personas). Its line and text are not verified.
+- root cause and spec: presence is checked and the row says MỘT PHẦN (`flow_engine/method.py:219`, the `has` helper). Truth is not checked. `flow_engine/method.py:41` (`problems`) checks only that each part is present and long enough, that a research file exists, and that alternatives and blast_radius have their fields.
 - interview confidence: the agent's own number, `flow_engine/interview.py:148` (`_parse`)
-- scout note: unverified text; only the quote is checked, `flow_engine/method.py:133` (`parse_scout`)
+- scout note: unverified text; only the quote is checked, `flow_engine/method.py:135` (`parse_scout`)
 - planner decomposition: checked for shape and acceptance rules only, `flow_engine/plan.py:142` (`validate`), called from `flow_engine/plan.py:394` (`create`)
-- claims_llm verdict: the model's verdict is produced at `flow_engine/claims_llm.py:85` (`review`). It blocks only when the verdict is mismatch and verifiable is true (`flow_engine/method.py:351-353`); otherwise it is a recommendation.
+- claims_llm verdict: the model's verdict is produced at `flow_engine/claims_llm.py:86` (`review`). It blocks only when the verdict is mismatch and verifiable is true (`flow_engine/method.py:361`); otherwise it is a recommendation.
 
 - step handoff citations (`flow_engine/claims.py` `build_handoff`): a `file:line "quote"` is verified only for the quote being verbatim in that file; the line is corrected, nothing is blocked. Unverified citations are tagged `[UNVERIFIED]` for the dependent steps.
 - claims content check (optional, `FLOW_CLAIM_CONTENT=1`): an LLM judges whether the cited lines support each claim. Judgment, not a floor: advisory, it never blocks SHIP or fails a step (`flow_engine/claims_llm.py` `content_review`).

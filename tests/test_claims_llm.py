@@ -206,3 +206,20 @@ def test_content_missing_file_is_unclear_without_call(tmp_path, monkeypatch):
     out = claims_llm.content_review("chain", [{"file": "gone.py", "text": "gone.py: x", "line": 3}], 0.05, _seq('{"checks":[]}', calls), wt=str(tmp_path))
     assert calls == [] and out["status"] == "ok"
     assert out["checks"] == [{"id": 1, "verdict": "unclear"}]
+
+
+def test_content_excerpt_password_is_redacted(tmp_path, monkeypatch):
+    _content_on(monkeypatch)
+    (tmp_path / "a.py").write_text('password = "hunter2hunter2"\n', encoding="utf-8")
+    calls = []
+    claims_llm.content_review("chain", [CLAIM], 0.05, _seq('{"checks":[{"id":1,"verdict":"supported"}]}', calls), wt=str(tmp_path))
+    assert len(calls) == 1 and "hunter2hunter2" not in calls[0]
+
+
+def test_content_not_judged_claims_are_listed_with_their_reason(tmp_path, monkeypatch):
+    _content_on(monkeypatch)
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    items = [{"file": "a.py", "text": f"a.py {i}", "line": 1} for i in range(9)] + [{"file": "gone.py", "text": "g", "line": 1}]
+    reply = json.dumps({"checks": [{"id": i, "verdict": "supported"} for i in range(1, 9)]})
+    out = claims_llm.content_review("chain", items, 0.05, _seq(reply, []), wt=str(tmp_path))
+    assert out["not_judged"] == [{"id": 9, "reason": "limit"}, {"id": 10, "reason": "missing"}]

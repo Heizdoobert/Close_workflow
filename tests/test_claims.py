@@ -2,6 +2,7 @@
 
 import json
 import os
+import pathlib
 
 import pytest
 from test_plan import env, step  # noqa: F401  (env: shared fake-agent fixture)
@@ -234,3 +235,60 @@ def test_handoff_is_stored_in_state(env):
     assert h["step"] == "s1" and "Wrote it" in h["summary"]
     assert [(c["file"], c["line"], c["quote"], c["verified"]) for c in h["citations"]] == [
         ("a.py", 1, "x = 1", True), ("a.py", 1, "not here", False)]
+
+
+FAKE_KEY = "sk-ant-FAKE1234567890ABCDEF"
+
+
+def test_backslash_and_dotdot_cites_are_tagged_not_verified(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    for text in ['sub\\a.py:1 "x = 1"', 'sub\\..\\a.py:1 "x = 1"']:
+        h = claims.build_handoff("s1", text, str(tmp_path))
+        assert h["citations"] and not any(c["verified"] for c in h["citations"]), text
+        assert "[UNVERIFIED]" in claims.render_handoff(h), text
+
+
+def test_absolute_in_root_cite_verifies_and_outside_does_not(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    h = claims.build_handoff("s1", f'{tmp_path}/a.py:1 "x = 1"', str(tmp_path))
+    assert h["citations"][0]["verified"] is True and h["citations"][0]["file"] == f"{tmp_path}/a.py"
+    h2 = claims.build_handoff("s1", '/etc/hostname:1 "x = 1"', str(tmp_path))
+    assert not any(c["verified"] for c in h2["citations"])
+
+
+def test_inner_quote_does_not_verify_as_a_prefix(tmp_path):
+    (tmp_path / "a.py").write_text('x = "1"\n', encoding="utf-8")
+    h = claims.build_handoff("s1", 'a.py:1 "x = "1""', str(tmp_path))
+    assert not any(c["verified"] for c in h["citations"])
+    assert "[UNVERIFIED]" in claims.render_handoff(h)
+
+
+def test_unreadable_cited_file_is_unverified_not_an_error(tmp_path, monkeypatch):
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    def denied(self, *a, **k):
+        raise PermissionError("denied")
+    monkeypatch.setattr(pathlib.Path, "read_text", denied)
+    h = claims.build_handoff("s1", 'a.py:1 "x = 1"', str(tmp_path))
+    assert h["citations"][0]["verified"] is False
+
+
+def test_summary_and_stored_quote_are_redacted(tmp_path):
+    (tmp_path / "a.py").write_text(f"key = {FAKE_KEY}\n", encoding="utf-8")
+    h = claims.build_handoff("s1", f'Used {FAKE_KEY}. a.py:1 "key = {FAKE_KEY}"', str(tmp_path))
+    assert FAKE_KEY not in json.dumps(h)
+    assert h["citations"][0]["verified"] is True  # checked on the raw quote, stored redacted
+
+
+def test_citations_recognize_more_extensions_and_upper_case(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "main.cpp").write_text("int x = 1;\n", encoding="utf-8")
+    h = claims.build_handoff("s1", 'src/main.cpp:1 "int x = 1;" and Util.PY:1 "nope"', str(tmp_path))
+    assert [(c["file"], c["verified"]) for c in h["citations"]] == [("src/main.cpp", True), ("Util.PY", False)]
+
+
+def test_parse_scout_keeps_an_absolute_path_inside_the_worktree(tmp_path):
+    from flow_engine import method
+    (tmp_path / "a.py").write_text("value = 1\n", encoding="utf-8")
+    out = method.parse_scout({"facts": [{"file": str(tmp_path / "a.py"), "line": 1, "quote": "value = 1", "note": "n"}]}, str(tmp_path))
+    assert len(out["facts"]) == 1 and out["facts"][0]["line"] == 1

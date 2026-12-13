@@ -1717,7 +1717,8 @@ def report(pid):
             ct = cl.get("content") or {}
             if ct.get("status") not in (None, "off"):  # advisory: shown, never a blocker
                 vs = [c["verdict"] for c in ct.get("checks", [])]
-                L += [f"- kiểm tra nội dung trích dẫn (tùy chọn, advisory, không chặn): {ct['status']}" + (f" — supported {vs.count('supported')}, unsupported {vs.count('unsupported')}, unclear {vs.count('unclear')}" if ct["status"] == "ok" else f" ({ct.get('error') or ct.get('reason') or ''})")]
+                nj = len(ct.get("not_judged") or [])
+                L += [f"- kiểm tra nội dung trích dẫn (tùy chọn, advisory, không chặn): {ct['status']}" + (f" — supported {vs.count('supported')}, unsupported {vs.count('unsupported')}, unclear {vs.count('unclear')}, không chấm {nj}" if ct["status"] == "ok" else f" ({ct.get('error') or ct.get('reason') or ''})")]
         else:
             L += [f"- {cl.get('status')}: {cl.get('reason') or cl.get('error') or ''}"]
     L += [""] + method.ship_md(st.get("ship") or {})
