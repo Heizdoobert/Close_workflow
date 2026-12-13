@@ -461,8 +461,8 @@ def _task_workdir(message, tid=""):
                 wd = json.loads(row[0]).get("workdir")
                 if wd:
                     return Path(wd)
-        except (sqlite3.Error, ValueError, OSError):
-            pass  # no row / unreadable payload: fall through to the env/ROOT defaults
+        except (sqlite3.Error, ValueError, OSError) as e:
+            _workdir_fallback(tid, e, "FLOW_WORKDIR" if os.environ.get("FLOW_WORKDIR") else "ROOT")  # no row / unreadable payload: fall through to the env/ROOT defaults
     wd = os.environ.get("FLOW_WORKDIR")
     if wd:
         return Path(wd)
@@ -470,9 +470,17 @@ def _task_workdir(message, tid=""):
         payload = json.loads(message)
         if isinstance(payload, dict) and payload.get("workdir"):
             return Path(payload["workdir"])
-    except (ValueError, TypeError):
-        pass
+    except (ValueError, TypeError) as e:
+        if message.lstrip().startswith("{"):  # a JSON-looking message that does not parse: the fallback is silent otherwise
+            _workdir_fallback(tid, e, "ROOT")
     return Path(ROOT)
+
+
+def _workdir_fallback(tid, e, used):
+    try:
+        log(json.dumps({"ts": now(), "event": "workdir_fallback", "task_id": tid, "reason": type(e).__name__, "used": used}))
+    except OSError:
+        pass  # an unwritable log must not turn the fallback into a crash
 
 
 def _process(path, redis_):

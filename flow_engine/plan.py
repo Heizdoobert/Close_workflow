@@ -245,6 +245,32 @@ def load(pid):
     return d, proposal, state
 
 
+# Plan status transitions the code makes (read from every state write). Shadow check only: a move not listed is logged as an
+# "invariant" line and the write still goes ahead. superseded is also reached from any status (load-time head check, auto-revise).
+_ALLOWED = {
+    "awaiting_approval": {"approved", "rejected", "superseded", "expired"},  # approve, reject, auto-revise, expire
+    "approved": {"running", "awaiting_approval", "failed", "cancelled"},  # run, plan.json edited after approval, runner could not start, cancel, recover give-up
+    "running": {"done", "partial", "failed", "cancelled", "awaiting_approval"},  # run end, cancel, recover give-up, approved patch no longer matches on a resumed run (_await_manual)
+    "failed": {"approved"},  # retry
+    "partial": {"approved"},  # retry
+    "done": {"approved", "failed"},  # reopen; run() on a done plan whose approval hash no longer matches (tamper guard runs before the status check)
+    "superseded": {"approved"},  # reopen
+    "expired": {"approved"},  # reopen
+}
+
+
+def _check_transition(path, st):
+    """Log (never block) a status change from the state already on disk that _ALLOWED does not list."""
+    try:
+        prev = json.loads(Path(path).read_text(encoding="utf-8")).get("status")
+    except (OSError, ValueError):
+        return  # no earlier state (create) or unreadable: nothing to compare
+    to = st.get("status")
+    if not prev or not to or prev == to or to == "superseded" or to in _ALLOWED.get(prev, ()):
+        return
+    engine.log(json.dumps({"ts": engine.now(), "event": "invariant", "kind": "transition", "plan": Path(path).parent.name, "from": prev, "to": to}))
+
+
 def _mirror(pid, **kv):
     try:
         r = engine.redis()
@@ -343,7 +369,7 @@ def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None)
 
     code_chain = agents.chain_from_env(None, parent_model, "code")
     if os.environ.get("FLOW_MAP", "1") == "1" and code_chain[:1] != chain[:1]:  # the hands search the repo, the head plans from their quoted facts
-        res, c, tok = agents.call(code_chain, method.map_prompt(goal), agents.Opts(wd, agents.READ_TOOLS, float(os.environ.get("FLOW_MAP_USD", "0.10")), int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=planning_budget_exhausted), trace)
+        res, c, tok = agents.call(code_chain, method.map_prompt(goal), agents.Opts(wd, agents.READ_TOOLS, float(os.environ.get("FLOW_MAP_USD", "0.10")), int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=planning_budget_exhausted, role="code", tag=pid), trace)
         cost += c
         unknown += res.unknown_cost
         calls.append({"role": "map", "backend": res.backend, **_unknown_row(res.unknown_cost), **tok})
@@ -358,7 +384,7 @@ def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None)
     why = ""
     for _ in range(max(1, int(os.environ.get("FLOW_PLAN_ROUNDS", "4")))):  # repair rounds when the reply is not a valid plan (weaker models need more than one)
         prompt = base + (f"\n\nYour previous reply was rejected ({why}). Reply with ONLY the corrected JSON object." if why else "")
-        res, c, tok = agents.call(chain, prompt, agents.Opts(wd, agents.READ_TOOLS, float(os.environ.get("FLOW_PLAN_USD", "0.30")), int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=planning_budget_exhausted), trace)
+        res, c, tok = agents.call(chain, prompt, agents.Opts(wd, agents.READ_TOOLS, float(os.environ.get("FLOW_PLAN_USD", "0.30")), int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=planning_budget_exhausted, role="general", tag=pid), trace)
         cost += c
         unknown += res.unknown_cost
         calls.append({"role": "planner", "backend": res.backend, **_unknown_row(res.unknown_cost), **tok})
@@ -393,6 +419,7 @@ def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None)
     state["analysis_sha"] = claims.file_sha(d / "analysis.md")  # a later edit of analysis.md is caught by check_analysis
     if task_id:
         state.update(task_id=task_id, revision=previous[1] + 1 if previous else 1, review_hash=_hash(plan))
+    _check_transition(d / "state.json", state)
     _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
     (d / "plan.md").write_text(render_md(pid, plan, state), encoding="utf-8")
     if task_id:
@@ -495,6 +522,7 @@ def _freeze_approval(pid, allow_dirty, candidate, review_hash):
     if dirty:
         state["dirty_approved"] = dirty
     state["steps"] = {s["id"]: state["steps"].get(s["id"], {"status": "pending"}) for s in plan["steps"]}
+    _check_transition(d / "state.json", state)
     _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
     _mirror(pid, status="approved")
     return True
@@ -513,6 +541,7 @@ def retry(pid):
     for k in ("integration", "error", "finished"):
         state.pop(k, None)
     state.update(status="approved", retries=state.get("retries", 0) + 1, resumes=0)
+    _check_transition(d / "state.json", state)
     _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
     _mirror(pid, status="approved")
     spawn(pid)
@@ -523,6 +552,7 @@ def reject(pid):
     if state["status"] != "awaiting_approval":
         raise PlanError(f"plan is {state['status']}; only a plan awaiting approval can be rejected")
     state["status"] = "rejected"
+    _check_transition(d / "state.json", state)
     _atomic(d / "state.json", json.dumps(state, indent=2))
     _mirror(pid, status="rejected")
     auditlog.audit("plan.reject", pid, result="rejected")
@@ -541,6 +571,7 @@ def cancel(pid):
     with lock:
         _kill_orphans(d, state)
         state.update(status="cancelled", cancelled=engine.now(), error="cancelled by user", finished=engine.now())
+        _check_transition(d / "state.json", state)
         _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
     _mirror(pid, status="cancelled")
     auditlog.audit("plan.cancel", pid, result="cancelled")
@@ -584,6 +615,7 @@ def reopen(pid):
     state.update(status="approved", reopened=engine.now(), resumes=0)
     for k in ("finished", "error"):
         state.pop(k, None)
+    _check_transition(d / "state.json", state)
     _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
     if state.get("task_id"):  # the owner chose "open the old plan": it becomes the head again
         with intake.transaction(engine.ROOT) as db:
@@ -639,6 +671,7 @@ def auto_revise_awaiting(seconds=None, max_per_task=2):
                 db.execute("INSERT INTO approval VALUES (?, ?, 'plan_auto_revise', ?, NULL, '', NULL, '', ?)",
                            (engine.user(), f"{time.time_ns()}-rev", tid, engine.now()))
             state.update(status="superseded", error=f"auto-revised after {age:.0f}s of no approval (FLOW_PLAN_AUTO_REVISE_SECS)", finished=engine.now())
+            _check_transition(sf, state)
             _atomic(sf, json.dumps(state, indent=2, ensure_ascii=False))
             _mirror(old, status="superseded")
             auditlog.audit("plan.auto_revise", old, result=f"revised to {new_pid}")
@@ -675,6 +708,7 @@ def expire_stale_awaiting(days=None):
         age = (time.time() - sf.stat().st_mtime) / 86400.0
         if age >= days:
             state.update(status="expired", error=f"awaiting approval for {age:.0f} days (FLOW_PLAN_EXPIRE_DAYS={days:g})", finished=engine.now())
+            _check_transition(d / "state.json", state)
             _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
             _mirror(d.name, status="expired")
             auditlog.audit("plan.expire", d.name, result="expired")
@@ -777,6 +811,7 @@ class Ctx:
         for _ in range(5):
             try:  # steps mutate their dicts while the heartbeat thread serialises: retry the rare race
                 with self.slock:
+                    _check_transition(self.d / "state.json", self.state)
                     _atomic(self.d / "state.json", json.dumps(redact_obj(self.state), indent=2, ensure_ascii=False))
                 return
             except RuntimeError:
@@ -1011,7 +1046,7 @@ def do_step(ctx, step, rescues_used=0):
             error = TOKEN_SPENT
             break
         started = []  # agent process groups this call starts: dropped from state once the call returns
-        o = agents.Opts(str(wt), agents.WRITE_TOOLS, cap, int(os.environ.get("FLOW_TIMEOUT", "600")), budget_exhausted=ctx.budget_exhausted, on_group=lambda g, _started=started: _track_group(ctx, ev, g, _started))
+        o = agents.Opts(str(wt), agents.WRITE_TOOLS, cap, int(os.environ.get("FLOW_TIMEOUT", "600")), budget_exhausted=ctx.budget_exhausted, on_group=lambda g, _started=started: _track_group(ctx, ev, g, _started), role="code", tag=f"{ctx.pid}/{sid}")
         res, cost, tok = agents.call(ctx.code_chain, prompt, o, ev["api"])
         with ctx.slock:
             ev["agent_pgids"] = [g for g in ev.get("agent_pgids", []) if g not in started]
@@ -1121,6 +1156,7 @@ def _await_manual(pid, d, state):
     state.pop("approved_patch", None)
     state.pop("plan_hash", None)
     state.update(status="awaiting_approval")
+    _check_transition(d / "state.json", state)
     _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
     _mirror(pid, status="awaiting_approval")
     return state["status"]
@@ -1142,6 +1178,7 @@ def run(pid):
             with lock:
                 return _await_manual(pid, d, state)
         state.update(status="failed", error="plan.json changed after approval: not running it. Re-plan and approve again", finished=engine.now())
+        _check_transition(d / "state.json", state)
         _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
         lock.close()
         raise PlanError(state["error"])
@@ -1187,6 +1224,7 @@ def run(pid):
         _mirror(pid, status="running")
     except Exception as e:  # nothing ran yet: a plan left as approved would be respawned forever by recover() and the listener
         state.update(status="failed", error=redact(f"runner could not start: {type(e).__name__}: {e}")[:300], finished=engine.now())
+        _check_transition(d / "state.json", state)
         _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
         _mirror(pid, status="failed")
         lock.close()
@@ -1307,7 +1345,7 @@ def scout_pass(ctx):
         return {"status": "not_run", "error": TOKEN_SPENT}
     wt, base = str(ctx.plan_wt), ctx.plan["base"]
     changed = git(wt, "diff", "--name-only", f"{base}..HEAD").stdout.splitlines()
-    res, cost, tok = agents.call(ctx.explorer_chain, method.scout_prompt(ctx.plan["goal"], (ctx.plan.get("analysis") or {}).get("spec", ""), changed), agents.Opts(wt, agents.READ_TOOLS, cap, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted), [])
+    res, cost, tok = agents.call(ctx.explorer_chain, method.scout_prompt(ctx.plan["goal"], (ctx.plan.get("analysis") or {}).get("spec", ""), changed), agents.Opts(wt, agents.READ_TOOLS, cap, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted, role="code", tag=ctx.pid), [])
     ctx.add_cost(cost, tok, role="scout", backend=res.backend, unknown=res.unknown_cost)
     if not res.ok:
         return {"status": "not_run", "error": redact(res.error)[:200]}
@@ -1352,7 +1390,7 @@ def review_pass(ctx):
     diff = method.cap_diff(redact_shapes(git(wt, "diff", f"{base}..HEAD").stdout), int(os.environ.get("FLOW_REVIEW_BYTES", "30000")))
     try:
         data = _json_call(ctx, ctx.chain, method.review_prompt(ctx.plan["goal"], (ctx.plan.get("analysis") or {}).get("spec", ""), changed, diff, _facts(ctx)),
-                          agents.Opts(wt, agents.READ_TOOLS, cap, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted, prompt_only=True, token_cap=ctx.token_cap()), "review")
+                          agents.Opts(wt, agents.READ_TOOLS, cap, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted, prompt_only=True, token_cap=ctx.token_cap(), role="general", tag=ctx.pid), "review")
         return method.parse_review(data, set(changed))
     except PlanError as e:
         return {"status": "not_run", "error": f"review reply unusable: {e}"[:500]}
@@ -1403,7 +1441,7 @@ def run_claims(ctx):
         llm = {"status": "not_run", "error": "plan budget used up"}
     else:
         llm = claims_llm.review(ctx.chain, claims.analysis_text(analysis), _claims_text(ctx), mc["rows"], cap,
-                                lambda chain, p, c: agents.call(chain, p, agents.Opts(wt, agents.READ_TOOLS, c, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted), []), wt=wt)
+                                lambda chain, p, c: agents.call(chain, p, agents.Opts(wt, agents.READ_TOOLS, c, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted, tag=ctx.pid), []), wt=wt)
         ctx.add_cost(llm.get("cost", 0), llm.get("tokens") or {}, unknown=llm.get("cost_unknown", 0))
     return {"status": "ok", "machine": mc, "llm": llm, "blockers": mc["blockers"]}
 
@@ -1445,7 +1483,7 @@ def ship_pass(ctx):
                 return {"status": "not_run", "error": TOKEN_SPENT}
             try:  # the three personas run at once: each gets a third of what is left, so they cannot together overshoot it
                 data = _json_call(ctx, ctx.chain, method.persona_prompt(name, ctx.plan["goal"], spec, changed, diff, facts),
-                                  agents.Opts(wt, agents.READ_TOOLS, cap, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted, prompt_only=True, token_cap=ctx.token_cap(parts=len(method.PERSONAS))), f"ship:{name}")
+                                  agents.Opts(wt, agents.READ_TOOLS, cap, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted, prompt_only=True, token_cap=ctx.token_cap(parts=len(method.PERSONAS)), role="general", tag=ctx.pid), f"ship:{name}")
                 return method.parse_persona(name, data, set(changed))
             except Exception as e:  # one persona failing must not hide the others
                 return {"status": "not_run", "error": f"{type(e).__name__}: {e}"[:500]}
@@ -1467,6 +1505,7 @@ def _kill_orphans(d, st):
     if not pgids:
         return 0
     killed = sum(agents.kill_orphan_group(g) for g in pgids)
+    _check_transition(d / "state.json", st)
     _atomic(d / "state.json", json.dumps(st, indent=2, ensure_ascii=False))
     return killed
 
@@ -1487,15 +1526,24 @@ def _resume_if_dead(d, st, stale):
         n = int(st.get("resumes", 0)) + 1
         if n > int(os.environ.get("FLOW_MAX_RESUMES", "10")):  # a runner that keeps dying is a bug to read, not something to respawn forever
             st.update(status="failed", error=f"runner died {n - 1} times: giving up (flow-task retry {st['id']} to try again)", finished=engine.now())
+            _check_transition(d / "state.json", st)
             _atomic(d / "state.json", json.dumps(st, indent=2, ensure_ascii=False))
             _mirror(st["id"], status="failed")
+            _recover_log(st["id"], "gave_up", last, killed, n)
             return f"gave up on {st['id']} after {n - 1} resumes"
         st["resumes"] = n
+        _check_transition(d / "state.json", st)
         _atomic(d / "state.json", json.dumps(st, indent=2, ensure_ascii=False))
     finally:
         lk.close()
+    _recover_log(st["id"], "resumed", last, killed, n)
     spawn(st["id"])
     return f"resumed {st['id']} ({st['status']}, silent for {round(time.time() - last)}s)" + (f"; killed {killed} orphan agent group(s)" if killed else "")
+
+
+def _recover_log(pid, action, last, killed, resumes):
+    engine.log(json.dumps({"ts": engine.now(), "event": "recover", "plan": pid, "action": action, "silent_s": round(time.time() - last),
+                           "killed": killed, "resumes": resumes}))
 
 
 def diagnose(tid):

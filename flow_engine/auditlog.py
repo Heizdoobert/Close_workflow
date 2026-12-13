@@ -58,5 +58,21 @@ def rate_limit(user: str | None = None, limit: int | None = None, window: int | 
         else:
             r.call("EXPIRE", key, window)  # sliding-ish: the window restarts on every hit (simple, good enough for abuse control)
         return bool(pipe <= limit)
-    except (OSError, RedisError):
+    except (OSError, RedisError) as e:
+        _ratelimit_fail_open(user, e)
         return True  # Redis down: never block work on the limiter itself
+
+
+_warned_fail_open = False
+
+
+def _ratelimit_fail_open(user, e):
+    """One JSON line per process: the limiter is failing open, which an operator should see without a line per request."""
+    global _warned_fail_open
+    if _warned_fail_open:
+        return
+    _warned_fail_open = True
+    try:
+        engine.log(json.dumps({"ts": engine.now(), "event": "ratelimit_fail_open", "user": user, "error": type(e).__name__}))
+    except OSError:
+        pass  # the limiter must still fail open when the log is unwritable too

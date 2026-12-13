@@ -118,7 +118,7 @@ def _log(o, provider, model, usage, cost, started, status):
     """One JSON line for this attempt (apilog.line): no prompt, no key."""
     latency_ms = (time.monotonic() - started) * 1000
     if _log_sink is not None:
-        _log_sink(apilog.line(getattr(o, "role", ""), f"api:{provider}", model, usage, cost, latency_ms, status))
+        _log_sink(apilog.line(getattr(o, "role", ""), f"api:{provider}", model, usage, cost, latency_ms, status, tag=getattr(o, "tag", "")))
 
 
 def run_api(model, prompt, o):

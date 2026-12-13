@@ -743,3 +743,46 @@ def test_retry_after_clean_continues_on_the_kept_result_branch(env, monkeypatch)
             break
         time.sleep(0.2)
     assert st["status"] == "done", st
+
+
+def test_plan_calls_carry_role_and_tag_for_the_api_policy_and_logs(env, monkeypatch):
+    """Opts.role/tag: step calls are role code with tag <plan>/<step>; planner and review are role general with the plan id."""
+    seen = []
+    real = plan.agents.call
+
+    def rec(chain, prompt, o, *a, **k):
+        seen.append((o.role, o.tag))
+        return real(chain, prompt, o, *a, **k)
+    monkeypatch.setattr(plan.agents, "call", rec)
+    env.script([step("s1", files=["a.py"], acc="test -f a.py")], {"s1": {"files": {"a.py": "1\n"}}})
+    pid = plan.create("g")
+    assert plan.approve(pid, wait_for=True) == "done"
+    assert ("general", pid) in seen                    # planner
+    assert ("code", f"{pid}/s1") in seen               # step
+    assert ("general", pid) in seen[1:]                # review or SHIP, after the step
+
+
+def test_forced_done_to_running_write_logs_one_invariant_line(env):
+    """Shadow check: a status move the table does not list is logged once; allowed moves log nothing."""
+    d = env.home / "plans" / "p9"
+    d.mkdir(parents=True)
+    (d / "state.json").write_text(json.dumps({"id": "p9", "status": "done"}))
+    plan._check_transition(d / "state.json", {"status": "running"})
+    log_file = env.home / "logs" / "flow_engine.log"
+    got = [json.loads(x) for x in log_file.read_text(encoding="utf-8").splitlines()]
+    assert len(got) == 1 and got[0]["event"] == "invariant" and got[0]["kind"] == "transition"
+    assert (got[0]["plan"], got[0]["from"], got[0]["to"]) == ("p9", "done", "running")
+    plan._check_transition(d / "state.json", {"status": "approved"})          # reopen: allowed
+    plan._check_transition(d / "state.json", {"status": "superseded"})        # load-time head check: allowed from anywhere
+    assert len(log_file.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_running_to_awaiting_approval_is_an_allowed_move(env):
+    """_await_manual moves a running plan back to awaiting_approval: the shadow table must list it (no invariant line)."""
+    d = env.home / "plans" / "p8"
+    d.mkdir(parents=True)
+    (d / "state.json").write_text(json.dumps({"id": "p8", "status": "running"}))
+    plan._check_transition(d / "state.json", {"status": "awaiting_approval"})
+    log_file = env.home / "logs" / "flow_engine.log"
+    events = [json.loads(x) for x in log_file.read_text(encoding="utf-8").splitlines()] if log_file.exists() else []
+    assert [e for e in events if e.get("event") == "invariant"] == []

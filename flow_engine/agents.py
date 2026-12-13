@@ -84,6 +84,8 @@ class Opts:
     events: object = None  # a list: claude runs with stream-json and appends each tool call as {step, turn, tool, file}. None: the json path, no events
     step: int = 0  # stamped on each recorded tool event
     budget_exhausted: object = None  # callback checks unrecorded usage against current plan balance
+    role: str = ""  # "code" (map, step, scout) or "general" (planner, review, SHIP): the api backend reads it for its role policy
+    tag: str = ""  # plan id, or "<plan>/<step>" on a step call: for logs and call records
 
 
 def claude_bin():

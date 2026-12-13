@@ -143,23 +143,128 @@ Lỗ gate: `tests` coi như qua khi thiếu pytest; kiểm tên file bí mật b
 
 ## 8. Biến môi trường chính
 
-Đủ bảng ở các file `plan.py`, `engine.py`, `agents.py`. Hay dùng:
+Đầy đủ mọi biến `FLOW_*` mà `flow_engine/*.py` đọc (hoặc nhắc trong code). Mặc định lấy từ code (`os.environ.get`, `backend_defaults.json`); "unset" = code không có mặc định. Guard `tests/test_docs.py` báo khi một tên trong code thiếu ở bảng này.
 
-| Biến | Mặc định | Tác dụng |
-|---|---|---|
-| `FLOW_HOME` | thư mục cha package | gốc `plans/`, `logs/`, `incoming_tasks/` |
-| `FLOW_WORKDIR` | cwd / git toplevel | repo đích |
-| `FLOW_EXEC` | tắt | `1` chạy task ngay sau khi lưu |
-| `FLOW_CLAUDE` | `~/.local/bin/claude.real` rồi PATH | binary claude |
-| `FLOW_BACKENDS` | trống | chuỗi backend tường minh |
-| `FLOW_REQUIRE_MODEL` | tắt | `1` từ chối khi không nêu model |
-| `FLOW_RETRIES` | 2 | số lần thử lại step và task |
-| `FLOW_PARALLEL` | 3 | số step song song |
-| `FLOW_ACCEPT_TIMEOUT` | 300s | timeout acceptance |
-| `FLOW_STALE`, `FLOW_MAX_RESUMES` | 120s, 10 | hồi phục plan chết |
-| `FLOW_SHIP`, `FLOW_REVIEW`, `FLOW_SCOUT`, `FLOW_MAP`, `FLOW_CLAIMS` | 1 | bật hoặc tắt từng pass |
-| `FLOW_PLAN_MAX_USD`, `FLOW_STEP_USD` | 3.0, 0.40 | ngân sách |
-| `FLOW_BENCH_BACKENDS`, `FLOW_BENCH_USD`, `FLOW_BENCH_UNSANDBOXED` | `claude:haiku`, 0.50, tắt | bench |
+Cách đọc cột:
+- **kill switch** = yes khi mặc định bật và đặt `0` (hoặc giá trị khác `1`) thì tắt một tính năng. Biến opt-in (mặc định tắt, đặt `1` mới bật) ghi `no`.
+- **review-by** = `none` cho kill switch và cấu hình lõi (đường dẫn, binary, endpoint, credential, chuỗi model, định danh); còn lại `2027-06-30`.
+- **owner** là vai trò, không phải người.
+
+Ghi chú mặc định không an toàn:
+- `FLOW_GATE` mặc định **tắt**: task đơn không chạy gate trừ khi đặt `1`.
+- `FLOW_SANDBOX_REQUIRED` mặc định **tắt**: thiếu sandbox không làm lỗi.
+- `FLOW_PLAN_MAX_TOKENS` = `0` nghĩa là **không giới hạn** token cho một plan.
+- `FLOW_BENCH_UNSANDBOXED=1` bỏ qua yêu cầu sandbox của bench. Không đặt trong môi trường dùng chung.
+- Ba tên `FLOW_PRICE`, `FLOW_SKILL`, `FLOW_LOGIC_BACKENDS` chỉ xuất hiện trong chữ hoặc comment, không được đọc. Được liệt kê để guard khớp đủ.
+- Tên động `FLOW_PRICE_<MODEL>`, `FLOW_ROUTE_<TASK>`, `FLOW_POLICY_API_<ROLE>` không liệt kê từng tên (xem mục 7 và apiprice.py).
+
+| name | code default | kill switch | owner | review-by |
+|---|---|---|---|---|
+| `FLOW_ACCEPT_TIMEOUT` | 300 (s) | no | plan maintainer | 2027-06-30 |
+| `FLOW_AGENT_ENV_KEEP` | unset | no | security owner | 2027-06-30 |
+| `FLOW_AGY` | unset (PATH lookup of `agy`) | no | agent backends maintainer | none |
+| `FLOW_AGY_MODEL` | gemini-4-hydrogen-xhigh | no | agent backends maintainer | 2027-06-30 |
+| `FLOW_API_BASE_URL` | unset (api.anthropic.com, api.openai.com) | no | API maintainer | none |
+| `FLOW_API_CACHE` | unset (off, opt-in) | no | API maintainer | 2027-06-30 |
+| `FLOW_API_CACHE_MIN_CHARS` | 4000 | no | API maintainer | 2027-06-30 |
+| `FLOW_API_MAX_BYTES` | 4000000 | no | API maintainer | 2027-06-30 |
+| `FLOW_API_MAX_TOKENS` | 4096 | no | API maintainer | 2027-06-30 |
+| `FLOW_API_RETRIES` | 3 | no | API maintainer | 2027-06-30 |
+| `FLOW_ASK_USER` | 1 (0, off or false skips the confirmation) | yes | engine maintainer | none |
+| `FLOW_BACKENDS` | unset | no | engine maintainer | none |
+| `FLOW_BACKOFF_BASE` | 2 (s) | no | agent backends maintainer | 2027-06-30 |
+| `FLOW_BACKOFF_CAP` | 30 (s) | no | agent backends maintainer | 2027-06-30 |
+| `FLOW_BACKUP_DIR` | /mnt/second_drive/storage | no | engine maintainer | none |
+| `FLOW_BACKUP_EVERY` | 10 (0 disables snapshots) | yes | engine maintainer | none |
+| `FLOW_BASH_ALLOW` | built-in list (agents.py:40) | no | security owner | 2027-06-30 |
+| `FLOW_BENCH_BACKENDS` | claude:haiku | no | bench maintainer | none |
+| `FLOW_BENCH_UNSANDBOXED` | unset (bench refuses without a sandbox) | no | bench maintainer | 2027-06-30 |
+| `FLOW_BENCH_USD` | 0.50 | no | bench maintainer | 2027-06-30 |
+| `FLOW_BUDGET_CACHE_READ` | unset (cache reads not counted) | no | plan maintainer | 2027-06-30 |
+| `FLOW_CALL_TIMEOUT` | 300 (s) | no | plan maintainer | 2027-06-30 |
+| `FLOW_CLAIMS` | 1 | yes | plan maintainer | none |
+| `FLOW_CLAIMS_USD` | 0.2 | no | plan maintainer | 2027-06-30 |
+| `FLOW_CLAUDE` | unset (claude.real in ~/.local/bin, then PATH) | no | agent backends maintainer | none |
+| `FLOW_CLAUDE_EFFORT` | unset (CLI default) | no | agent backends maintainer | 2027-06-30 |
+| `FLOW_CLAUDE_MODEL` | haiku | no | agent backends maintainer | 2027-06-30 |
+| `FLOW_CLEANUP_RM` | 0 (opt-in: deletes source trees after archiving) | no | engine maintainer | 2027-06-30 |
+| `FLOW_CODE_BACKENDS` | unset | no | engine maintainer | 2027-06-30 |
+| `FLOW_CODE_MODEL` | gemini-4-hydrogen-xhigh | no | engine maintainer | 2027-06-30 |
+| `FLOW_CONFIRM_MODEL` | unset (no confirmation per model call) | no | engine maintainer | 2027-06-30 |
+| `FLOW_CRITIC` | unset (off, opt-in) | no | gate owner | 2027-06-30 |
+| `FLOW_DEFAULT_BACKEND` | claude:haiku | no | engine maintainer | 2027-06-30 |
+| `FLOW_EXEC` | unset (only the listener sets 1) | no | engine maintainer | 2027-06-30 |
+| `FLOW_EXPLORER_BACKENDS` | unset | no | engine maintainer | 2027-06-30 |
+| `FLOW_GATE` | unset (**off** for tasks: unsafe default) | no | gate owner | 2027-06-30 |
+| `FLOW_GATE_SANDBOX` | 1 (0 runs gates without a sandbox) | yes | security owner | none |
+| `FLOW_GATE_TESTS_TIMEOUT` | 1200 (s) | no | gate owner | 2027-06-30 |
+| `FLOW_GENERAL_MODEL` | gemini-3.8-flash-low | no | engine maintainer | 2027-06-30 |
+| `FLOW_HOME` | parent folder of the package | no | engine maintainer | none |
+| `FLOW_INTERVIEW_ROUNDS` | 8 | no | plan maintainer | 2027-06-30 |
+| `FLOW_INTERVIEW_USD` | 0.10 | no | plan maintainer | 2027-06-30 |
+| `FLOW_KIRI_IMAGE` | unset (kiri needs a local image) | no | security owner | none |
+| `FLOW_LEARN` | 1 (anything but 1 disables) | yes | engine maintainer | none |
+| `FLOW_LOGIC_BACKENDS` | unset (only in a comment, not read) | no | engine maintainer | 2027-06-30 |
+| `FLOW_MAP` | 1 | yes | plan maintainer | none |
+| `FLOW_MAP_USD` | 0.10 | no | plan maintainer | 2027-06-30 |
+| `FLOW_MAX_AGENTS` | 4 | no | agent backends maintainer | 2027-06-30 |
+| `FLOW_MAX_RESCUES` | 1 | no | plan maintainer | 2027-06-30 |
+| `FLOW_MAX_RESUMES` | 10 | no | plan maintainer | 2027-06-30 |
+| `FLOW_MAX_STEPS` | 8 | no | plan maintainer | 2027-06-30 |
+| `FLOW_MCP_API_KEY` | unset (MCP off) | no | bridge owner | none |
+| `FLOW_MCP_URL` | unset (MCP off) | no | bridge owner | none |
+| `FLOW_MODEL` | unset (single tasks then use the packaged default, claude:haiku) | no | engine maintainer | none |
+| `FLOW_NOTIFY_EMAIL` | unset (email not sent) | no | engine maintainer | 2027-06-30 |
+| `FLOW_OLLAMA_MODEL` | unset (empty) | no | agent backends maintainer | 2027-06-30 |
+| `FLOW_OLLAMA_NUM_CTX` | 8192 | no | agent backends maintainer | 2027-06-30 |
+| `FLOW_OPENCODE` | unset (PATH lookup of `opencode`) | no | agent backends maintainer | none |
+| `FLOW_PARALLEL` | 3 | no | plan maintainer | 2027-06-30 |
+| `FLOW_PARENT_MODEL` | unset | no | engine maintainer | none |
+| `FLOW_PIN_BACKOFF_CAP` | 60 (s) | no | agent backends maintainer | 2027-06-30 |
+| `FLOW_PIN_RETRIES` | 10 | no | agent backends maintainer | 2027-06-30 |
+| `FLOW_PINNED_PARENT` | gemini-4-hydrogen-xhigh | no | engine maintainer | 2027-06-30 |
+| `FLOW_PLAN_AUTO_REVISE_SECS` | 300 (0 disables auto-revise) | yes | plan maintainer | none |
+| `FLOW_PLAN_EXPIRE_DAYS` | 14 | no | plan maintainer | 2027-06-30 |
+| `FLOW_PLAN_MAX_TOKENS` | 0 (**no cap**: unsafe default) | no | plan maintainer | 2027-06-30 |
+| `FLOW_PLAN_MAX_USD` | 3.0 | no | plan maintainer | 2027-06-30 |
+| `FLOW_PLAN_ROUNDS` | 4 | no | plan maintainer | 2027-06-30 |
+| `FLOW_PLAN_USD` | 0.30 | no | plan maintainer | 2027-06-30 |
+| `FLOW_POLICY` | unset (policy on; off, 0 or false disables) | yes | engine maintainer | none |
+| `FLOW_PRICE` | unset (prose only: named in a cost.py docstring, not read) | no | API maintainer | 2027-06-30 |
+| `FLOW_QUEUE` | sqlite (redis opts back in) | no | engine maintainer | none |
+| `FLOW_RATE_LIMIT` | 0 (unlimited; 0 disables) | yes | engine maintainer | none |
+| `FLOW_RATE_WINDOW` | 60 (s) | no | engine maintainer | 2027-06-30 |
+| `FLOW_RECALL` | 1 (anything but 1 disables) | yes | engine maintainer | none |
+| `FLOW_REQUIRE_MODEL` | unset (opt-in: refuse a caller that names no model) | no | engine maintainer | 2027-06-30 |
+| `FLOW_RETRIES` | 2 | no | engine maintainer | 2027-06-30 |
+| `FLOW_REVIEW` | 1 | yes | plan maintainer | none |
+| `FLOW_REVIEW_BYTES` | 30000 | no | plan maintainer | 2027-06-30 |
+| `FLOW_REVIEW_USD` | 0.15 | no | plan maintainer | 2027-06-30 |
+| `FLOW_ROUTE_PREFIX` | api:openai/ | no | engine maintainer | none |
+| `FLOW_SANDBOX` | auto (bwrap on Linux, kiri on Windows) | no | security owner | none |
+| `FLOW_SANDBOX_REQUIRED` | unset (**off**: unsafe default, a missing sandbox is not an error) | no | security owner | 2027-06-30 |
+| `FLOW_SCOUT` | 1 | yes | plan maintainer | none |
+| `FLOW_SCOUT_USD` | 0.10 | no | plan maintainer | 2027-06-30 |
+| `FLOW_SHIP` | 1 | yes | plan maintainer | none |
+| `FLOW_SHIP_BYTES` | 20000 | no | plan maintainer | 2027-06-30 |
+| `FLOW_SHIP_USD` | 0.08 | no | plan maintainer | 2027-06-30 |
+| `FLOW_SKILL` | unset (repo name in prose, not read) | no | engine maintainer | 2027-06-30 |
+| `FLOW_SLOT_DIR` | <tempdir>/flow-agent-slots | no | agent backends maintainer | none |
+| `FLOW_SMTP_HOST` | unset (email off) | no | engine maintainer | none |
+| `FLOW_SMTP_PASSWORD` | unset | no | engine maintainer | none |
+| `FLOW_SMTP_PORT` | 587 | no | engine maintainer | none |
+| `FLOW_SMTP_SSL` | unset (STARTTLS; 1 = implicit TLS) | no | engine maintainer | 2027-06-30 |
+| `FLOW_SMTP_USER` | unset | no | engine maintainer | none |
+| `FLOW_STALE` | 120 (s) | no | plan maintainer | 2027-06-30 |
+| `FLOW_STEP_USD` | 0.40 | no | plan maintainer | 2027-06-30 |
+| `FLOW_TELEGRAM_API` | https://api.telegram.org | no | engine maintainer | none |
+| `FLOW_TELEGRAM_CHAT_ID` | unset (telegram off) | no | engine maintainer | none |
+| `FLOW_TELEGRAM_TOKEN` | unset (telegram off) | no | engine maintainer | none |
+| `FLOW_TIMEOUT` | 600 (s) | no | agent backends maintainer | 2027-06-30 |
+| `FLOW_TOKEN_CHARS` | 3 (chars per token, estimate only) | no | API maintainer | 2027-06-30 |
+| `FLOW_TOOLS` | Read,Grep,Glob | no | engine maintainer | 2027-06-30 |
+| `FLOW_USER` | unset (flat single-user keys) | no | engine maintainer | none |
+| `FLOW_WORKDIR` | unset (cwd of the caller, then the engine root) | no | engine maintainer | none |
 
 ## 9. Bench: tham chiếu
 
