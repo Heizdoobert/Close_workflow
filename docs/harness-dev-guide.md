@@ -92,6 +92,7 @@ Bẫy: `plan` không có mục tiêu, hoặc `where` kèm nhiều hơn một t�
 | step (code) | WRITE | không | `FLOW_TIMEOUT` 600 | dự phòng mỗi step `FLOW_STEP_USD` 0.40 |
 | review | READ | có | 300s | `FLOW_REVIEW_USD` 0.15 |
 | claims LLM | READ | không | 300s | `FLOW_CLAIMS_USD` 0.2 |
+| claims content (opt-in) | READ | không | 300s | `FLOW_CLAIM_CONTENT_USD` 0.05 |
 | SHIP personas | READ | có | 300s | `FLOW_SHIP_USD` 0.08 mỗi persona |
 | interview | READ | có | 300s | `FLOW_INTERVIEW_USD` 0.10 |
 | task đơn | READ | không | 600s | `FLOW_MAX_USD` 0.50 |
@@ -184,6 +185,8 @@ Ghi chú mặc định không an toàn:
 | `FLOW_CALL_TIMEOUT` | 300 (s) | no | plan maintainer | 2027-06-30 |
 | `FLOW_CLAIMS` | 1 | yes | plan maintainer | none |
 | `FLOW_CLAIMS_USD` | 0.2 | no | plan maintainer | 2027-06-30 |
+| `FLOW_CLAIM_CONTENT` | 0 (opt-in: an LLM judges whether cited lines support each claim; advisory, never blocks) | no | plan maintainer | 2027-06-30 |
+| `FLOW_CLAIM_CONTENT_USD` | 0.05 | no | plan maintainer | 2027-06-30 |
 | `FLOW_CLAUDE` | unset (claude.real in ~/.local/bin, then PATH) | no | agent backends maintainer | none |
 | `FLOW_CLAUDE_EFFORT` | unset (CLI default) | no | agent backends maintainer | 2027-06-30 |
 | `FLOW_CLAUDE_MODEL` | haiku | no | agent backends maintainer | 2027-06-30 |

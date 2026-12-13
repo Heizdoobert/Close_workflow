@@ -1452,7 +1452,10 @@ def run_claims(ctx):
         llm = {"status": "not_run", "error": "plan budget used up"}
     else:
         llm = claims_llm.review(ctx.chain, claims.analysis_text(analysis), _claims_text(ctx), mc["rows"], cap, _claims_call(ctx, wt), wt=wt)
-    return {"status": "ok", "machine": mc, "llm": llm, "blockers": mc["blockers"]}
+    with ctx.slock:
+        ccap = min(float(os.environ.get("FLOW_CLAIM_CONTENT_USD", "0.05")), ctx.free())
+    content = claims_llm.content_review(ctx.chain, _content_claims(analysis), ccap, _claims_call(ctx, wt), wt=wt)  # advisory: off unless FLOW_CLAIM_CONTENT=1
+    return {"status": "ok", "machine": mc, "llm": llm, "content": content, "blockers": mc["blockers"]}
 
 
 def _claims_call(ctx, wt):
@@ -1464,6 +1467,17 @@ def _claims_call(ctx, wt):
         ctx.add_cost(cost, tok, role="claims", backend=getattr(res, "backend", ""), unknown=getattr(res, "unknown_cost", 0))
         return res, cost, tok
     return call
+
+
+def _content_claims(analysis):
+    """The research items as claims for the content check: the finding text, the cited file, and the line when the finding names one in that file."""
+    out = []
+    for item in analysis.get("research") or []:
+        if isinstance(item, dict):
+            file, finding = str(item.get("file", "")), str(item.get("finding", ""))
+            m = claims.CITE.search(finding)
+            out.append({"file": file, "text": f"{file}: {finding}", "line": int(m.group(2)) if m and m.group(1) == file else None})
+    return out
 
 
 def _claims_for_decide(st):
@@ -1700,6 +1714,10 @@ def report(pid):
             L += [f"- chặn: {b}" for b in cl.get("blockers") or []] or ["- chặn: không có"]
             L += [f"- [{f['verdict']}] {f['item']} — {f['evidence']}" for f in llm.get("findings", [])]
             L += [f"- lượt LLM đối chiếu: {llm.get('status', 'không chạy (plan chưa tích hợp)')}" + (f" ({llm['error']})" if llm.get("error") else "")]
+            ct = cl.get("content") or {}
+            if ct.get("status") not in (None, "off"):  # advisory: shown, never a blocker
+                vs = [c["verdict"] for c in ct.get("checks", [])]
+                L += [f"- kiểm tra nội dung trích dẫn (tùy chọn, advisory, không chặn): {ct['status']}" + (f" — supported {vs.count('supported')}, unsupported {vs.count('unsupported')}, unclear {vs.count('unclear')}" if ct["status"] == "ok" else f" ({ct.get('error') or ct.get('reason') or ''})")]
         else:
             L += [f"- {cl.get('status')}: {cl.get('reason') or cl.get('error') or ''}"]
     L += [""] + method.ship_md(st.get("ship") or {})
