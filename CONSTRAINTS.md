@@ -66,7 +66,7 @@ và ghi lý do trong CHANGELOG.
 
 (b) Judgment zones. A model's view is used only with evidence attached:
 - review and persona finding text: a finding is kept only when its file is in the diff (`flow_engine/method.py:178`, `flow_engine/method.py:270`). Its line and text are not verified.
-- root cause and spec: presence is checked and the row says MỘT PHẦN (`flow_engine/method.py:222`). Truth is not checked; `flow_engine/method.py:39` (`problems`) checks only the research citations.
+- root cause and spec: presence is checked and the row says MỘT PHẦN (`flow_engine/method.py:222`). Truth is not checked. `flow_engine/method.py:39` (`problems`) checks only that each part is present and long enough, that a research file exists, and that alternatives and blast_radius have their fields.
 - interview confidence: the agent's own number, `flow_engine/interview.py:148` (`_parse`)
 - scout note: unverified text; only the quote is checked, `flow_engine/method.py:133` (`parse_scout`)
 - planner decomposition: checked for shape and acceptance rules only, `flow_engine/plan.py:142` (`validate`), called from `flow_engine/plan.py:394` (`create`)
