@@ -67,6 +67,18 @@ jobs:
       - name: Ruff (whole repository)
         run: ruff check .
 
+  repro:
+    # Reproducible wheel: two builds of HEAD in fresh dirs must have the same sha256 (scripts/repro_build.sh).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.12" }
+      - run: pip install build setuptools
+      - name: reproducible wheel
+        shell: bash
+        run: bash scripts/repro_build.sh
+
   secrets:
     runs-on: ubuntu-latest
     steps:
