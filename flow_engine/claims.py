@@ -210,9 +210,27 @@ def build_handoff(step: str, text: str, wt: str | pathlib.Path) -> Handoff:
 
 
 def render_handoff(h: Handoff) -> str:
-    """The summary as stored, plus a line for each citation that did not fit in the cut summary. Nothing is dropped."""
-    tail = [f"- {c['file']}:{c['line']}" + (f' "{c["quote"]}"' if c["quote"] else "") + ("" if c["verified"] else " [UNVERIFIED]") for c in h["citations"][h["shown"]:]]
-    return h["summary"] + ("\n" + "\n".join(tail) if tail else "")
+    """The summary as stored, plus a line for each citation that did not fit in the cut summary. Nothing is dropped.
+    Tolerates a record written before `shown` existed (every citation counts as shown) or with no citations, and redacts again
+    at render time: a summary stored by an older build was not redacted."""
+    cites: list[Citation] = [c for c in (h.get("citations") or []) if isinstance(c, dict)]
+    summary = _s(h.get("summary"))
+    if "shown" in h:  # a current record: the summary already carries its tags
+        shown = int(h["shown"])
+        summary = redact(summary)
+    else:  # written before `shown`: the summary is raw, so the tags are paired with the citations in order, as the old renderer did
+        out, last = [], 0
+        matches = list(CITE_REF.finditer(summary))
+        for i, m in enumerate(matches):
+            out.append(redact(summary[last:m.end()]))
+            if i < len(cites) and not cites[i].get("verified"):
+                out.append(" [UNVERIFIED]")
+            last = m.end()
+        out.append(redact(summary[last:]))
+        summary, shown = "".join(out), len(matches)
+    tail = [f"- {redact(c['file'])}:{c['line']}" + (f' "{redact(c["quote"])}"' if c["quote"] else "") + ("" if c["verified"] else " [UNVERIFIED]")
+            for c in cites[shown:]]
+    return summary + ("\n" + "\n".join(tail) if tail else "")
 
 
 def tag_citations(text: str, wt: str | pathlib.Path) -> str:

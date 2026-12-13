@@ -324,3 +324,16 @@ def test_urls_are_not_file_citations(tmp_path):
 def test_more_file_names_are_recognised(tmp_path):
     h = claims.build_handoff("s1", 'main.tf:1 "x = 1" and Dockerfile:2 "FROM x" and app.dart:3 "void"', str(tmp_path))
     assert [c["file"] for c in h["citations"]] == ["main.tf", "Dockerfile", "app.dart"]
+
+
+def test_old_shape_handoff_renders_and_redacts_the_summary():
+    """A handoff written before `shown` existed (stored with an unredacted summary, possibly without citations) must still render, and redacted."""
+    token = "ghp_" + "a" * 36
+    old = {"step": "s1", "summary": f'Done {token}. a.py:1 "x = 1" and b.py:2 "nope"',
+           "citations": [{"file": "a.py", "line": 1, "quote": "x = 1", "verified": True},
+                         {"file": "b.py", "line": 2, "quote": "nope", "verified": False}]}
+    out = claims.render_handoff(old)
+    assert token not in out
+    assert 'a.py:1 "x = 1"' in out and 'b.py:2 "nope" [UNVERIFIED]' in out and out.count("[UNVERIFIED]") == 1
+    bare = claims.render_handoff({"step": "s1", "summary": f"ok {token}"})
+    assert token not in bare and bare.startswith("ok ")
