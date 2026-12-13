@@ -110,7 +110,7 @@ def cap_diff(diff: str, limit: int) -> str:
         if size > limit:
             break
         out.append(line)
-    return "\n".join(out) + f"\n... (diff cut at {limit} bytes: read the rest with Read/Grep)"
+    return "\n".join(out) + f"\n... (diff cut at {limit} bytes: judge only the part shown and say what is unseen)"
 
 
 def scout_prompt(goal: str, spec: str, changed: Iterable[str]) -> str:
@@ -151,12 +151,12 @@ def scout_text(facts: list[dict[str, Any]], limit: int = 6000) -> str:
     if not facts:
         return ""
     return ("Facts gathered by a scout that read the merged result (each quote was checked against the file by the harness; the notes are the scout's own reading, not checked). "
-            "Decide from the diff and these facts. Open a file only when a fact you need is missing or you doubt a note.\n"
+            "Decide from the diff and these facts; say what you could not check.\n"
             + _cut("\n".join(f"- {x['file']}:{x['line']} `{x['quote']}`: {x['note']}" for x in facts), limit) + "\n\n")
 
 
 def review_prompt(goal: str, spec: str, changed: Iterable[str], diff: str, facts: str = "") -> str:
-    return ("You are the review and simplification agent of an automated engineering system. Read-only: do not edit anything. The merged result of a plan is in your current directory.\n"
+    return ("You are the review and simplification agent of an automated engineering system. You have no tools: judge only the goal, spec, diff and facts below, and say what you could not check.\n"
             f"Goal: {goal}\nSpec: {_cut(spec, 600)}\nChanged files: {', '.join(changed)}\nDiff:\n{diff}\n\n{facts}"
             'Reply with ONLY one JSON object: {"review":[{"file":"","line":0,"severity":"high|medium|low","problem":"","fix":""}],"simplify":[{"file":"","what":""}],'
             '"edge_cases":["edge cases you checked"]}\n'
@@ -241,7 +241,7 @@ def coverage(plan: Any, st: Any) -> list[tuple[Any, ...]]:
 PERSONAS = {
     "code-reviewer": "Five-axis review of the change: correctness, readability, architecture, security, performance. Severity: critical (breaks behaviour or data), important (should fix before ship), suggestion.",
     "security-auditor": "Vulnerability and threat-model pass: OWASP Top 10, input validation, secrets handling, auth/authz, injection, unsafe file or process use, dependency CVEs when a manifest changed. Severity: critical, high, medium, low.",
-    "test-engineer": "Coverage analysis of the change: which happy paths, edge cases, error paths and concurrency cases have no test (Read the existing tests). `problem` = the gap, `fix` = the test to add. Severity: critical (core path untested), important, suggestion.",
+    "test-engineer": "Coverage analysis of the change: which happy paths, edge cases, error paths and concurrency cases have no test (you cannot read the existing tests: name the tests you would expect, from the diff and facts). `problem` = the gap, `fix` = the test to add. Severity: critical (core path untested), important, suggestion.",
 }
 SENSITIVE_PATH = re.compile(r"(?i)(auth|login|passw|session|token|secret|credential|payment|billing|checkout|invoice|migrat|schema|\.sql$|database|(^|/)db[/._]|models?[/.]|\.env|config|setting|docker|compose|\.ya?ml$|\.toml$|\.github/)")
 SENSITIVE_TEXT = re.compile(r"(?i)\b(password|passwd|secret|token|credential|login_required|permission|authori[sz]|authenticat|csrf|select\s.+\sfrom|insert\s+into|delete\s+from|\.execute\()")
@@ -258,7 +258,7 @@ def is_small(changed: Sequence[str], lines: int, diff: str) -> bool:
 
 
 def persona_prompt(name: str, goal: str, spec: str, changed: Iterable[str], diff: str, facts: str = "") -> str:
-    return (f"You are the {name} persona of an automated engineering system's ship check. Read-only: do not edit anything, do not call other agents. The merged result is in your current directory.\n"
+    return (f"You are the {name} persona of an automated engineering system's ship check. You have no tools: judge only the goal, spec, diff and facts below, and say what you could not check.\n"
             f"{PERSONAS[name]}\nGoal: {goal}\nSpec: {_cut(spec, 600)}\nChanged files: {', '.join(changed)}\nDiff:\n{diff}\n\n{facts}"
             'Reply with ONLY one JSON object: {"findings":[{"file":"","line":0,"severity":"","problem":"","fix":""}]'
             + (',"rollback_triggers":["observable signals that should make the team roll this change back"]' if name == "code-reviewer" else "")

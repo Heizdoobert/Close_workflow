@@ -80,6 +80,7 @@ class Opts:
     resume: str = ""
     on_group: object = None  # called with the agent's process group id right after it starts (plan.py records it for recover)
     prompt_only: bool = False  # True: the prompt holds everything the call needs, no repo access. claude gets no tools; the api backend has none either
+    read_repo: bool = False  # with prompt_only: claude keeps its read tools anyway (the interview is told to read the repo first)
     token_cap: int = 0  # api only: most tokens this call may spend (estimated input + max_tokens). 0 = no cap. CLI backends cannot be capped mid-call, so one running call can overshoot a plan's token budget
     events: object = None  # a list: claude runs with stream-json and appends each tool call as {step, turn, tool, file}. None: the json path, no events
     step: int = 0  # stamped on each recorded tool event
@@ -280,7 +281,7 @@ def run_claude(model, prompt, o):
         return _fail("claude CLI not found (install it or set FLOW_CLAUDE)", f"claude:{model}", False)
     # ponytail: --setting-sources project + strict MCP + no slash commands cuts a ~125k-token session preamble to ~7k
     # prompt-only: the prompt holds everything the call needs, so the CLI gets no tools ("" = none; checked against claude 2.1.346)
-    tools = "" if o.prompt_only else o.tools
+    tools = "" if o.prompt_only and not o.read_repo else o.tools
     cmd = [exe, "-p", "--model", model, "--output-format", "json", "--no-session-persistence", "--max-budget-usd", f"{o.budget:.2f}",
            "--setting-sources", "project", "--strict-mcp-config", "--disable-slash-commands", "--tools", tools]
     if os.environ.get("FLOW_CLAUDE_EFFORT"):  # low|medium|high|xhigh|max; unset = the CLI default
