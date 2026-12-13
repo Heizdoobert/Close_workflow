@@ -114,8 +114,9 @@ CITE = re.compile(r"(?<![\w/.:-])((?:[\w.-]+/)*[\w.-]+\.(?:py|sh|js|ts|tsx|json|
 # a citation as agents write it: file:line "verbatim quote". The quote is optional; a citation without one is never verified.
 # The path may be absolute and may hold backslashes or ".." so a citation the harness cannot attribute exactly is still matched
 # (and then tagged), never read as a bare name. The closing quote must end the citation: `"x = "1""` is not the quote `x = `.
-CITE_EXT = r"py|sh|bash|zsh|ps1|js|mjs|cjs|ts|tsx|jsx|vue|json|toml|ya?ml|md|txt|csv|tsv|xml|proto|cfg|ini|gradle|html|css|scss|less|sql|go|rs|java|kt|kts|scala|swift|rb|php|cs|cpp|cc|c|h|hpp|lua|pl"
-CITE_REF = re.compile(r"(?<![\w/.:\\-])((?:/)?(?:[\w.\\-]+[/\\])*[\w.\\-]+\.(?i:" + CITE_EXT + r")):(\d+)\b"
+CITE_EXT = r"py|sh|bash|zsh|ps1|js|mjs|cjs|ts|tsx|jsx|vue|svelte|json|toml|ya?ml|md|rst|txt|csv|tsv|xml|proto|cfg|ini|gradle|tf|html|css|scss|less|sql|go|rs|java|kt|kts|scala|swift|dart|rb|php|cs|cpp|cc|c|h|hpp|lua|pl|ex|exs|zig|sol"
+# a drive letter (C:\x, C:/x) and an absolute path are matched too; inside_root then decides, so an absolute Windows path is unverified
+CITE_REF = re.compile(r"(?<![\w/.:\\-])((?:[A-Za-z]:)?/?(?:[\w.\\-]+[/\\])*(?:[\w.\\-]+\.(?i:" + CITE_EXT + r")|(?i:Dockerfile|Makefile))):(\d+)\b"
                       r"""(?:\s+["“`]([^"”`\n]{3,200})["”`](?=[\s.,;:)\]]|$))?""")
 
 
@@ -162,8 +163,9 @@ class Citation(TypedDict):
 
 class Handoff(TypedDict):
     step: str
-    summary: str  # at most HANDOFF_SUMMARY characters
+    summary: str  # redacted, citations tagged in place, at most HANDOFF_SUMMARY characters
     citations: list[Citation]
+    shown: int  # how many citations (in order) fit inside the summary; the rest are listed after it
 
 
 HANDOFF_SUMMARY = 500
@@ -181,37 +183,41 @@ def _scan(text: str, wt: str | pathlib.Path) -> list[tuple[re.Match[str], bool, 
     return out
 
 
+def _render(text: str, wt: str | pathlib.Path) -> tuple[str, list[Citation], list[int]]:
+    """One pass over the RAW text. Citations are matched and verified on the raw text; the rendered text is built from the same spans:
+    the text between citations is redacted, each citation is redacted and tagged in place. Returns (rendered, citations, rendered end of each)."""
+    out: list[str] = []
+    last, length = 0, 0
+    ends: list[int] = []
+    cites: list[Citation] = []
+    for m, ok, line, quote in _scan(text, wt):
+        before, cite = redact(text[last:m.start()]), redact(m.group(0)) + ("" if ok else " [UNVERIFIED]")
+        out += [before, cite]
+        length += len(before) + len(cite)
+        ends.append(length)
+        cites.append({"file": redact(m.group(1)), "line": line, "quote": redact(quote), "verified": ok})
+        last = m.end()
+    tail = redact(text[last:])
+    return "".join(out) + tail, cites, ends
+
+
 def build_handoff(step: str, text: str, wt: str | pathlib.Path) -> Handoff:
-    """What a finished step hands to the steps that depend on it: its summary and every citation, each checked against the step's worktree."""
-    text = _s(text)
-    cites: list[Citation] = [{"file": m.group(1), "line": line, "quote": redact(quote), "verified": ok} for m, ok, line, quote in _scan(text, wt)]
-    return {"step": _s(step), "summary": redact(text.strip())[:HANDOFF_SUMMARY], "citations": cites}
+    """What a finished step hands to the steps that depend on it: the redacted summary with each unverified citation tagged in place
+    (cut to HANDOFF_SUMMARY characters), and every citation with its verdict. shown counts the citations that fit in the cut summary."""
+    rendered, cites, ends = _render(_s(text).strip(), wt)
+    return {"step": _s(step), "summary": rendered[:HANDOFF_SUMMARY], "citations": cites,
+            "shown": sum(1 for e in ends if e <= HANDOFF_SUMMARY)}
 
 
 def render_handoff(h: Handoff) -> str:
-    """The summary with ` [UNVERIFIED]` after each citation the harness could not find; citations past the summary cut follow as lines. Nothing is dropped."""
-    summary = h["summary"]
-    found = list(CITE_REF.finditer(summary))
-    tags = [c["verified"] for c in h["citations"]]
-    out, last = [], 0
-    for i, m in enumerate(found):
-        out.append(summary[last:m.end()])
-        if i < len(tags) and not tags[i]:
-            out.append(" [UNVERIFIED]")
-        last = m.end()
-    out.append(summary[last:])
-    tail = [f"- {c['file']}:{c['line']}" + (f' "{c["quote"]}"' if c["quote"] else "") + ("" if c["verified"] else " [UNVERIFIED]") for c in h["citations"][len(found):]]
-    return "".join(out) + ("\n" + "\n".join(tail) if tail else "")
+    """The summary as stored, plus a line for each citation that did not fit in the cut summary. Nothing is dropped."""
+    tail = [f"- {c['file']}:{c['line']}" + (f' "{c["quote"]}"' if c["quote"] else "") + ("" if c["verified"] else " [UNVERIFIED]") for c in h["citations"][h["shown"]:]]
+    return h["summary"] + ("\n" + "\n".join(tail) if tail else "")
 
 
 def tag_citations(text: str, wt: str | pathlib.Path) -> str:
-    """Free text (a reflection) with ` [UNVERIFIED]` after each citation that is not a verbatim line of the file in wt."""
-    text = _s(text)
-    out, last = [], 0
-    for m, ok, _line, _quote in _scan(text, wt):
-        out.append(text[last:m.end()] + ("" if ok else " [UNVERIFIED]"))
-        last = m.end()
-    return "".join(out) + text[last:]
+    """Free text (a reflection), redacted, with ` [UNVERIFIED]` after each citation that is not a verbatim line of the file in wt."""
+    return _render(_s(text), wt)[0]
 
 
 def check_research(analysis: Any, wt: str | pathlib.Path) -> list[str]:

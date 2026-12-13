@@ -292,3 +292,35 @@ def test_parse_scout_keeps_an_absolute_path_inside_the_worktree(tmp_path):
     (tmp_path / "a.py").write_text("value = 1\n", encoding="utf-8")
     out = method.parse_scout({"facts": [{"file": str(tmp_path / "a.py"), "line": 1, "quote": "value = 1", "note": "n"}]}, str(tmp_path))
     assert len(out["facts"]) == 1 and out["facts"][0]["line"] == 1
+
+
+def test_redaction_keeps_every_citation_and_tags_it_inline(tmp_path):
+    """A secret-shaped file name must not hide the citation after it: matching runs on the raw text, the rendered text is built from the same spans."""
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    text = f'Done {FAKE_KEY}.py:1 "x = 1" and b.py:2 "nope"'
+    h = claims.build_handoff("s1", text, str(tmp_path))
+    assert len(h["citations"]) == 2 and [c["verified"] for c in h["citations"]] == [False, False]
+    out = claims.render_handoff(h)
+    assert FAKE_KEY not in out and FAKE_KEY not in json.dumps(h)
+    assert '[REDACTED].py:1 "x = 1" [UNVERIFIED]' in out
+    assert 'b.py:2 "nope" [UNVERIFIED]' in out
+    assert out == claims.tag_citations(text, str(tmp_path))
+
+
+def test_drive_prefixed_citations_are_recognised_and_unverified(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    text = 'C:\\wt\\a.py:1 "x = 1" and C:/wt/a.py:1 "x = 1"'
+    h = claims.build_handoff("s1", text, str(tmp_path))
+    assert [c["file"] for c in h["citations"]] == ["C:\\wt\\a.py", "C:/wt/a.py"]
+    assert not any(c["verified"] for c in h["citations"])
+    assert claims.render_handoff(h).count("[UNVERIFIED]") == 2
+
+
+def test_urls_are_not_file_citations(tmp_path):
+    h = claims.build_handoff("s1", 'see http://h/a.py:1 "x = 1"', str(tmp_path))
+    assert h["citations"] == []
+
+
+def test_more_file_names_are_recognised(tmp_path):
+    h = claims.build_handoff("s1", 'main.tf:1 "x = 1" and Dockerfile:2 "FROM x" and app.dart:3 "void"', str(tmp_path))
+    assert [c["file"] for c in h["citations"]] == ["main.tf", "Dockerfile", "app.dart"]
