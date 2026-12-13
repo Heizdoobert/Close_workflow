@@ -1082,6 +1082,8 @@ def do_step(ctx, step, rescues_used=0):
     if streak >= 2:
         prompt += f"\n\n{SAME_TWICE}"
     for n in range(1, int(os.environ.get("FLOW_RETRIES", "2")) + 2):
+        ev.pop("reflection", None)  # before any break below: an earlier attempt's line is never the last one's
+        summary = ""  # likewise the reply: an agent error must not report the reply of an earlier attempt
         cap = ctx.cap(sid)  # this step's reservation, minus what it has already paid
         if cap <= 0:
             error = f"plan budget ${ctx.budget} exhausted"
@@ -1104,7 +1106,6 @@ def do_step(ctx, step, rescues_used=0):
             break
         summary = redact(res.text.strip())
         reflection = _reflection(res.text)
-        ev.pop("reflection", None)  # the newest attempt's reflection only: an earlier one is in the journal
         if reflection:
             ev["reflection"] = reflection
         acc = accept(step, str(wt))  # first: a test that writes a key-shaped file must be seen by the secrets gate that runs after it
