@@ -313,6 +313,8 @@ def limits_argv(raw):
     keys, empty entries and values that are not positive integers raise ValueError: nothing here reaches a shell."""
     flags, seen = [], set()
     for item in raw.split(","):
+        if any(ch.isspace() for ch in item):  # no whitespace anywhere: a stray space or newline would change the value
+            raise ValueError(f"FLOW_SANDBOX_LIMITS: whitespace in entry {item!r} (write e.g. cpu=60,as=2g with no spaces)")
         key, sep, val = item.partition("=")
         if not sep or key not in _LIMIT_KEYS or key in seen:
             raise ValueError(f"FLOW_SANDBOX_LIMITS: bad entry {item.strip()!r} (keys: {', '.join(_LIMIT_KEYS)}, each once)")

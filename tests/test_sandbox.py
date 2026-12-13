@@ -530,3 +530,9 @@ def test_limits_set_but_blank_raises_and_unset_stays_off(raw, tmp_path, monkeypa
         sandbox.wrap(["x"], str(wt))
     monkeypatch.delenv("FLOW_SANDBOX_LIMITS")
     assert sandbox.wrap(["x"], str(wt))[0] == "bwrap"
+
+
+@pytest.mark.parametrize("raw", ["cpu= 60", "cpu =60", "cpu=60\n", " cpu=60", "cpu=6 0", "cpu=60, as=2g", "as=2g\tcpu=60", "cpu=60 "])
+def test_limits_reject_whitespace_inside_keys_and_values(raw):
+    with pytest.raises(ValueError, match="FLOW_SANDBOX_LIMITS"):
+        sandbox.limits_argv(raw)
