@@ -1484,7 +1484,7 @@ def ship_pass(ctx):
             try:  # the three personas run at once: each gets a third of what is left, so they cannot together overshoot it
                 data = _json_call(ctx, ctx.chain, method.persona_prompt(name, ctx.plan["goal"], spec, changed, diff, facts),
                                   agents.Opts(wt, agents.READ_TOOLS, cap, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted, prompt_only=True, token_cap=ctx.token_cap(parts=len(method.PERSONAS)), role="general", tag=ctx.pid), f"ship:{name}")
-                return method.parse_persona(name, data, set(changed))
+                return method.parse_persona(name, data, set(changed), wt=wt)
             except Exception as e:  # one persona failing must not hide the others
                 return {"status": "not_run", "error": f"{type(e).__name__}: {e}"[:500]}
         with ThreadPoolExecutor(len(method.PERSONAS)) as pool:

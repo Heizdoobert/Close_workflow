@@ -267,17 +267,30 @@ def persona_prompt(name: str, goal: str, spec: str, changed: Iterable[str], diff
             + '}. Report only what you can point to in the diff or in files it touches; an empty list when clean.')
 
 
-def parse_persona(name: str, obj: Any, changed: Iterable[str]) -> dict[str, Any]:
+def _persona_line(root: Path | None, file: str, raw: Any) -> str | None:
+    """A persona line is kept only as an int in 1..len(file) of the file in the worktree; anything else is None (the finding is kept). No worktree = no check."""
+    s = _s(raw, 10)
+    if root is None:
+        return s
+    path = (root / file).resolve()
+    if not (s.isascii() and s.isdigit()) or not path.is_relative_to(root) or not path.is_file():
+        return None
+    return s if 1 <= int(s) <= len(path.read_text(errors="ignore").splitlines()) else None
+
+
+def parse_persona(name: str, obj: Any, changed: Iterable[str], wt: str | None = None) -> dict[str, Any]:
     """Findings about files in the diff only (counted as dropped otherwise). An answer that is not the findings schema is not_run, never a silent GO;
-    an unknown severity counts as critical (fail closed); the 12 kept are the most severe."""
+    an unknown severity counts as critical (fail closed); the 12 kept are the most severe. wt = the worktree the line is checked against (see _persona_line)."""
     items = obj.get("findings") if isinstance(obj, dict) else None
     if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
         return {"status": "not_run", "error": "the answer is not the findings schema"}
     mine = [i for i in items if _s(i.get("file"), 300).removeprefix("./") in changed]
     out = []
+    root = Path(wt).resolve() if wt else None
     for i in mine:
         sev = _s(i.get("severity"), 20).lower()
-        out.append({"file": _s(i.get("file"), 300).removeprefix("./"), "line": _s(i.get("line"), 10), "severity": sev if sev in SEV else "critical", "problem": _s(i.get("problem"), 250), "fix": _s(i.get("fix"), 250)})
+        f = _s(i.get("file"), 300).removeprefix("./")
+        out.append({"file": f, "line": _persona_line(root, f, i.get("line")), "severity": sev if sev in SEV else "critical", "problem": _s(i.get("problem"), 250), "fix": _s(i.get("fix"), 250)})
     out.sort(key=lambda f: SEV.index(f["severity"]))
     trig = [_s(x, 150) for x in _as_list(obj.get("rollback_triggers")) if isinstance(x, str)][:5] if name == "code-reviewer" else []
     return {"status": "ok", "findings": out[:12], "dropped": len(items) - len(mine), "rollback_triggers": trig}

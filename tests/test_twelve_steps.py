@@ -274,3 +274,37 @@ def test_review_finding_written_with_a_leading_dot_slash_is_kept_like_a_persona_
     r = method.parse_review(obj, ["x.py"])
     assert r["dropped"] == 0
     assert [x["file"] for x in r["review"]] == ["x.py"] and r["simplify"] == [{"file": "x.py", "what": "drop y"}]
+
+
+def _persona_wt(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\ny = 2\nz = 3\n")
+    return str(tmp_path)
+
+
+def _persona_finding(line, severity="critical"):
+    return {"findings": [{"file": "a.py", "line": line, "severity": severity, "problem": "p", "fix": "f"}]}
+
+
+def test_a_persona_line_past_the_end_of_the_file_becomes_none_and_the_finding_is_kept(tmp_path):
+    out = method.parse_persona("code-reviewer", _persona_finding(99999), ["a.py"], wt=_persona_wt(tmp_path))
+    assert out["status"] == "ok" and len(out["findings"]) == 1 and out["findings"][0]["line"] is None
+
+
+def test_a_persona_line_inside_the_file_is_kept(tmp_path):
+    out = method.parse_persona("code-reviewer", _persona_finding(2), ["a.py"], wt=_persona_wt(tmp_path))
+    assert out["findings"][0]["line"] == "2"
+
+
+@pytest.mark.parametrize("bad", ["x", "0", "-1", "2.5", "²"])
+def test_a_persona_line_that_is_not_an_int_in_range_becomes_none(tmp_path, bad):
+    out = method.parse_persona("code-reviewer", _persona_finding(bad), ["a.py"], wt=_persona_wt(tmp_path))
+    assert out["findings"][0]["line"] is None
+
+
+def test_a_critical_persona_finding_with_a_bogus_line_still_blocks_the_ship(tmp_path):
+    st = {"steps": {"s1": {"status": "done"}}, "integration": {"ok": True},
+          "security": {"status": "ok", "hard": [], "soft": [], "n_hard": 0, "n_soft": 0},
+          "verify": {"status": "ok", "hard": [], "soft": [], "n_hard": 0, "n_soft": 0}}
+    persona = method.parse_persona("code-reviewer", _persona_finding(99999), ["a.py"], wt=_persona_wt(tmp_path))
+    d = method.decide({}, st, {"code-reviewer": persona}, ["a.py"], False, None)
+    assert d["decision"] == "NO-GO" and any("[critical]" in b for b in d["blockers"])
