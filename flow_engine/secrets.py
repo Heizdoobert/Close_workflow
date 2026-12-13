@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import fnmatch
-import itertools
 import os
 import re
 from collections.abc import Mapping
@@ -52,7 +51,7 @@ def _drop_view(text: str, boundaries: bool) -> tuple[str, list[int]]:
     mask = bytearray(b"\x01") * n
     for a, b in runs:
         mask[a:b] = bytes(b - a)
-    where = list(itertools.compress(range(n), mask))
+    where = [i for i, bit in enumerate(mask) if bit]
     marks: list[int] = []  # kept positions before which a space goes
     removed = 0
     for a, b in runs:
