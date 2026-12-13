@@ -116,7 +116,9 @@ CITE = re.compile(r"(?<![\w/.:-])((?:[\w.-]+/)*[\w.-]+\.(?:py|sh|js|ts|tsx|json|
 # (and then tagged), never read as a bare name. The closing quote must end the citation: `"x = "1""` is not the quote `x = `.
 CITE_EXT = r"py|sh|bash|zsh|ps1|js|mjs|cjs|ts|tsx|jsx|vue|svelte|json|toml|ya?ml|md|rst|txt|csv|tsv|xml|proto|cfg|ini|gradle|tf|html|css|scss|less|sql|go|rs|java|kt|kts|scala|swift|dart|rb|php|cs|cpp|cc|c|h|hpp|lua|pl|ex|exs|zig|sol"
 # a drive letter (C:\x, C:/x) and an absolute path are matched too; inside_root then decides, so an absolute Windows path is unverified
-CITE_REF = re.compile(r"(?<![\w/.:\\-])((?:[A-Za-z]:)?/?(?:[\w.\\-]+[/\\])*(?:[\w.\\-]+\.(?i:" + CITE_EXT + r")|(?i:Dockerfile|Makefile))):(\d+)\b"
+# A NUL byte is part of the path class, so `a\x00.py:1` is one citation (inside_root rejects it, so it is unverified and tagged), and a NUL
+# after the extension (`a.py\x00:1`) is taken too. A NUL inside the quote makes verified_line return None. Nothing strips NUL before the scan.
+CITE_REF = re.compile(r"(?<![\w/.:\\-])((?:[A-Za-z]:)?/?(?:[\w.\\\x00-]+[/\\])*(?:[\w.\\\x00-]+\.(?i:" + CITE_EXT + r")|(?i:Dockerfile|Makefile))\x00?):(\d+)\b"
                       r"""(?:\s+["“`]([^"”`\n]{3,200})["”`](?=[\s.,;:)\]]|$))?""")
 
 
@@ -135,7 +137,7 @@ def verified_line(root: str | pathlib.Path, file: Any, quote: Any, want: int = 0
     """The line of file (under root) where quote appears verbatim, the hit nearest to want; None when the file is not a real file inside root,
     cannot be read, or the quote is not in it. cache maps a real path to its lines, so one file is read once per caller."""
     quote = _s(quote)
-    if len(quote) < 3:
+    if len(quote) < 3 or "\x00" in quote:
         return None
     path = inside_root(root, _relative(root, _s(file)))
     if path is None:
@@ -198,9 +200,9 @@ def _inline(raw: str, verdict: Callable[[int], bool], cut: int | None) -> tuple[
     matches = list(CITE_REF.finditer(raw))
     parts, last = [], 0
     for i, m in enumerate(matches):
-        parts += [raw[last:m.start()], f"{SENTINEL}{i}{SENTINEL}"]
+        parts += [_nonul(raw[last:m.start()]), f"{SENTINEL}{i}{SENTINEL}"]
         last = m.end()
-    parts.append(raw[last:])
+    parts.append(_nonul(raw[last:]))
     masked = redact("".join(parts))
     out: list[str] = []
     shown: list[int] = []
@@ -215,7 +217,7 @@ def _inline(raw: str, verdict: Callable[[int], bool], cut: int | None) -> tuple[
         if stop or idx is None or idx != len(shown) or idx >= len(matches):
             stop = True
             continue
-        piece = redact(matches[idx].group(0)) + ("" if verdict(idx) else " [UNVERIFIED]")
+        piece = redact(_nonul(matches[idx].group(0))) + ("" if verdict(idx) else " [UNVERIFIED]")
         if cut is not None and size + len(piece) > cut:
             stop = True
             continue
@@ -239,9 +241,9 @@ def _line_no(value: Any) -> int | None:
 
 def _cite_line(c: Citation) -> str:
     """One citation as a line, for the list of citations that are not inline. File and quote are redacted; the tag is kept whole."""
-    quote = f' "{redact(c["quote"])}"' if c["quote"] else ""
+    quote = f' "{_show(c["quote"])}"' if c["quote"] else ""
     tag = "" if c["verified"] else " [UNVERIFIED]"
-    body = f"- {redact(c['file'])}:{c['line']}{quote}"
+    body = f"- {_show(c['file'])}:{c['line']}{quote}"
     return body[: HANDOFF_LINE - len(tag)] + tag if len(body) + len(tag) > HANDOFF_LINE else body + tag
 
 
@@ -284,12 +286,23 @@ def _tail(cites: list[Citation], more: int, more_unverified: int, room: int) -> 
         n -= 1
 
 
+def _nonul(value: str) -> str:
+    """Text without NUL bytes, stripped before redaction so a secret split by a NUL is still one secret."""
+    return value.replace("\x00", "")
+
+
+def _show(value: Any) -> str:
+    """Display text: NUL removed, then redacted. Used only where text is shown; verdicts are made on the raw text."""
+    return redact(_nonul(_s(value)))
+
+
 def _clean_text(value: Any) -> str:
-    return _s(value).replace(SENTINEL, "").replace("\x00", "")
+    """Agent text with the sentinel byte removed (a sentinel in agent text would read as a citation marker). NUL is kept: the scan sees it."""
+    return _s(value).replace(SENTINEL, "")
 
 
 def _build(step: str, text: str, wt: str | pathlib.Path, cut: int | None) -> Handoff:
-    raw = _clean_text(text).strip()  # a sentinel byte in agent text would be read as a citation marker; a NUL is not text
+    raw = _clean_text(text).strip()
     scan = _scan(raw, wt)
     summary, shown = _inline(raw, lambda i: scan[i][1], cut)
     keep = len(shown) + HANDOFF_LISTED
@@ -313,7 +326,7 @@ def render_handoff(h: Handoff) -> str:
     cites: list[Citation] = [c for c in (h.get("citations") or []) if isinstance(c, dict)]
     summary_budget = HANDOFF_TOTAL - COUNT_LINE_RESERVE  # the count line always fits after the summary
     if "shown" in h:  # a current record: the summary already carries its tags and redaction
-        summary = redact(_clean_text(h.get("summary")))
+        summary = _show(h.get("summary"))
         shown = _line_no(h["shown"]) or 0
         if len(summary) > summary_budget:  # cut on a citation boundary; a citation cut off is listed, not inline
             summary = _cut_summary(summary, summary_budget)
@@ -321,7 +334,7 @@ def render_handoff(h: Handoff) -> str:
         not_inline = cites[shown:]
         more, more_unverified = _line_no(h.get("more", 0)) or 0, _line_no(h.get("more_unverified", 0)) or 0
     else:
-        raw = _clean_text(h.get("summary"))
+        raw = _clean_text(h.get("summary"))  # old records were stored NUL-free
         verified = {(c["file"], _line_no(c["line"]), c["quote"]) for c in cites if c.get("verified")}
         summary, shown = _inline(raw, lambda i: _legacy_key(raw, i) in verified, summary_budget)
         done = {_legacy_key(raw, i) for i in shown}

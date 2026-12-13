@@ -411,13 +411,15 @@ def test_hostile_file_names_are_unverified_not_errors(tmp_path, name):
     assert "[UNVERIFIED]" in claims.render_handoff(h)
 
 
-def test_a_nul_byte_in_a_name_is_no_error_and_never_verified(tmp_path):
-    (tmp_path / "ok.py").write_text("x = 1\n", encoding="utf-8")
-    assert claims.inside_root(tmp_path, "a\x00.py") is None
-    h = claims.build_handoff("s1", 'a\x00.py:1 "x = 1" and ok.py:1 "x = 1"', str(tmp_path))
-    # the NUL is removed from the text first, so the citation names a.py: no such file in the worktree, so it is unverified, never verified
-    assert [(c["file"], c["verified"]) for c in h["citations"]] == [("a.py", False), ("ok.py", True)]
-    assert "\x00" not in claims.render_handoff(h) and "[UNVERIFIED]" in claims.render_handoff(h)
+def test_a_nul_byte_anywhere_in_a_cite_is_never_verified(tmp_path):
+    """a.py exists with `x = 1`. Each form below is a citation the agent did not write literally, so none may verify."""
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    for text in ['a\x00.py:1 "x = 1"', 'a.py\x00:1 "x = 1"', 'a.py:1 "x\x00 = 1"', 'a.py:1 "x = 1\x00"']:
+        h = claims.build_handoff("s1", text, str(tmp_path))
+        assert h["citations"], repr(text)
+        assert not any(c["verified"] for c in h["citations"]), repr(text)
+        out = claims.render_handoff(h)
+        assert "[UNVERIFIED]" in out and "\x00" not in out, repr(text)
 
 
 def test_persona_line_and_planner_line_survive_hostile_names(tmp_path):
