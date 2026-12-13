@@ -242,6 +242,8 @@ Ghi chú mặc định không an toàn:
 | `FLOW_REVIEW_USD` | 0.15 | no | plan maintainer | 2027-06-30 |
 | `FLOW_ROUTE_PREFIX` | api:openai/ | no | engine maintainer | none |
 | `FLOW_SANDBOX` | auto (bwrap on Linux, kiri on Windows) | no | security owner | none |
+| `FLOW_SANDBOX_LIMITS` | unset (off; e.g. `cpu=60,as=2g,nproc=256,fsize=100m`, validated, prlimit prefix) | no | security owner | 2027-06-30 |
+| `FLOW_SANDBOX_NONET` | 0 (1 adds `--unshare-net` for the test and acceptance policy only) | no | security owner | 2027-06-30 |
 | `FLOW_SANDBOX_REQUIRED` | unset (**off**: unsafe default, a missing sandbox is not an error) | no | security owner | 2027-06-30 |
 | `FLOW_SCOUT` | 1 | yes | plan maintainer | none |
 | `FLOW_SCOUT_USD` | 0.10 | no | plan maintainer | 2027-06-30 |
