@@ -23,7 +23,7 @@ from typing import Any
 from flow_engine.claims import inside_root, verified_line
 
 TEXT_MIN = 20
-SHAPE = ('"analysis":{"research":[{"file":"path that exists in the repo","finding":"what you learned there"}],"root_cause":"why the problem or need exists",'
+SHAPE = ('"analysis":{"research":[{"file":"path of a tracked file in the repo (not under .git)","finding":"what you learned there"}],"root_cause":"why the problem or need exists",'
          '"approach":"how it can be done","alternatives":[{"option":"another way","rejected_because":"why not"}],"fix":"the chosen solution and why it is the best",'
          '"blast_radius":{"affected":["paths or modules that call or depend on what changes"],"risks":"what could break and how the plan avoids it"},'
          '"spec":"detailed technical spec: behaviour, interfaces, edge cases"}')
@@ -38,13 +38,22 @@ def _s(x: Any, n: int = CUT) -> str:
     return str(x or "").strip()[:n]
 
 
+def _tracked(r: dict[str, Any], has_file: Callable[[str], bool]) -> bool:
+    """A research entry cites a tracked file of the repo: not under .git (the worktree's .git is a file, and git keeps no .git path in a tree) and has_file says it exists at the base commit."""
+    f = re.sub(r"^\./", "", _s(r.get("file")))
+    return bool(f) and ".git" not in re.split(r"[/\\]", f) and has_file(f)
+
+
 def problems(a: Any, has_file: Callable[[str], bool]) -> list[str]:
     """What is missing or weak in an analysis block (empty list = fine). has_file(path) says whether a cited file exists at the base commit."""
     if not isinstance(a, dict):
         return ["analysis block missing (research, root_cause, approach, alternatives, fix, blast_radius, spec)"]
     out = [f"analysis.{k} missing or shorter than {TEXT_MIN} chars" for k in SIMPLE if len(_s(a.get(k))) < TEXT_MIN]
     rs = [r for r in (a.get("research") or []) if isinstance(r, dict)]
-    if not any(len(_s(r.get("finding"))) >= 10 and has_file(re.sub(r"^\./", "", _s(r.get("file")))) for r in rs):
+    bad = [_s(r.get("file"), 80) for r in rs if not _tracked(r, has_file)]  # every entry counts: one bad path is a re-ask, not a silent pass
+    if bad:
+        out.append("analysis.research must cite tracked files of the repo (not under .git): " + ", ".join(bad[:3]))
+    if not any(len(_s(r.get("finding"))) >= 10 and _tracked(r, has_file) for r in rs):
         out.append("analysis.research needs at least one {file, finding} where the file exists in the repo: " + (f"not found: {[_s(r.get('file'), 80) for r in rs][:3]}" if rs else "none given"))
     if not any(isinstance(x, dict) and _s(x.get("option")) and _s(x.get("rejected_because")) for x in (a.get("alternatives") or [])):
         out.append("analysis.alternatives needs at least one {option, rejected_because}")
