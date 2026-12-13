@@ -636,3 +636,38 @@ def test_scout_with_a_file_name_that_is_not_a_string_is_dropped(tmp_path):
     (tmp_path / "a.py").write_text("x = 1\n")
     out = method.parse_scout({"facts": [{"file": 7, "line": 1, "quote": "x = 1", "note": ""}]}, str(tmp_path))
     assert out["facts"] == [] and out["dropped"] == 1
+
+
+# --- mutation follow-ups: scout file reading, line hints, field names and caps -----------------
+
+def test_scout_reads_a_file_with_a_stray_non_utf8_byte(tmp_path):
+    (tmp_path / "a.py").write_bytes(b"x = 1\n\xff\nthe quote here\n")
+    out = method.parse_scout({"facts": [{"file": "a.py", "quote": "the quote here"}]}, str(tmp_path))
+    assert [(f["file"], f["line"]) for f in out["facts"]] == [("a.py", 3)]
+
+
+def test_a_line_hint_of_eighteen_digits_is_used_and_nineteen_is_ignored(tmp_path):
+    (tmp_path / "a.py").write_text("qqq\nqqq\n")
+    near = method.parse_scout({"facts": [{"file": "a.py", "quote": "qqq", "line": "9" * 18}]}, str(tmp_path))
+    ignored = method.parse_scout({"facts": [{"file": "a.py", "quote": "qqq", "line": "9" * 19}]}, str(tmp_path))
+    assert near["facts"][0]["line"] == 2  # the hint points past the first hit, so the nearer (later) one wins
+    assert ignored["facts"][0]["line"] == 1  # too long to trust: the first hit
+
+
+def test_review_not_run_answer_carries_an_error_text():
+    r = method.parse_review({"review": "nope"}, ["a.py"])
+    assert r["status"] == "not_run" and r["error"]
+
+
+def test_review_item_keeps_every_field_under_its_own_name():
+    obj = {"review": [{"file": "a.py", "line": 7, "severity": "Medium", "problem": "p1", "fix": "f1"}],
+           "simplify": [{"file": "a.py", "what": "drop x"}]}
+    r = method.parse_review(obj, ["a.py"])
+    assert r["review"] == [{"file": "a.py", "line": "7", "severity": "medium", "problem": "p1", "fix": "f1"}]
+    assert r["simplify"] == [{"file": "a.py", "what": "drop x"}]
+
+
+def test_persona_finding_has_exactly_its_five_fields_and_cuts_problem_and_fix_at_250():
+    obj = {"findings": [{"file": "./a.py", "line": 3, "severity": "HIGH", "problem": "p" * 300, "fix": "f" * 300}]}
+    f = method.parse_persona("security-auditor", obj, ["a.py"])["findings"][0]
+    assert f == {"file": "a.py", "line": "3", "severity": "high", "problem": "p" * 250, "fix": "f" * 250}

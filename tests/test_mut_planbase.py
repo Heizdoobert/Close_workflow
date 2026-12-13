@@ -75,6 +75,8 @@ def test_empty_flow_workdir_falls_back_to_the_git_repo_of_cwd(monkeypatch, tmp_p
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     monkeypatch.setenv("FLOW_WORKDIR", "")
     monkeypatch.chdir(tmp_path)
+    # Path("").resolve() is the cwd, so the path check alone also passes when repo() returns "": pin non-empty too
+    assert repo() != ""
     # git prints forward slashes on Windows (C:/Users/...): compare as paths, not strings
     assert Path(repo()).resolve() == tmp_path.resolve()
 
