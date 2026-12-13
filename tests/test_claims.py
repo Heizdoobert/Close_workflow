@@ -445,3 +445,27 @@ def test_legacy_record_with_a_sentinel_run_does_not_crash():
     legacy = {"step": "s1", "summary": "a\x01" + "9" * 5000 + "\x01 b.py:1 \"nope\"", "citations": [{"file": "b.py", "line": 1, "quote": "nope", "verified": False}]}
     out = claims.render_handoff(legacy)
     assert "\x01" not in out and "[UNVERIFIED]" in out
+
+
+def test_a_control_byte_makes_every_citation_unverified(tmp_path):
+    """Fail closed: a NUL (or another C0 byte) anywhere in the text marks every citation in it unverified, whatever its position."""
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    for text in [':\x00a.py:1 "x = 1"', 'x\x00a.py:1 "x = 1"', 'a.py:1 "x = 1" and later \x00 more text']:
+        h = claims.build_handoff("s1", text, str(tmp_path))
+        assert h["citations"] and not any(c["verified"] for c in h["citations"]), repr(text)
+        out = claims.render_handoff(h)
+        assert "[UNVERIFIED]" in out and "\x00" not in out and "\u2400" in out, repr(text)
+
+
+def test_a_control_byte_shows_as_a_visible_marker(tmp_path):
+    h = claims.build_handoff("s1", "step a\x00b done", str(tmp_path))
+    assert claims.render_handoff(h) == "step a\u2400b done"
+
+
+def test_a_secret_split_by_a_nul_is_redacted_in_render_and_json(tmp_path):
+    h = claims.build_handoff("s1", "key sk-AAAA\x00BBBB1234567890 and more", str(tmp_path))
+    out = claims.render_handoff(h)
+    dumped = json.dumps(h)
+    for text in (out, dumped):
+        assert "AAAA" not in text and "BBBB1234567890" not in text, text
+    assert "[REDACTED]" in out

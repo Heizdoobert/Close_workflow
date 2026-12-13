@@ -175,14 +175,21 @@ class Handoff(TypedDict):
 HANDOFF_SUMMARY = 500
 
 
+# C0 control bytes other than tab, newline and carriage return (\x01 is the sentinel, removed in _clean_text)
+CTRL = re.compile(r"[\x00\x02-\x08\x0b\x0c\x0e-\x1f]")
+MARK = "\u2400"  # SYMBOL FOR NULL: what a control byte shows as, so the reader sees what the agent wrote
+
+
 def _scan(text: str, wt: str | pathlib.Path) -> list[tuple[re.Match[str], bool, int, str]]:
-    """Each citation in text with its verdict, in order: (match, verified, line, quote)."""
+    """Each citation in text with its verdict, in order: (match, verified, line, quote). Fail closed: a control byte anywhere in the
+    text makes every citation in it unverified, since the byte can split a citation the agent did not write literally."""
     cache: dict[str, list[str]] = {}
     out = []
+    poisoned = CTRL.search(text) is not None
     for m in CITE_REF.finditer(text):
         want = _line_no(m.group(2)) or 0
         quote = m.group(3) or ""
-        n = verified_line(wt, m.group(1), quote, want, cache) if quote else None
+        n = verified_line(wt, m.group(1), quote, want, cache) if quote and not poisoned else None
         out.append((m, n is not None, n if n is not None else want, quote))
     return out
 
@@ -200,10 +207,14 @@ def _inline(raw: str, verdict: Callable[[int], bool], cut: int | None) -> tuple[
     matches = list(CITE_REF.finditer(raw))
     parts, last = [], 0
     for i, m in enumerate(matches):
-        parts += [_nonul(raw[last:m.start()]), f"{SENTINEL}{i}{SENTINEL}"]
+        parts += [raw[last:m.start()], f"{SENTINEL}{i}{SENTINEL}"]
         last = m.end()
-    parts.append(_nonul(raw[last:]))
-    masked = redact("".join(parts))
+    parts.append(raw[last:])
+    joined = "".join(parts)
+    plain = CTRL.sub("", joined)
+    masked = redact(plain)
+    if masked == plain:  # nothing to redact: keep the control bytes in place, they are shown as MARK below
+        masked = joined
     out: list[str] = []
     shown: list[int] = []
     size, stop = 0, False
@@ -217,14 +228,14 @@ def _inline(raw: str, verdict: Callable[[int], bool], cut: int | None) -> tuple[
         if stop or idx is None or idx != len(shown) or idx >= len(matches):
             stop = True
             continue
-        piece = redact(_nonul(matches[idx].group(0))) + ("" if verdict(idx) else " [UNVERIFIED]")
+        piece = _guard(matches[idx].group(0)) + ("" if verdict(idx) else " [UNVERIFIED]")
         if cut is not None and size + len(piece) > cut:
             stop = True
             continue
         out.append(piece)
         size += len(piece)
         shown.append(idx)
-    return redact("".join(out)), shown
+    return _guard("".join(out)), shown
 
 
 HANDOFF_LISTED = 10  # citations listed after the summary, and stored beyond the inline ones
@@ -286,18 +297,26 @@ def _tail(cites: list[Citation], more: int, more_unverified: int, room: int) -> 
         n -= 1
 
 
-def _nonul(value: str) -> str:
-    """Text without NUL bytes, stripped before redaction so a secret split by a NUL is still one secret."""
-    return value.replace("\x00", "")
+def _guard(text: str) -> str:
+    """Display form of text that may hold control bytes. Redaction runs on the text without them, so a secret split by a control byte
+    is still one secret. When redaction changes nothing, each control byte shows in place as MARK; when it does, the redacted text is
+    shown with one MARK per byte after it (the positions are lost, the count is not)."""
+    plain = CTRL.sub("", text)
+    shown = redact(plain)
+    if shown == plain:
+        return CTRL.sub(MARK, text)
+    n = len(text) - len(plain)
+    return shown + (" " + MARK * n if n else "")
 
 
 def _show(value: Any) -> str:
-    """Display text: NUL removed, then redacted. Used only where text is shown; verdicts are made on the raw text."""
-    return redact(_nonul(_s(value)))
+    """Display text for a stored value; verdicts were made on the raw text."""
+    return _guard(_s(value))
 
 
 def _clean_text(value: Any) -> str:
-    """Agent text with the sentinel byte removed (a sentinel in agent text would read as a citation marker). NUL is kept: the scan sees it."""
+    """Agent text with the sentinel byte removed (a sentinel in agent text would read as a citation marker). Control bytes are kept:
+    the scan sees them and every citation in such text is unverified."""
     return _s(value).replace(SENTINEL, "")
 
 
