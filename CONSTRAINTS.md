@@ -72,5 +72,8 @@ và ghi lý do trong CHANGELOG.
 - planner decomposition: checked for shape and acceptance rules only, `flow_engine/plan.py:142` (`validate`), called from `flow_engine/plan.py:394` (`create`)
 - claims_llm verdict: the model's verdict is produced at `flow_engine/claims_llm.py:85` (`review`). It blocks only when the verdict is mismatch and verifiable is true (`flow_engine/method.py:351-353`); otherwise it is a recommendation.
 
+- step handoff citations (`flow_engine/claims.py` `build_handoff`): a `file:line "quote"` is verified only for the quote being verbatim in that file; the line is corrected, nothing is blocked. Unverified citations are tagged `[UNVERIFIED]` for the dependent steps.
+- claims content check (optional, `FLOW_CLAIM_CONTENT=1`): an LLM judges whether the cited lines support each claim. Judgment, not a floor: advisory, it never blocks SHIP or fails a step (`flow_engine/claims_llm.py` `content_review`).
+
 (c) Convention. Any claim not backed by a citation or check output is marked `[UNVERIFIED]`.
 Missing evidence goes to the user as a question. It is never guessed.
