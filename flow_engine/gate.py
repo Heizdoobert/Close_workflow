@@ -63,7 +63,7 @@ def _per_file(diff):
         elif in_hunk and cur and line[:1] in ("+", "-"):
             if is_test_file(cur) and ASSERT.match(line[1:]):
                 stats[cur]["asserts"] += 1 if line[0] == "+" else -1
-            if line[0] == "+" and WEAK.match(line) and not (os.path.basename(cur) == "__init__.py" and REEXPORT.search(line)):  # `import x  # noqa: F401` is how a package re-exports
+            if line[0] == "+" and WEAK.match(line) and not (os.path.basename(cur) == "__init__.py" and REEXPORT.search(line)):  # An F401 noqa on an import marks a package re-export.
                 stats[cur]["weak"] += 1
                 stats[cur]["lines"].append(line[1:].strip()[:80])
     return stats

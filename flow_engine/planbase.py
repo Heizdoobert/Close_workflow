@@ -9,24 +9,25 @@ import json
 import os
 import re
 import subprocess
+from typing import Any, cast
 
 
 class PlanError(Exception):
     pass
 
 
-def extract_json(text):
-    t = re.sub(r"^```[\w-]*\n|\n```s*$", "", text.strip())
+def extract_json(text: str) -> dict[str, Any]:
+    t = re.sub(r"^```[\w-]*\n|\n```\s*$", "", text.strip())
     i, j = t.find("{"), t.rfind("}")
     if i < 0 or j <= i:
         raise PlanError("reply contains no JSON object")
     try:
-        return json.loads(t[i:j + 1], strict=False)  # strict=False: models put raw newlines/tabs inside strings
-    except ValueError as e:
+        return cast(dict[str, Any], json.loads(t[i:j + 1], strict=False))  # strict=False: models put raw newlines/tabs inside strings
+    except (ValueError, RecursionError) as e:  # RecursionError: json.loads on very deep nesting
         raise PlanError(f"invalid JSON: {e}")
 
 
-def repo():
+def repo() -> str:
     """The project a plan targets: $FLOW_WORKDIR, else the git repo of the caller's cwd (never silently FLOW_SKILL itself)."""
     if os.environ.get("FLOW_WORKDIR"):
         return os.environ["FLOW_WORKDIR"]

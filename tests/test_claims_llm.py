@@ -54,7 +54,7 @@ def test_prose_around_json_is_still_parsed():
 
 def test_failed_call_is_not_run_with_error():
     out = claims_llm.review("chain", "analysis", "report", [], 0.2, _fake("", ok=False, error="boom", cost=0.0, tok=0))
-    assert out == {"status": "not_run", "error": "boom", "cost": 0.0, "tokens": 0}
+    assert out == {"status": "not_run", "error": "boom", "cost": 0.0, "cost_unknown": 0, "tokens": 0}
 
 
 def test_invalid_verdict_and_kind_are_dropped():

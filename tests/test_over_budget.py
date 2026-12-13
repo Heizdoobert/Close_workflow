@@ -66,10 +66,9 @@ def test_token_counter_summary_against_a_budget(monkeypatch):
     assert cost.token_summary({"tokens": counter.tokens}) == counter.summary()
 
 
-def test_unknown_model_uses_the_fallback_rate():
-    assert cost.PricingTable.from_env().rate_for("mystery-model-9") == cost.AGY_FALLBACK_RATE
-    estimated = cost.CostEstimator().estimate("mystery-model-9", {"input_tokens": 1000, "output_tokens": 500})
-    assert estimated == pytest.approx((1000 * 5.0 + 500 * 25.0) / 1_000_000)
+def test_unknown_model_cost_is_unknown_not_a_guess():
+    assert cost.PricingTable.from_env().rate_for("mystery-model-9") is None
+    assert cost.CostEstimator().estimate("mystery-model-9", {"input_tokens": 1000, "output_tokens": 500}) is None
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: fake agy launcher is a shell script")
