@@ -183,59 +183,92 @@ def _scan(text: str, wt: str | pathlib.Path) -> list[tuple[re.Match[str], bool, 
     return out
 
 
-def _render(text: str, wt: str | pathlib.Path) -> tuple[str, list[Citation], list[int]]:
-    """One pass over the RAW text. Citations are matched and verified on the raw text; the rendered text is built from the same spans:
-    the text between citations is redacted, each citation is redacted and tagged in place. Returns (rendered, citations, rendered end of each)."""
-    out: list[str] = []
-    last, length = 0, 0
-    ends: list[int] = []
-    cites: list[Citation] = []
-    for m, ok, line, quote in _scan(text, wt):
-        before, cite = redact(text[last:m.start()]), redact(m.group(0)) + ("" if ok else " [UNVERIFIED]")
-        out += [before, cite]
-        length += len(before) + len(cite)
-        ends.append(length)
-        cites.append({"file": redact(m.group(1)), "line": line, "quote": redact(quote), "verified": ok})
+SENTINEL = "\x01"
+SENTINEL_RE = re.compile(SENTINEL + r"(\d+)" + SENTINEL)
+
+
+def _inline(raw: str, verdict: Callable[[int], bool], cut: int | None) -> tuple[str, list[int]]:
+    """The text with citations inline, from the RAW text. Every citation is first replaced by a sentinel and the whole text is redacted,
+    so a secret is masked as one region even when a citation splits it (a PEM body, say). A citation whose sentinel survives is shown
+    (its own parts redacted, then tagged ` [UNVERIFIED]` when verdict(i) is false); one whose sentinel the redaction removed lies in a
+    redacted region and is not shown. Shown citations are a prefix in order: once one is not shown, later ones are not either.
+    cut (characters) is never inside a citation or its tag. Returns (text, indexes shown), with the whole output redacted once more."""
+    matches = list(CITE_REF.finditer(raw))
+    parts, last = [], 0
+    for i, m in enumerate(matches):
+        parts += [raw[last:m.start()], f"{SENTINEL}{i}{SENTINEL}"]
         last = m.end()
-    tail = redact(text[last:])
-    return "".join(out) + tail, cites, ends
+    parts.append(raw[last:])
+    masked = redact("".join(parts))
+    out: list[str] = []
+    shown: list[int] = []
+    size, stop = 0, False
+    for j, tok in enumerate(SENTINEL_RE.split(masked)):
+        if j % 2 == 0:  # text between citations: already redacted as a whole
+            room = len(tok) if cut is None else max(0, cut - size)
+            out.append(tok[:room])
+            size += min(len(tok), room)
+            continue
+        idx = int(tok)
+        if stop or idx != len(shown) or idx >= len(matches):
+            stop = True
+            continue
+        piece = redact(matches[idx].group(0)) + ("" if verdict(idx) else " [UNVERIFIED]")
+        if cut is not None and size + len(piece) > cut:
+            stop = True
+            continue
+        out.append(piece)
+        size += len(piece)
+        shown.append(idx)
+    return redact("".join(out)), shown
+
+
+def _cite_line(c: Citation) -> str:
+    """One citation as a line, for the list of citations that are not inline. Its file and quote are redacted."""
+    quote = f' "{redact(c["quote"])}"' if c["quote"] else ""
+    return f"- {redact(c['file'])}:{c['line']}{quote}" + ("" if c["verified"] else " [UNVERIFIED]")
+
+
+def _build(step: str, text: str, wt: str | pathlib.Path, cut: int | None) -> Handoff:
+    raw = _s(text).strip()
+    scan = _scan(raw, wt)
+    summary, shown = _inline(raw, lambda i: scan[i][1], cut)
+    cites: list[Citation] = [{"file": redact(m.group(1)), "line": line, "quote": redact(quote), "verified": ok} for m, ok, line, quote in scan]
+    return {"step": _s(step), "summary": summary, "citations": cites, "shown": len(shown)}
 
 
 def build_handoff(step: str, text: str, wt: str | pathlib.Path) -> Handoff:
-    """What a finished step hands to the steps that depend on it: the redacted summary with each unverified citation tagged in place
-    (cut to HANDOFF_SUMMARY characters), and every citation with its verdict. shown counts the citations that fit in the cut summary."""
-    rendered, cites, ends = _render(_s(text).strip(), wt)
-    return {"step": _s(step), "summary": rendered[:HANDOFF_SUMMARY], "citations": cites,
-            "shown": sum(1 for e in ends if e <= HANDOFF_SUMMARY)}
+    """What a finished step hands to the steps that depend on it: the redacted summary with each unverified citation tagged in place,
+    cut at HANDOFF_SUMMARY characters on a citation boundary, and every citation with its verdict (redacted). shown counts the inline ones."""
+    return _build(step, text, wt, HANDOFF_SUMMARY)
 
 
 def render_handoff(h: Handoff) -> str:
-    """The summary as stored, plus a line for each citation that did not fit in the cut summary. Nothing is dropped.
-    Tolerates a record written before `shown` existed (every citation counts as shown) or with no citations, and redacts again
-    at render time: a summary stored by an older build was not redacted."""
+    """The summary as stored, then a line for each citation that is not inline. Nothing is dropped.
+    A record written before `shown` existed has a raw summary: there the citations are matched exactly (file, line, quote) against the stored
+    verified ones, never by order, and any stored citation not found inline is listed."""
     cites: list[Citation] = [c for c in (h.get("citations") or []) if isinstance(c, dict)]
-    summary = _s(h.get("summary"))
-    if "shown" in h:  # a current record: the summary already carries its tags
-        shown = int(h["shown"])
-        summary = redact(summary)
-    else:  # written before `shown`: the summary is raw, so the tags are paired with the citations in order, as the old renderer did
-        out, last = [], 0
-        matches = list(CITE_REF.finditer(summary))
-        for i, m in enumerate(matches):
-            out.append(redact(summary[last:m.end()]))
-            if i < len(cites) and not cites[i].get("verified"):
-                out.append(" [UNVERIFIED]")
-            last = m.end()
-        out.append(redact(summary[last:]))
-        summary, shown = "".join(out), len(matches)
-    tail = [f"- {redact(c['file'])}:{c['line']}" + (f' "{redact(c["quote"])}"' if c["quote"] else "") + ("" if c["verified"] else " [UNVERIFIED]")
-            for c in cites[shown:]]
+    if "shown" in h:  # a current record: the summary already carries its tags and redaction
+        summary, not_inline = redact(_s(h.get("summary"))), cites[int(h["shown"]):]
+    else:
+        raw = _s(h.get("summary"))
+        verified = {(c["file"], int(c["line"]), c["quote"]) for c in cites if c.get("verified")}
+        summary, shown = _inline(raw, lambda i: _legacy_key(raw, i) in verified, None)
+        done = {_legacy_key(raw, i) for i in shown}
+        not_inline = [c for c in cites if (c["file"], int(c["line"]), c["quote"]) not in done]
+    tail = [_cite_line(c) for c in not_inline]
     return summary + ("\n" + "\n".join(tail) if tail else "")
 
 
+def _legacy_key(raw: str, i: int) -> tuple[str, int, str]:
+    m = list(CITE_REF.finditer(raw))[i]
+    return (redact(m.group(1)), int(m.group(2)), redact(m.group(3) or ""))
+
+
 def tag_citations(text: str, wt: str | pathlib.Path) -> str:
-    """Free text (a reflection), redacted, with ` [UNVERIFIED]` after each citation that is not a verbatim line of the file in wt."""
-    return _render(_s(text), wt)[0]
+    """Free text (a reflection), redacted, with ` [UNVERIFIED]` after each citation that is not a verbatim line of the file in wt.
+    A citation that is not inline is listed after the text, so none is dropped."""
+    return render_handoff(_build("", text, wt, None))
 
 
 def check_research(analysis: Any, wt: str | pathlib.Path) -> list[str]:

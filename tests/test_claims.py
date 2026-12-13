@@ -337,3 +337,32 @@ def test_old_shape_handoff_renders_and_redacts_the_summary():
     assert 'a.py:1 "x = 1"' in out and 'b.py:2 "nope" [UNVERIFIED]' in out and out.count("[UNVERIFIED]") == 1
     bare = claims.render_handoff({"step": "s1", "summary": f"ok {token}"})
     assert token not in bare and bare.startswith("ok ")
+
+
+def test_pem_split_by_a_citation_leaks_nothing_and_the_cite_is_still_listed(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    body = "MIIEpAIBAAKCAQEAw0KQnH3vP9xYzLmN"
+    text = f'-----BEGIN PRIVATE KEY-----\n{body}\na.py:9 "nope"\n{body}\n-----END PRIVATE KEY-----'
+    h = claims.build_handoff("s1", text, str(tmp_path))
+    r = claims.render_handoff(h)
+    assert body not in r and body not in json.dumps(h)
+    assert '- a.py:9 "nope" [UNVERIFIED]' in r  # inside a redacted region: not inline, but listed and tagged
+
+
+def test_the_500_char_cut_never_splits_a_citation(tmp_path):
+    text = "x" * 480 + ' ghost.py:4 "not there" tail'
+    h = claims.build_handoff("s1", text, str(tmp_path))
+    assert len(h["summary"]) <= 500
+    assert "ghost.py" not in h["summary"] and "[UNVER" not in h["summary"]
+    assert '- ghost.py:4 "not there" [UNVERIFIED]' in claims.render_handoff(h)
+
+
+def test_old_record_tags_by_exact_match_not_by_order():
+    """A record written before `shown`: a cite is verified only when it matches a stored verified citation exactly (file, line, quote)."""
+    old = {"step": "s1", "summary": 'Done. a.py:1 "x = 1" and b.py:2 "nope" and c.py:3 "zzz"',
+           "citations": [{"file": "b.py", "line": 2, "quote": "nope", "verified": False},
+                         {"file": "a.py", "line": 1, "quote": "x = 1", "verified": True}]}
+    out = claims.render_handoff(old)
+    assert 'a.py:1 "x = 1" and' in out  # verified, matched exactly: untagged even though the order differs
+    assert 'b.py:2 "nope" [UNVERIFIED]' in out
+    assert 'c.py:3 "zzz" [UNVERIFIED]' in out  # no stored citation: tagged
