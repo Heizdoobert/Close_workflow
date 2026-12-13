@@ -164,8 +164,10 @@ class Citation(TypedDict):
 class Handoff(TypedDict):
     step: str
     summary: str  # redacted, citations tagged in place, at most HANDOFF_SUMMARY characters
-    citations: list[Citation]
+    citations: list[Citation]  # the inline ones and at most HANDOFF_LISTED more; the rest is counted in more
     shown: int  # how many citations (in order) fit inside the summary; the rest are listed after it
+    more: int  # citations past the stored list
+    more_unverified: int  # how many of those are unverified
 
 
 HANDOFF_SUMMARY = 500
@@ -176,7 +178,7 @@ def _scan(text: str, wt: str | pathlib.Path) -> list[tuple[re.Match[str], bool, 
     cache: dict[str, list[str]] = {}
     out = []
     for m in CITE_REF.finditer(text):
-        want = int(m.group(2)) if len(m.group(2)) < 10 else 0
+        want = _line_no(m.group(2)) or 0
         quote = m.group(3) or ""
         n = verified_line(wt, m.group(1), quote, want, cache) if quote else None
         out.append((m, n is not None, n if n is not None else want, quote))
@@ -223,51 +225,93 @@ def _inline(raw: str, verdict: Callable[[int], bool], cut: int | None) -> tuple[
     return redact("".join(out)), shown
 
 
+HANDOFF_LISTED = 10  # citations listed after the summary, and stored beyond the inline ones
+HANDOFF_LINE = 240  # characters of one listed citation (its tag is never cut)
+HANDOFF_TOTAL = 1500  # characters of a whole rendered handoff: the hard cap for what goes into a dependent prompt
+COUNT_LINE_RESERVE = 90  # room kept for the "... and K more" line
+
+
+def _line_no(value: Any) -> int | None:
+    """A line number or index from text as an int, or None. A digit run longer than 9 is not one (int() of a huge run can raise)."""
+    s = str(value)
+    return int(s) if s.isascii() and s.isdigit() and len(s) <= 9 else None
+
+
 def _cite_line(c: Citation) -> str:
-    """One citation as a line, for the list of citations that are not inline. Its file and quote are redacted."""
+    """One citation as a line, for the list of citations that are not inline. File and quote are redacted; the tag is kept whole."""
     quote = f' "{redact(c["quote"])}"' if c["quote"] else ""
-    return f"- {redact(c['file'])}:{c['line']}{quote}" + ("" if c["verified"] else " [UNVERIFIED]")
+    tag = "" if c["verified"] else " [UNVERIFIED]"
+    body = f"- {redact(c['file'])}:{c['line']}{quote}"
+    return body[: HANDOFF_LINE - len(tag)] + tag if len(body) + len(tag) > HANDOFF_LINE else body + tag
+
+
+def _tail(cites: list[Citation], more: int, more_unverified: int, room: int) -> list[str]:
+    """The citations that are not inline, as lines, within room characters; the rest are counted in one line."""
+    lines: list[str] = []
+    used = 0
+    budget = max(0, room - COUNT_LINE_RESERVE)
+    for c in cites:
+        if len(lines) >= HANDOFF_LISTED:
+            break
+        line = _cite_line(c)
+        if used + len(line) + 1 > budget:
+            break
+        lines.append(line)
+        used += len(line) + 1
+    left = cites[len(lines):]
+    rest = len(left) + more
+    unverified = sum(1 for c in left if not c["verified"]) + more_unverified
+    if rest:
+        lines.append(f"... and {rest} more citations not listed ({unverified} unverified)")
+    return lines
 
 
 def _build(step: str, text: str, wt: str | pathlib.Path, cut: int | None) -> Handoff:
-    raw = _s(text).strip()
+    raw = _s(text).replace(SENTINEL, "").strip()  # a sentinel byte in agent text would be read as a citation marker
     scan = _scan(raw, wt)
     summary, shown = _inline(raw, lambda i: scan[i][1], cut)
-    cites: list[Citation] = [{"file": redact(m.group(1)), "line": line, "quote": redact(quote), "verified": ok} for m, ok, line, quote in scan]
-    return {"step": _s(step), "summary": summary, "citations": cites, "shown": len(shown)}
+    keep = len(shown) + HANDOFF_LISTED
+    cites: list[Citation] = [{"file": redact(m.group(1)), "line": line, "quote": redact(quote), "verified": ok} for m, ok, line, quote in scan[:keep]]
+    rest = scan[keep:]
+    return {"step": _s(step), "summary": summary, "citations": cites, "shown": len(shown),
+            "more": len(rest), "more_unverified": sum(1 for x in rest if not x[1])}
 
 
 def build_handoff(step: str, text: str, wt: str | pathlib.Path) -> Handoff:
     """What a finished step hands to the steps that depend on it: the redacted summary with each unverified citation tagged in place,
-    cut at HANDOFF_SUMMARY characters on a citation boundary, and every citation with its verdict (redacted). shown counts the inline ones."""
+    cut at HANDOFF_SUMMARY characters on a citation boundary, and the citations that are not inline (at most HANDOFF_LISTED are stored)."""
     return _build(step, text, wt, HANDOFF_SUMMARY)
 
 
 def render_handoff(h: Handoff) -> str:
-    """The summary as stored, then a line for each citation that is not inline. Nothing is dropped.
+    """The summary as stored, then the citations that are not inline, capped at HANDOFF_TOTAL characters in all. Nothing is dropped silently:
+    the rest are counted, with how many are unverified.
     A record written before `shown` existed has a raw summary: there the citations are matched exactly (file, line, quote) against the stored
     verified ones, never by order, and any stored citation not found inline is listed."""
     cites: list[Citation] = [c for c in (h.get("citations") or []) if isinstance(c, dict)]
     if "shown" in h:  # a current record: the summary already carries its tags and redaction
-        summary, not_inline = redact(_s(h.get("summary"))), cites[int(h["shown"]):]
+        summary = redact(_s(h.get("summary")).replace(SENTINEL, ""))
+        not_inline = cites[_line_no(h["shown"]) or 0:]
+        more, more_unverified = _line_no(h.get("more", 0)) or 0, _line_no(h.get("more_unverified", 0)) or 0
     else:
-        raw = _s(h.get("summary"))
-        verified = {(c["file"], int(c["line"]), c["quote"]) for c in cites if c.get("verified")}
+        raw = _s(h.get("summary")).replace(SENTINEL, "")
+        verified = {(c["file"], _line_no(c["line"]), c["quote"]) for c in cites if c.get("verified")}
         summary, shown = _inline(raw, lambda i: _legacy_key(raw, i) in verified, None)
         done = {_legacy_key(raw, i) for i in shown}
-        not_inline = [c for c in cites if (c["file"], int(c["line"]), c["quote"]) not in done]
-    tail = [_cite_line(c) for c in not_inline]
+        not_inline = [c for c in cites if (c["file"], _line_no(c["line"]), c["quote"]) not in done]
+        more, more_unverified = 0, 0
+    tail = _tail(not_inline, more, more_unverified, HANDOFF_TOTAL - len(summary))
     return summary + ("\n" + "\n".join(tail) if tail else "")
 
 
-def _legacy_key(raw: str, i: int) -> tuple[str, int, str]:
+def _legacy_key(raw: str, i: int) -> tuple[str, int | None, str]:
     m = list(CITE_REF.finditer(raw))[i]
-    return (redact(m.group(1)), int(m.group(2)), redact(m.group(3) or ""))
+    return (redact(m.group(1)), _line_no(m.group(2)), redact(m.group(3) or ""))
 
 
 def tag_citations(text: str, wt: str | pathlib.Path) -> str:
     """Free text (a reflection), redacted, with ` [UNVERIFIED]` after each citation that is not a verbatim line of the file in wt.
-    A citation that is not inline is listed after the text, so none is dropped."""
+    A citation that is not inline is listed after the text (capped), so none is dropped silently."""
     return render_handoff(_build("", text, wt, None))
 
 

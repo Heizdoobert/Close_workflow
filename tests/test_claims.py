@@ -366,3 +366,36 @@ def test_old_record_tags_by_exact_match_not_by_order():
     assert 'a.py:1 "x = 1" and' in out  # verified, matched exactly: untagged even though the order differs
     assert 'b.py:2 "nope" [UNVERIFIED]' in out
     assert 'c.py:3 "zzz" [UNVERIFIED]' in out  # no stored citation: tagged
+
+
+def test_two_thousand_citations_render_within_the_cap_and_none_is_untagged(tmp_path):
+    text = " ".join(f'f{i}.py:{i} "nope{i}"' for i in range(2000))
+    h = claims.build_handoff("s1", text, str(tmp_path))
+    out = claims.render_handoff(h)
+    assert len(out) <= 1500
+    assert "more citations not listed" in out and "unverified)" in out
+    assert len(h["citations"]) <= h["shown"] + 10  # what is stored: the inline ones and at most 10 more
+    assert len(json.dumps(h)) < 6000
+    for line in out.split("\n")[1:]:
+        if line.startswith("- "):
+            assert line.endswith("[UNVERIFIED]"), line
+
+
+def test_huge_digit_runs_and_a_sentinel_byte_do_not_crash(tmp_path):
+    import sys
+    big = "9" * 5000
+    limit = sys.get_int_max_str_digits() if hasattr(sys, "get_int_max_str_digits") else None
+    if hasattr(sys, "set_int_max_str_digits"):
+        sys.set_int_max_str_digits(4300)
+    try:
+        h = claims.build_handoff("s1", f'a.py:{big} "x = 1" and \x01{big}\x01 more', str(tmp_path))
+        assert "\x01" not in claims.render_handoff(h)
+        legacy = {"step": "s1", "summary": f'a.py:{big} "x"', "citations": [{"file": "a.py", "line": big, "quote": "x", "verified": False}]}
+        assert "[UNVERIFIED]" in claims.render_handoff(legacy)
+    finally:
+        if limit is not None:
+            sys.set_int_max_str_digits(limit)
+
+
+def test_line_numbers_longer_than_nine_digits_are_not_lines():
+    assert claims._line_no("9" * 5000) is None and claims._line_no("12") == 12 and claims._line_no("x1") is None
