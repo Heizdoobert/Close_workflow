@@ -21,7 +21,7 @@ Instructions: {prompt}
 Do not rename, move or delete a path, or remove a public function/class other code uses, unless it is in your files list (check callers with Grep first).
 Finish the work: no stubs (a function that only passes), no TODO or debug leftovers, no swallowed exceptions, no test without an assertion, no eval/shell=True/SQL built from strings.
 {deps}Acceptance check (it will be run for you afterwards): {acceptance}
-When finished, verify your own work, then reply in 2-4 sentences: what you changed and what the check showed. Do not commit. Do not touch anything outside this directory.
+When finished, verify your own work, then reply in 2-4 sentences: what you changed and what the check showed. Do not commit. Do not touch anything outside this directory. When you cite code, write it as file:line "verbatim quote" with the quote copied exactly from that line; a citation the harness cannot find is marked [UNVERIFIED] for the steps after you.
 End your reply with one line that is exactly 'CLAIM: PASS' if the acceptance check passes in this directory now, or 'CLAIM: FAIL' if it does not."""
 
 

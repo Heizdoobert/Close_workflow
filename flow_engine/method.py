@@ -20,6 +20,8 @@ from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
+from flow_engine.claims import verified_line
+
 TEXT_MIN = 20
 SHAPE = ('"analysis":{"research":[{"file":"path that exists in the repo","finding":"what you learned there"}],"root_cause":"why the problem or need exists",'
          '"approach":"how it can be done","alternatives":[{"option":"another way","rejected_because":"why not"}],"fix":"the chosen solution and why it is the best",'
@@ -132,19 +134,14 @@ def map_prompt(goal: str) -> str:
 
 def parse_scout(obj: Any, wt: str) -> dict[str, Any]:
     """Keep a fact only when its quote is really a line of the file it names (inside the worktree); the line number is corrected to where the quote is."""
-    root, facts, raw, cache = Path(wt).resolve(), [], [i for i in (obj.get("facts") if isinstance(obj.get("facts"), list) else []) if isinstance(i, dict)], {}
+    facts, raw, cache = [], [i for i in (obj.get("facts") if isinstance(obj.get("facts"), list) else []) if isinstance(i, dict)], {}
     for i in raw:
         f, quote = _s(i.get("file"), 300), _s(i.get("quote"), 200)
-        path = (root / f).resolve()
-        if not f or len(quote) < 3 or not path.is_relative_to(root) or not path.is_file():
-            continue
-        if f not in cache:
-            cache[f] = path.read_text(errors="ignore").splitlines()
-        hits = [n for n, line in enumerate(cache[f], 1) if quote in line]
-        if hits:
-            line_hint = str(i.get("line", ""))
-            want = int(line_hint) if line_hint.isascii() and line_hint.isdigit() and len(line_hint) < 19 else 0  # isdigit accepts '²', int() does not
-            facts.append({"file": f, "line": min(hits, key=lambda n: abs(n - want)), "quote": quote, "note": _s(i.get("note"), 200)})
+        line_hint = str(i.get("line", ""))
+        want = int(line_hint) if line_hint.isascii() and line_hint.isdigit() and len(line_hint) < 19 else 0  # isdigit accepts '²', int() does not
+        n = verified_line(wt, f, quote, want, cache)
+        if n is not None:
+            facts.append({"file": f, "line": n, "quote": quote, "note": _s(i.get("note"), 200)})
     return {"status": "ok", "facts": facts[:40], "dropped": len(raw) - len(facts)}
 
 

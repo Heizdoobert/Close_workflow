@@ -160,3 +160,27 @@ def test_where_text_stays_under_the_limit_for_a_big_plan(tmp_path):
     assert len(out.encode("utf-8")) <= plan.WHERE_LIMIT and out.splitlines()[-1].startswith("Next: flow-task retry p1")
     cut = plan.where_text("p1", plan_, state, tmp_path, limit=300)
     assert len(cut.encode("utf-8")) <= 300 and "..." in cut and cut.splitlines()[-1].startswith("Next: flow-task retry p1")
+
+
+def test_unverified_citation_tagged_in_next_step_prompt(env, prompts):
+    env.script([step("s1", files=["a.py"], acc="test -f a.py"), step("s2", deps=["s1"], files=["b.txt"], acc="test -f b.txt")],
+               {"s1": {"files": {"a.py": "x = 1\n"}, "reply": 'Done. See a.py:1 "NOT IN THE FILE"'},
+                "s2": {"files": {"b.txt": "y\n"}}})
+    pid = plan.create("g")
+    assert plan.approve(pid, wait_for=True) == "done"
+    dep = next(p for p in prompts if "Your step [s2]" in p)
+    assert "already merged into your tree) reported:" in dep
+    assert 'a.py:1 "NOT IN THE FILE" [UNVERIFIED]' in dep
+
+
+def test_unverified_reflection_tagged_in_journal_brief(env):
+    from flow_engine import claims
+    (env.home / "plans" / "p1").mkdir(parents=True)
+    wt = env.home / "wt"
+    wt.mkdir()
+    (wt / "a.py").write_text("x = 1\n", encoding="utf-8")
+    reflection = claims.tag_citations('REFLECTION: a.py:1 "x = 1" was right, a.py:1 "made up" was not', str(wt))
+    journal.append("p1", "s1", {"n": 1, "status": "gate-failed", "reflection": reflection})
+    brief = journal.brief("p1", "s1")
+    assert 'a.py:1 "made up" [UNVERIFIED]' in brief
+    assert 'a.py:1 "x = 1" was right,' in brief and 'a.py:1 "x = 1" [UNVERIFIED]' not in brief

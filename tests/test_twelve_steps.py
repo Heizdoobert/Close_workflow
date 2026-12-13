@@ -308,3 +308,13 @@ def test_a_critical_persona_finding_with_a_bogus_line_still_blocks_the_ship(tmp_
     persona = method.parse_persona("code-reviewer", _persona_finding(99999), ["a.py"], wt=_persona_wt(tmp_path))
     d = method.decide({}, st, {"code-reviewer": persona}, ["a.py"], False, None)
     assert d["decision"] == "NO-GO" and any("[critical]" in b for b in d["blockers"])
+
+
+def test_high_review_line_still_blocks_when_unverified():
+    st = {"steps": {"s1": {"status": "done"}}, "integration": {"ok": True},
+          "security": {"status": "ok", "hard": [], "soft": [], "n_hard": 0, "n_soft": 0},
+          "verify": {"status": "ok", "hard": [], "soft": [], "n_hard": 0, "n_soft": 0}}
+    review = {"status": "ok", "simplify": [], "edge_cases": [],
+              "review": [{"file": "a.py", "line": 7, "severity": "high", "problem": 'a.py:7 "nope" [UNVERIFIED]', "fix": "fix it"}]}
+    d = method.decide({}, st, {}, ["a.py"], False, review)
+    assert d["decision"] == "NO-GO" and any("a.py:7" in b for b in d["blockers"])

@@ -78,5 +78,6 @@ def work(prompt):
             content = open(path).read() + content  # rescue run builds on the merged tree
         open(path, "w").write(content)
     log("step-end", sid, time.time())
-    return f"step {sid} done: wrote {', '.join(files) or 'nothing'}"
+    text = f"step {sid} done: wrote {', '.join(files) or 'nothing'}"
+    return text + ("\n" + spec["reply"] if spec.get("reply") else "")  # reply: extra text the step agent answers with (citations)
 

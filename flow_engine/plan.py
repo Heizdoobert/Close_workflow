@@ -1005,6 +1005,17 @@ def decide_rescue(ctx, sid, ev, rescues_used):
     return True
 
 
+def _handoff_text(ev):
+    """What a dependent step is told about a finished step: its verified handoff (citations not found are tagged), else the old summary cut."""
+    h = ev.get("handoff")
+    return claims.render_handoff(h) if h else ev.get("summary", "")[:500]
+
+
+def _tagged(text, wt):
+    """A reflection as the journal stores it: each citation the harness cannot find in the worktree is tagged, none dropped."""
+    return claims.tag_citations(text or "", str(wt)) if text else text
+
+
 def do_step(ctx, step, rescues_used=0):
     sid = step["id"]
     wt, br = ctx.d / "wt" / sid, f"flowstep/{ctx.pid}/{sid}"  # not under flow/<pid>/: git refuses a ref that is also a directory
@@ -1014,12 +1025,12 @@ def do_step(ctx, step, rescues_used=0):
         _cleanup(ctx, sid)
         git(ctx.repo, "worktree", "add", "-q", "-b", br, str(wt), base_sha)
     ev.update(status="running", started=engine.now(), base=base_sha[:10], branch=br, attempts=[], api=ev.get("api", []))
-    for k in ("stuck", "drift", "reflection", "claimed"):  # per run: a retry or a resume starts these over
+    for k in ("stuck", "drift", "reflection", "claimed", "handoff"):  # per run: a retry or a resume starts these over
         ev.pop(k, None)
     ctx.save()
     t0 = time.time()
     done = {k: v for k, v in ctx.state["steps"].items() if v["status"] == "done"}
-    dep_txt = "".join(f"Step [{d}] (already merged into your tree) reported: {done[d].get('summary', '')[:500]}\n" for d in step["deps"] if d in done)
+    dep_txt = "".join(f"Step [{d}] (already merged into your tree) reported: {_handoff_text(done[d])}\n" for d in step["deps"] if d in done)
     note = "\nOther steps were merged since you were planned; build on the code that is in this directory now.\n" if rescues_used else ""
     files_txt = ", ".join(step["files"]) or "(not specified)"
     allow_outside = step.get("allow_outside") or []
@@ -1068,7 +1079,7 @@ def do_step(ctx, step, rescues_used=0):
         ctx.save()
         if g["ok"] and acc["ok"]:
             passed = True
-            journal.append(ctx.pid, sid, {"n": n, "status": "passed", "backend": res.backend, "files": _touched(str(wt)), "summary": summary[:300], "reflection": reflection})
+            journal.append(ctx.pid, sid, {"n": n, "status": "passed", "backend": res.backend, "files": _touched(str(wt)), "summary": summary[:300], "reflection": _tagged(reflection, wt)})
             break
         fb = f"Gates: {_gate_line(g)}{_gate_details(g)}\nAcceptance `{acc['cmd']}` rc={acc.get('rc')}:\n{acc.get('tail', '')[-500:]}"
         first_fail = first_fail or fb
@@ -1076,7 +1087,7 @@ def do_step(ctx, step, rescues_used=0):
         fh = _fail_hash(fb)
         streak, last_hash = (streak + 1 if fh == last_hash else 1), fh
         journal.append(ctx.pid, sid, {"n": n, "status": "gate-failed" if not g["ok"] else "acceptance-failed", "backend": res.backend, "failed": failed_names.split(","),
-                                      "files": _touched(str(wt)), "summary": summary[:300], "reflection": reflection, "hash": fh})
+                                      "files": _touched(str(wt)), "summary": summary[:300], "reflection": _tagged(reflection, wt), "hash": fh})
         if streak >= 3:  # the same failure three times in a row: another attempt would only repeat it
             error = "stuck: identical failure repeated 3 times"
             ev["stuck"] = True
@@ -1087,7 +1098,7 @@ def do_step(ctx, step, rescues_used=0):
                   + f"\n\n{REFLECT}" + (f"\n\nWorked before for the same failure:\n{hint}" if hint else ""))
         if hint:
             ev["recipe_used"] = failed_names
-    ev.update(summary=redact(summary)[:1200], duration_s=round(time.time() - t0, 1))
+    ev.update(summary=redact(summary)[:1200], duration_s=round(time.time() - t0, 1), handoff=claims.build_handoff(sid, summary, str(wt)))
     # a code-level failure happened: keep the lesson (API errors are not lessons); a failure never overwrites a recipe that worked
     if first_fail and failed_names and (passed or not bridge.get_recipe(failed_names)):
         bridge.record_recipe(failed_names, redact(f"step '{step['title'][:60]}': {'fixed after' if passed else 'still failing after'} {len(ev['attempts'])} attempts; first failure {first_fail[:300]}"))

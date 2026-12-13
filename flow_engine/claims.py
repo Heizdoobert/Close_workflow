@@ -13,9 +13,9 @@ import pathlib
 import re
 import tempfile
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import Any, TypedDict
 
-from flow_engine.secrets import redact
+from flow_engine.secrets import redact, redact_shapes
 
 
 def _s(value: Any) -> str:
@@ -108,6 +108,92 @@ def inside_root(root: str | pathlib.Path, rel: Any) -> pathlib.Path | None:
     except ValueError:
         return None
     return pathlib.Path(real)
+
+
+CITE = re.compile(r"(?<![\w/.:-])((?:[\w.-]+/)*[\w.-]+\.(?:py|sh|js|ts|tsx|json|toml|ya?ml|md|txt|cfg|ini|html|css|go|rs|java|rb|php)):(\d+)\b")
+# a citation as agents write it: file:line "verbatim quote" (the quote is optional; a citation without one is never verified)
+CITE_QUOTE = re.compile(CITE.pattern + r"""(?:\s+["“`]([^"”`\n]{3,200})["”`])?""")
+
+
+def verified_line(root: str | pathlib.Path, file: Any, quote: Any, want: int = 0, cache: dict[str, list[str]] | None = None) -> int | None:
+    """The line of file (under root) where quote appears verbatim, the hit nearest to want; None when the file is not a real file inside root
+    or the quote is not in it. cache maps a real path to its lines, so one file is read once per caller."""
+    quote = _s(quote)
+    if len(quote) < 3:
+        return None
+    path = inside_root(root, file)
+    if path is None:
+        return None
+    key = str(path)
+    if cache is not None and key in cache:
+        lines = cache[key]
+    else:
+        lines = path.read_text(errors="ignore").splitlines()
+        if cache is not None:
+            cache[key] = lines
+    hits = [n for n, line in enumerate(lines, 1) if quote in line]
+    return min(hits, key=lambda n: abs(n - want)) if hits else None
+
+
+class Citation(TypedDict):
+    file: str
+    line: int  # the line where the quote was found, or the line the agent wrote when it is not verified
+    quote: str  # "" when the agent wrote no quote
+    verified: bool
+
+
+class Handoff(TypedDict):
+    step: str
+    summary: str  # at most HANDOFF_SUMMARY characters
+    citations: list[Citation]
+
+
+HANDOFF_SUMMARY = 500
+
+
+def _scan(text: str, wt: str | pathlib.Path) -> list[tuple[re.Match[str], bool, int, str]]:
+    """Each citation in text with its verdict, in order: (match, verified, line, quote)."""
+    cache: dict[str, list[str]] = {}
+    out = []
+    for m in CITE_QUOTE.finditer(text):
+        want = int(m.group(2)) if len(m.group(2)) < 10 else 0
+        quote = m.group(3) or ""
+        n = verified_line(wt, m.group(1), quote, want, cache) if quote else None
+        out.append((m, n is not None, n if n is not None else want, quote))
+    return out
+
+
+def build_handoff(step: str, text: str, wt: str | pathlib.Path) -> Handoff:
+    """What a finished step hands to the steps that depend on it: its summary and every citation, each checked against the step's worktree."""
+    text = _s(text)
+    cites: list[Citation] = [{"file": m.group(1), "line": line, "quote": redact_shapes(quote), "verified": ok} for m, ok, line, quote in _scan(text, wt)]
+    return {"step": _s(step), "summary": text.strip()[:HANDOFF_SUMMARY], "citations": cites}
+
+
+def render_handoff(h: Handoff) -> str:
+    """The summary with ` [UNVERIFIED]` after each citation the harness could not find; citations past the summary cut follow as lines. Nothing is dropped."""
+    summary = h["summary"]
+    found = list(CITE_QUOTE.finditer(summary))
+    tags = [c["verified"] for c in h["citations"]]
+    out, last = [], 0
+    for i, m in enumerate(found):
+        out.append(summary[last:m.end()])
+        if i < len(tags) and not tags[i]:
+            out.append(" [UNVERIFIED]")
+        last = m.end()
+    out.append(summary[last:])
+    tail = [f"- {c['file']}:{c['line']}" + (f' "{c["quote"]}"' if c["quote"] else "") + ("" if c["verified"] else " [UNVERIFIED]") for c in h["citations"][len(found):]]
+    return "".join(out) + ("\n" + "\n".join(tail) if tail else "")
+
+
+def tag_citations(text: str, wt: str | pathlib.Path) -> str:
+    """Free text (a reflection) with ` [UNVERIFIED]` after each citation that is not a verbatim line of the file in wt."""
+    text = _s(text)
+    out, last = [], 0
+    for m, ok, _line, _quote in _scan(text, wt):
+        out.append(text[last:m.end()] + ("" if ok else " [UNVERIFIED]"))
+        last = m.end()
+    return "".join(out) + text[last:]
 
 
 def check_research(analysis: Any, wt: str | pathlib.Path) -> list[str]:

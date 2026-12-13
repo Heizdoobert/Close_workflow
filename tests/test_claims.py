@@ -1,10 +1,12 @@
 """Claims check: analysis.md is written, research files are real, and the claimed PASS/FAIL is compared with a rerun of the acceptance."""
 
+import json
 import os
 
 import pytest
+from test_plan import env, step  # noqa: F401  (env: shared fake-agent fixture)
 
-from flow_engine import claims
+from flow_engine import claims, plan
 
 ANALYSIS = {
     "research": [{"file": "README.md", "finding": "x"}],
@@ -186,3 +188,49 @@ def test_pending_step_is_skipped(tmp_path):
     res = claims.machine_check(plan, state, accept_with(False), tmp_path, {"s1": "PASS"})
     assert res["rows"] == []
     assert res["ok"] is True
+
+
+def test_verified_line_keeps_verbatim_quote_and_nearest_hit(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\ny = 2\nx = 1\n", encoding="utf-8")
+    assert claims.verified_line(tmp_path, "a.py", "x = 1", want=3) == 3
+    assert claims.verified_line(tmp_path, "a.py", "x = 1", want=1) == 1
+    assert claims.verified_line(tmp_path, "a.py", "y = 2") == 2
+    assert claims.verified_line(tmp_path, "a.py", "y = 3") is None  # not in the file: not verified
+    assert claims.verified_line(tmp_path, "a.py", "x") is None  # shorter than 3 characters
+
+
+def test_verified_line_rejects_dotdot_symlink_missing(tmp_path):
+    root = tmp_path / "wt"
+    root.mkdir()
+    (root / "a.py").write_text("x = 1\n", encoding="utf-8")
+    outside = tmp_path / "secret.py"
+    outside.write_text("x = 1\n", encoding="utf-8")
+    (root / "link.py").symlink_to(outside)
+    (root / "sub").mkdir()
+    for bad in ["../secret.py", str(outside), "link.py", "missing.py", "sub", "sub/../a.py"]:
+        assert claims.verified_line(root, bad, "x = 1") is None, bad
+    assert claims.verified_line(root, "a.py", "x = 1") == 1
+
+
+def test_tag_citations_marks_only_unverified(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    text = 'Checked a.py:1 "x = 1" and a.py:1 "never written" and a.py:9'
+    h = claims.build_handoff("s1", text, str(tmp_path))
+    assert [c["verified"] for c in h["citations"]] == [True, False, False]
+    out = claims.render_handoff(h)
+    assert 'a.py:1 "x = 1"' in out and 'a.py:1 "x = 1" [UNVERIFIED]' not in out
+    assert 'a.py:1 "never written" [UNVERIFIED]' in out
+    assert "a.py:9 [UNVERIFIED]" in out
+    assert out == claims.tag_citations(text, str(tmp_path))  # nothing dropped, same tags for free text
+
+
+def test_handoff_is_stored_in_state(env):
+    env.script([step("s1", files=["a.py"], acc="test -f a.py")],
+               {"s1": {"files": {"a.py": "x = 1\n"}, "reply": 'Wrote it. a.py:1 "x = 1" and a.py:1 "not here"'}})
+    pid = plan.create("g")
+    assert plan.approve(pid, wait_for=True) == "done"
+    st = json.loads((env.home / "plans" / pid / "state.json").read_text(encoding="utf-8"))
+    h = st["steps"]["s1"]["handoff"]
+    assert h["step"] == "s1" and "Wrote it" in h["summary"]
+    assert [(c["file"], c["line"], c["quote"], c["verified"]) for c in h["citations"]] == [
+        ("a.py", 1, "x = 1", True), ("a.py", 1, "not here", False)]
