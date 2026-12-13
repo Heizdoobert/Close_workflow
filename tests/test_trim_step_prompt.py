@@ -14,6 +14,11 @@ def test_step_prompt_names_what_the_constraints_gate_rejects():
         assert rule in planprompts.GATE_RULES, rule
 
 
+def test_gate_rules_say_tests_must_be_functions_not_module_level_asserts():
+    """Found in the AFTER selftest: 3 of 3 steps wrote module-level asserts and failed code_verify on attempt 1 (audit.verify: a test file defines no test)."""
+    assert "test_* functions" in planprompts.GATE_RULES and "module level" in planprompts.GATE_RULES
+
+
 def test_step_prompt_keeps_the_claim_line_because_the_harness_reads_it():
     assert "CLAIM: PASS" in planprompts.STEP_PROMPT or "CLAIM: PASS" in planprompts.RETRY_PROMPT
     assert plan._claim("done\nCLAIM: PASS") == "PASS"  # plan.py consumes it (claims.machine_check compares it)

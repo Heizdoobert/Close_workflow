@@ -30,7 +30,8 @@ EARLIER = "Earlier attempts at this step (do not repeat what failed):"
 
 
 GATE_RULES = ("The constraints gate fails a step that adds skip, xfail, noqa, type: ignore, nosec or gitleaks:allow markers, that deletes a test file or an assert, "
-              "or that leaves a secret in the diff. Do not add any of them.")
+              "or that leaves a secret in the diff. Do not add any of them. A test file must define test_* functions that hold the asserts: asserts at module level "
+              "are not a test and fail the code_verify gate.")
 
 
 RETRY_PROMPT = """Your step [{id}] {title}: your previous attempt did not pass the automated checks. Your worktree already holds that attempt: fix the failure below; do not re-explore the repository or rewrite what works.
