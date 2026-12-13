@@ -266,3 +266,11 @@ def test_a_key_written_by_the_acceptance_command_is_caught_before_the_commit(env
     st = json.loads(_read(env, pid, "state.json"))
     assert st["steps"]["s1"]["status"] == "failed" and "secrets:FAIL" in st["steps"]["s1"]["attempts"][0]["gates"]
     assert "p_a1B2c3D4" not in json.dumps(st)  # and the key itself is not echoed into the state
+
+
+def test_review_finding_written_with_a_leading_dot_slash_is_kept_like_a_persona_one():
+    obj = {"review": [{"file": "./x.py", "line": 4, "severity": "medium", "problem": "p", "fix": "f"}],
+           "simplify": [{"file": "./x.py", "what": "drop y"}]}
+    r = method.parse_review(obj, ["x.py"])
+    assert r["dropped"] == 0
+    assert [x["file"] for x in r["review"]] == ["x.py"] and r["simplify"] == [{"file": "x.py", "what": "drop y"}]

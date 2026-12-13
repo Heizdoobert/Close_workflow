@@ -175,8 +175,8 @@ def parse_review(obj: Any, changed: Iterable[str]) -> dict[str, Any]:
 
     def keep(items: Any, fields: tuple[str, ...]) -> tuple[list[dict[str, str]], int]:
         ok = [i for i in (items if isinstance(items, list) else []) if isinstance(i, dict)]
-        good = [{f: _s(i.get(f), 300 if f == "file" else 250) for f in fields} for i in ok if _s(i.get("file"), 300) in changed][:10]
-        return good, len(ok) - len([i for i in ok if _s(i.get("file"), 300) in changed])
+        good = [{f: (_s(i.get(f), 300).removeprefix("./") if f == "file" else _s(i.get(f), 250)) for f in fields} for i in ok if _s(i.get("file"), 300).removeprefix("./") in changed][:10]
+        return good, len(ok) - len([i for i in ok if _s(i.get("file"), 300).removeprefix("./") in changed])
     rev, d1 = keep(obj.get("review"), ("file", "line", "severity", "problem", "fix"))
     sim, d2 = keep(obj.get("simplify"), ("file", "what"))
     for r in rev:
