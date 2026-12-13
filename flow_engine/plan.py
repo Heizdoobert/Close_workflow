@@ -1369,6 +1369,9 @@ def scout_pass(ctx):
     code (method.parse_scout); the notes stay the scout's own reading. Off with FLOW_SCOUT=0, and when both chains start on the same model (nothing to save)."""
     if os.environ.get("FLOW_SCOUT", "1") != "1" or ctx.explorer_chain[:1] == ctx.chain[:1]:
         return {"status": "off"}
+    chain = [s for s in ctx.explorer_chain if not s.startswith("api:")]  # the api backend serves prompt-only calls; the scout reads the repo
+    if not chain:
+        return {"status": "not_run", "error": "no CLI backend in the scout chain: the api backend serves prompt-only calls only, and the scout must read the repo"}
     with ctx.slock:
         cap = min(float(os.environ.get("FLOW_SCOUT_USD", "0.10")), ctx.free())
     if cap < 0.02:
@@ -1377,7 +1380,7 @@ def scout_pass(ctx):
         return {"status": "not_run", "error": TOKEN_SPENT}
     wt, base = str(ctx.plan_wt), ctx.plan["base"]
     changed = git(wt, "diff", "--name-only", f"{base}..HEAD").stdout.splitlines()
-    res, cost, tok = agents.call(ctx.explorer_chain, method.scout_prompt(ctx.plan["goal"], (ctx.plan.get("analysis") or {}).get("spec", ""), changed), agents.Opts(wt, agents.READ_TOOLS, cap, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted, role="code", tag=ctx.pid), [])
+    res, cost, tok = agents.call(chain, method.scout_prompt(ctx.plan["goal"], (ctx.plan.get("analysis") or {}).get("spec", ""), changed), agents.Opts(wt, agents.READ_TOOLS, cap, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted, role="code", tag=ctx.pid), [])
     ctx.add_cost(cost, tok, role="scout", backend=res.backend, unknown=res.unknown_cost)
     if not res.ok:
         return {"status": "not_run", "error": redact(res.error)[:200]}

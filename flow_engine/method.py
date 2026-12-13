@@ -117,7 +117,7 @@ def scout_prompt(goal: str, spec: str, changed: Iterable[str]) -> str:
     return ("You are the scout of an automated engineering system. Read-only: do not edit anything. The merged result of a plan is in your current directory.\n"
             "Reviewers who decide whether to ship will rely on what you gather, so they do not have to read the repository again. Gather facts, do not judge.\n"
             f"Goal: {goal}\nSpec: {_cut(spec, 600)}\nChanged files: {', '.join(changed)}\n\n"
-            "Read every changed file and its tests. Collect up to 40 facts: for each public function or branch that changed, where it is called from, which test "
+            "Read every changed file and its tests. Collect up to 12 facts: for each public function or branch that changed, where it is called from, which test "
             "exercises it (or that none does), how error paths and edge cases of the spec are handled, anything touching input validation, files, processes or secrets.\n"
             'Reply with ONLY one JSON object: {"facts":[{"file":"path","line":0,"quote":"one line copied exactly from that file","note":"what this line shows"}]}\n'
             "A fact whose quote is not found verbatim in the file is thrown away. To say something is missing, quote the line where it would be expected.")
@@ -127,7 +127,7 @@ def map_prompt(goal: str) -> str:
     return ("You are the scout of an automated engineering system. Read-only: do not edit anything. The repository is in your current directory.\n"
             "The planner who must plan this goal will rely on what you gather, so they do not have to search the repository. Gather facts, do not judge or design.\n"
             f"Goal: {goal}\n\n"
-            "Find the files, functions and tests this goal touches, who calls them, what they import, how the code is laid out, the conventions to follow and how tests are run. Up to 40 facts.\n"
+            "Find the files, functions and tests this goal touches, who calls them, what they import, how the code is laid out, the conventions to follow and how tests are run. Up to 12 facts.\n"
             'Reply with ONLY one JSON object: {"facts":[{"file":"path","line":0,"quote":"one line copied exactly from that file","note":"what this line shows"}]}\n'
             "A fact whose quote is not found verbatim in the file is thrown away.")
 
