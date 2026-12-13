@@ -63,8 +63,10 @@ from flow_engine.plangit import (  # noqa: F401  (re-export: WIN_RESERVED/WIN_BA
 )
 from flow_engine.planprompts import (
     EARLIER,
+    GATE_RULES,
     PLAN_PROMPT,
     REFLECT,
+    RETRY_PROMPT,
     SAME_TWICE,
     STEP_PROMPT,
 )
@@ -1029,6 +1031,17 @@ def _handoff_facts(wt, acc, reflection, claimed):
     return "\n".join(lines)
 
 
+def _retry_prompt(ctx, step, wt, fb, same, hint):
+    """A retry is lean: the step in short, the acceptance command, what the worktree already changed, the failure, the journal once (no first-attempt
+    brief again: the agent already has it in its worktree), and the stored recipe if any."""
+    stat = git(wt, "diff", "--stat", "HEAD", check=False).stdout.strip()[-800:]
+    changes = "\n".join(x for x in (stat, f"Files touched: {', '.join(_touched(wt)) or 'none'}") if x)
+    earlier = journal.brief(ctx.pid, step["id"], limit=600)
+    return RETRY_PROMPT.format(id=step["id"], title=step["title"], step=step["prompt"][:600], acceptance=step["acceptance"] or "none", changes=changes, fb=fb,
+                               journal=f"{EARLIER}\n{earlier}\n" if earlier else "", recipe=f"Worked before for the same failure:\n{hint}\n" if hint else "",
+                               same=f"{SAME_TWICE}\n" if same else "", rules=GATE_RULES, reflect=REFLECT)
+
+
 def _tagged(text, wt):
     """A reflection as the journal stores it: each citation the harness cannot find in the worktree is tagged, none dropped."""
     return claims.tag_citations(text or "", str(wt)) if text else text
@@ -1055,7 +1068,8 @@ def do_step(ctx, step, rescues_used=0):
     if allow_outside:
         files_txt += f" (also allowed: {', '.join(allow_outside)})"
     base_prompt = STEP_PROMPT.format(goal=ctx.plan["goal"], id=sid, title=step["title"], reason=step["reason"], files=files_txt,
-                                     prompt=step["prompt"], analysis=method.step_brief(ctx.plan), deps=dep_txt + note, acceptance=step["acceptance"] or "none")
+                                     prompt=step["prompt"], analysis=method.step_brief(ctx.plan), deps=dep_txt + note, acceptance=step["acceptance"] or "none",
+                                     rules=GATE_RULES)
     base_prompt = bridge.recall(f"{step['title']} {step['prompt'][:200]}", root=ctx.plan.get("repo")) + base_prompt
     # the worktree was just made fresh: an earlier run, retry or rescue of this step left its attempts in the journal, so the agent is told them
     prior = journal.read(ctx.pid, sid)
@@ -1114,8 +1128,7 @@ def do_step(ctx, step, rescues_used=0):
             journal.append(ctx.pid, sid, {"n": n, "status": "stuck"})
             break
         hint = bridge.get_recipe(failed_names)  # reflection: what fixed this kind of failure before
-        prompt = (f"{base_prompt}\n\nYour previous attempt did not pass the automated checks. Fix this:\n{fb}" + (f"\n\n{SAME_TWICE}" if streak == 2 else "")
-                  + f"\n\n{REFLECT}" + (f"\n\nWorked before for the same failure:\n{hint}" if hint else ""))
+        prompt = _retry_prompt(ctx, step, str(wt), fb, streak == 2, hint)
         if hint:
             ev["recipe_used"] = failed_names
     ev.update(summary=redact(summary)[:1200], duration_s=round(time.time() - t0, 1),
