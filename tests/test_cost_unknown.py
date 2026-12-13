@@ -135,3 +135,12 @@ def test_cost_text_is_the_known_total_and_names_unknown_calls_as_a_lower_bound()
     assert plan._cost_text({"cost_usd": 0.1, "plan_cost_usd": 0.2}) == "$0.3000"
     text = plan._cost_text({"cost_usd": 0.0, "plan_cost_usd": 0.0, "cost_unknown_calls": 2})
     assert text.startswith("$0.0000") and "cận dưới" in text and "2 lượt" in text
+
+
+def test_four_part_price_rejects_a_non_finite_cache_rate():
+    # the constructor path checked only input and output: a nan/inf cache rate was accepted and billed nowhere
+    from flow_engine.cost import PricingTable
+
+    for bad in ((1.0, float("nan"), 1.0, 2.0), (1.0, 1.0, float("inf"), 2.0), (1.0, -1.0, 1.0, 2.0)):
+        with pytest.raises(ValueError, match="needs finite"):
+            PricingTable({"m": bad})

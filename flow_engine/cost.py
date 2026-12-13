@@ -55,7 +55,8 @@ def _rate_tuple(value: object, what: str = "price") -> tuple[float, float]:
     if len(parts) == 2:
         return _finite_rate(what, (parts[0], parts[1]), value)
     if len(parts) == 4:  # apiprice form (input, cache_read, cache_create, output): cache is billed at the input rate here
-        return _finite_rate(what, (parts[0], parts[3]), value)
+        _finite_rate(what, parts, value)  # every part, the cache rates too (the env path already checks all four)
+        return (parts[0], parts[3])
     raise ValueError(f"{what} needs 2 (input,output) or 4 (input,cache_read,cache_create,output) numbers")
 
 
