@@ -228,12 +228,12 @@ def test_tag_citations_marks_only_unverified(tmp_path):
 
 def test_handoff_is_stored_in_state(env):
     env.script([step("s1", files=["a.py"], acc="test -f a.py")],
-               {"s1": {"files": {"a.py": "x = 1\n"}, "reply": 'Wrote it. a.py:1 "x = 1" and a.py:1 "not here"'}})
+               {"s1": {"files": {"a.py": "x = 1\n"}, "reply": 'REFLECTION: wrote it. a.py:1 "x = 1" and a.py:1 "not here"'}})
     pid = plan.create("g")
     assert plan.approve(pid, wait_for=True) == "done"
     st = json.loads((env.home / "plans" / pid / "state.json").read_text(encoding="utf-8"))
     h = st["steps"]["s1"]["handoff"]
-    assert h["step"] == "s1" and "Wrote it" in h["summary"]
+    assert h["step"] == "s1" and "Changed files: a.py." in h["summary"] and "REFLECTION: wrote it" in h["summary"]  # facts first, then the agent's own REFLECTION line
     assert [(c["file"], c["line"], c["quote"], c["verified"]) for c in h["citations"]] == [
         ("a.py", 1, "x = 1", True), ("a.py", 1, "not here", False)]
 

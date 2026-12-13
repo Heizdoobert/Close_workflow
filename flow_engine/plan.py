@@ -1011,6 +1011,24 @@ def _handoff_text(ev):
     return claims.render_handoff(h) if h else ev.get("summary", "")[:500]
 
 
+def _handoff_facts(wt, acc, reflection, claimed):
+    """What a dependent step is told about a finished step, built from facts: the files it changed, the acceptance result, and the agent's own
+    REFLECTION and CLAIM lines (its narration is not passed on). Citations in the reflection are verified by claims.build_handoff, not here."""
+    files = _touched(str(wt))
+    lines = [f"Changed files: {', '.join(files) or 'none'}."]
+    if acc is None:
+        lines.append("Acceptance: not run.")
+    elif not acc.get("cmd"):
+        lines.append("Acceptance: none.")
+    else:
+        lines.append(f"Acceptance `{acc['cmd'][:200]}`: {'PASS' if acc['ok'] else 'FAIL'}.")
+    if reflection:
+        lines.append(reflection)
+    if claimed:
+        lines.append(f"Agent claimed: {claimed}.")
+    return "\n".join(lines)
+
+
 def _tagged(text, wt):
     """A reflection as the journal stores it: each citation the harness cannot find in the worktree is tagged, none dropped."""
     return claims.tag_citations(text or "", str(wt)) if text else text
@@ -1045,6 +1063,7 @@ def do_step(ctx, step, rescues_used=0):
     if prior:
         base_prompt = f"{EARLIER}\n{journal.brief(ctx.pid, sid)}\n\n{base_prompt}"
     prompt, passed, summary, error, first_fail, failed_names = base_prompt, False, "", "", "", ""
+    acc_last = None  # the acceptance result of the newest attempt: the handoff is built from it
     if streak >= 2:
         prompt += f"\n\n{SAME_TWICE}"
     for n in range(1, int(os.environ.get("FLOW_RETRIES", "2")) + 2):
@@ -1073,6 +1092,7 @@ def do_step(ctx, step, rescues_used=0):
         if reflection:
             ev["reflection"] = reflection
         acc = accept(step, str(wt))  # first: a test that writes a key-shaped file must be seen by the secrets gate that runs after it
+        acc_last = acc
         ev["claimed"] = _claim(res.text)
         g = gate.run_gates(str(wt), allowed=list(step["files"]) + list(step.get("allow_outside") or []))
         ev["attempts"].append({"n": n, "gates": _gate_line(g), "gates_ok": g["ok"], "acceptance": acc})
@@ -1098,7 +1118,8 @@ def do_step(ctx, step, rescues_used=0):
                   + f"\n\n{REFLECT}" + (f"\n\nWorked before for the same failure:\n{hint}" if hint else ""))
         if hint:
             ev["recipe_used"] = failed_names
-    ev.update(summary=redact(summary)[:1200], duration_s=round(time.time() - t0, 1), handoff=claims.build_handoff(sid, summary, str(wt)))
+    ev.update(summary=redact(summary)[:1200], duration_s=round(time.time() - t0, 1),
+              handoff=claims.build_handoff(sid, _handoff_facts(wt, acc_last, ev.get("reflection", ""), ev.get("claimed")), str(wt)))
     # a code-level failure happened: keep the lesson (API errors are not lessons); a failure never overwrites a recipe that worked
     if first_fail and failed_names and (passed or not bridge.get_recipe(failed_names)):
         bridge.record_recipe(failed_names, redact(f"step '{step['title'][:60]}': {'fixed after' if passed else 'still failing after'} {len(ev['attempts'])} attempts; first failure {first_fail[:300]}"))

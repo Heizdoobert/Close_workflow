@@ -164,7 +164,7 @@ def test_where_text_stays_under_the_limit_for_a_big_plan(tmp_path):
 
 def test_unverified_citation_tagged_in_next_step_prompt(env, prompts):
     env.script([step("s1", files=["a.py"], acc="test -f a.py"), step("s2", deps=["s1"], files=["b.txt"], acc="test -f b.txt")],
-               {"s1": {"files": {"a.py": "x = 1\n"}, "reply": 'Done. See a.py:1 "NOT IN THE FILE"'},
+               {"s1": {"files": {"a.py": "x = 1\n"}, "reply": 'REFLECTION: done. See a.py:1 "NOT IN THE FILE"'},
                 "s2": {"files": {"b.txt": "y\n"}}})
     pid = plan.create("g")
     assert plan.approve(pid, wait_for=True) == "done"
