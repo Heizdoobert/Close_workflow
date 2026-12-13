@@ -283,3 +283,58 @@ def test_results_json_keeps_turns_and_denied(bench_dir, monkeypatch):
     assert res['tasks']['t1']['turns'] == 2
     assert res['tasks']['t1']['denied'] == 1
     assert 'events' not in res['tasks']['t1']
+
+
+@pytest.fixture
+def replay_repo(tmp_path, monkeypatch):
+    """A git repo with two committed bench tasks (t1 passes, t2 fails) and a committed tests/ dir."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('FLOW_BENCH_UNSANDBOXED', '1')
+    for name, body in (('t1', 'exit 0'), ('t2', 'exit 1'), ('t3', 'grep -q ok tests/check.txt')):
+        d = tmp_path / 'harness' / 'bench' / name
+        d.mkdir(parents=True)
+        (d / 'task.md').write_text('do it', encoding='utf-8')
+        (d / 'accept.sh').write_text(body, encoding='utf-8')
+    (tmp_path / 'tests').mkdir()
+    (tmp_path / 'tests' / 'check.txt').write_text('ok\n', encoding='utf-8')
+    subprocess.run(['git', 'init', '-q'], cwd=tmp_path, check=True)
+    subprocess.run(['git', 'add', '-A'], cwd=tmp_path, check=True)
+    subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'bench'], cwd=tmp_path, check=True)
+    return tmp_path
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: runs accept.sh via bash")
+def test_replay_ignores_a_worktree_edit_to_accept_sh(replay_repo, capsys):
+    (replay_repo / 'harness' / 'bench' / 't1' / 'accept.sh').write_text('exit 1', encoding='utf-8')  # uncommitted edit
+    assert bench.cmd_replay(['HEAD']) == 1  # t2 fails, so the run is not all-pass
+    sha = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=replay_repo, capture_output=True, text=True, check=True).stdout.strip()
+    res = json.loads((replay_repo / 'harness' / 'replay' / f'{sha}.json').read_text(encoding='utf-8'))
+    assert res['tasks']['t1']['accept_exit'] == 0  # the committed accept.sh won
+    assert res['tasks']['t2']['accept_exit'] == 1
+    out = capsys.readouterr().out
+    assert 'replay t1 rc=0' in out and 'replay t2 rc=1' in out
+    assert out.splitlines()[-1] == 'NEXT: flow-task bench run'
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: runs accept.sh via bash")
+def test_replay_uses_the_ref_tests_not_the_worktree_copy(replay_repo):
+    (replay_repo / 'tests' / 'check.txt').write_text('bad\n', encoding='utf-8')  # worktree edit
+    assert bench.cmd_replay(['HEAD']) == 1
+    sha = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=replay_repo, capture_output=True, text=True, check=True).stdout.strip()
+    res = json.loads((replay_repo / 'harness' / 'replay' / f'{sha}.json').read_text(encoding='utf-8'))
+    assert res['tasks']['t3']['accept_exit'] == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: runs accept.sh via bash")
+def test_replay_failing_task_gives_nonzero_rc(replay_repo):
+    assert bench.cmd_replay(['HEAD']) == 1
+
+
+def test_replay_refuses_an_unknown_ref(replay_repo):
+    with pytest.raises(bench.BenchError, match='unknown git ref'):
+        bench.cmd_replay(['no-such-ref-xyz'])
+
+
+def test_replay_needs_a_ref_argument(replay_repo):
+    with pytest.raises(bench.BenchError, match='usage'):
+        bench.cmd_replay([])
