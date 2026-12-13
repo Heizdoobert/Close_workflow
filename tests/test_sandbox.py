@@ -536,3 +536,42 @@ def test_limits_set_but_blank_raises_and_unset_stays_off(raw, tmp_path, monkeypa
 def test_limits_reject_whitespace_inside_keys_and_values(raw):
     with pytest.raises(ValueError, match="FLOW_SANDBOX_LIMITS"):
         sandbox.limits_argv(raw)
+
+
+@pytest.mark.parametrize("raw", ["cpu=²", "nproc=٣", "as=٣g", "fsize=²m"])
+def test_limits_reject_non_ascii_digits_with_the_prefixed_message(raw):
+    with pytest.raises(ValueError, match="FLOW_SANDBOX_LIMITS"):
+        sandbox.limits_argv(raw)
+
+
+def test_limits_accept_the_rlimit_maximum_and_reject_one_more():
+    top = 2 ** 63 - 1
+    assert sandbox.limits_argv(f"cpu={top}") == ["prlimit", f"--cpu={top}", "--"]
+    assert sandbox.limits_argv(f"as={2 ** 33 - 1}g") == ["prlimit", f"--as={(2 ** 33 - 1) * 2 ** 30}", "--"]
+    with pytest.raises(ValueError, match="FLOW_SANDBOX_LIMITS"):
+        sandbox.limits_argv(f"cpu={top + 1}")
+    with pytest.raises(ValueError, match="FLOW_SANDBOX_LIMITS"):
+        sandbox.limits_argv("as=8589934592g")
+
+
+def test_limits_size_suffix_is_case_insensitive_and_zero_is_rejected():
+    assert sandbox.limits_argv("as=2G,fsize=512k") == ["prlimit", "--as=2147483648", "--fsize=524288", "--"]
+    for raw in ("as=0g", "fsize=0", "as=0k"):
+        with pytest.raises(ValueError, match="FLOW_SANDBOX_LIMITS"):
+            sandbox.limits_argv(raw)
+
+
+@pytest.mark.parametrize("raw", ["cpu=60 ", "cpu=60　", "cpu=60\x0b", "cpu=60\r", "as=2g "])
+def test_limits_reject_unicode_whitespace_too(raw):
+    with pytest.raises(ValueError, match="whitespace"):
+        sandbox.limits_argv(raw)
+
+
+def test_limits_set_but_prlimit_missing_raises_runtime_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    monkeypatch.setenv("FLOW_SANDBOX_LIMITS", "cpu=60")
+    monkeypatch.setattr(sandbox.shutil, "which", lambda name: None if name == "prlimit" else "/bin/" + name)
+    with pytest.raises(RuntimeError, match="prlimit"):
+        sandbox.wrap(["x"], str(wt))

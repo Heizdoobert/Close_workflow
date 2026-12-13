@@ -320,12 +320,12 @@ def limits_argv(raw):
             raise ValueError(f"FLOW_SANDBOX_LIMITS: bad entry {item.strip()!r} (keys: {', '.join(_LIMIT_KEYS)}, each once)")
         seen.add(key)
         if key in ("as", "fsize"):
-            m = re.fullmatch(r"(\d+)([kmgKMG]?)", val)
+            m = re.fullmatch(r"([0-9]+)([kmgKMG]?)", val)  # ASCII only: \d and isdigit() also match other scripts' digits
             if not m:
                 raise ValueError(f"FLOW_SANDBOX_LIMITS: {key} needs a size such as 2g or 100m, got {val!r}")
             n = int(m.group(1)) * _SIZE_UNITS[m.group(2).lower()]
         else:
-            if not val.isdigit():
+            if not re.fullmatch(r"[0-9]+", val):
                 raise ValueError(f"FLOW_SANDBOX_LIMITS: {key} needs a whole number, got {val!r}")
             n = int(val)
         if not 0 < n <= _LIMIT_MAX:
