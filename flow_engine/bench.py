@@ -107,15 +107,30 @@ def _sandboxed():
     return sandbox.available() is not None and os.environ.get('FLOW_GATE_SANDBOX') != '0'
 
 
+def exit_class(rc, sandboxed=True):
+    """Name an accept.sh exit code: pass, fail (1..123), timeout (124 or -1), killed (>=128 or a negative signal), no_sandbox."""
+    if rc == 0:
+        return 'pass'
+    if rc in (124, -1):
+        return 'timeout'
+    if rc >= 128 or rc < -1:
+        return 'killed'
+    if not sandboxed:
+        return 'no_sandbox'
+    return 'fail'
+
+
 def _accept(accept_path, repo, home):
-    """Run one accept.sh in repo (claude=False sandbox when usable). Returns (rc, output); rc -1 = timeout."""
-    argv = sandbox.wrap(['bash', accept_path], str(repo), claude=False) if _sandboxed() else ['bash', accept_path]
+    """Run one accept.sh in repo (claude=False sandbox when usable). Returns (rc, output, exit_class); rc -1 = timeout."""
+    sandboxed = _sandboxed()
+    argv = sandbox.wrap(['bash', accept_path], str(repo), claude=False) if sandboxed else ['bash', accept_path]
     env = {'PATH': os.environ.get('PATH', ''), 'HOME': str(home), 'LANG': 'C.UTF-8'}
     try:
         p = subprocess.run(argv, cwd=str(repo), capture_output=True, text=True, timeout=300, env=env)
-        return p.returncode, (p.stdout or '') + (p.stderr or '')
+        rc, out = p.returncode, (p.stdout or '') + (p.stderr or '')
     except subprocess.TimeoutExpired:
-        return -1, 'accept.sh timeout'
+        rc, out = -1, 'accept.sh timeout'
+    return rc, out, exit_class(rc, sandboxed)
 
 
 def run_task(task_dir, n):
@@ -133,10 +148,10 @@ def run_task(task_dir, n):
                                      trace)
         latency_ms = int((time.monotonic() - t0) * 1000)
         _relative_events(events, repo)
-        rc, out = _accept(str((task_dir / 'accept.sh').resolve()), repo, tmp)
+        rc, out, cls = _accept(str((task_dir / 'accept.sh').resolve()), repo, tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    return {'reward': 1 if rc == 0 else 0, 'accept_exit': rc, 'cost_usd': round(cost, 6), 'tokens': tok, 'ok': res.ok,
+    return {'reward': 1 if rc == 0 else 0, 'accept_exit': rc, 'exit_class': cls, 'cost_usd': round(cost, 6), 'tokens': tok, 'ok': res.ok,
             'error': (res.error or '')[:200], 'backend': res.backend, 'out': out[-2000:], 'trace': trace, 'events': events,
             'turns': _max_turn(events), 'denied': sum(1 for ev in events if ev.get('denied') is True),
             'latency_ms': latency_ms, 'claims_verified': bool(res.ok) == (rc == 0)}
@@ -234,8 +249,8 @@ def cmd_replay(rest):
         if (ref_dir / 'tests').is_dir():
             shutil.copytree(ref_dir / 'tests', repo / 'tests')
         for d in todo:
-            rc, out = _accept(str(d / 'accept.sh'), repo, tmp)
-            results[d.name] = {'accept_exit': rc, 'reward': 1 if rc == 0 else 0}
+            rc, out, cls = _accept(str(d / 'accept.sh'), repo, tmp)
+            results[d.name] = {'accept_exit': rc, 'exit_class': cls, 'reward': 1 if rc == 0 else 0}
             print(f"replay {d.name} rc={rc}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

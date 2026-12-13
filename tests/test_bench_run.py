@@ -338,3 +338,31 @@ def test_replay_refuses_an_unknown_ref(replay_repo):
 def test_replay_needs_a_ref_argument(replay_repo):
     with pytest.raises(bench.BenchError, match='usage'):
         bench.cmd_replay([])
+
+
+@pytest.mark.parametrize('rc, sandboxed, want', [
+    (0, True, 'pass'), (0, False, 'pass'),
+    (1, True, 'fail'), (123, True, 'fail'),
+    (124, True, 'timeout'), (-1, True, 'timeout'),
+    (128, True, 'killed'), (137, True, 'killed'), (-9, True, 'killed'),
+    (1, False, 'no_sandbox'), (124, False, 'timeout'),
+])
+def test_exit_class_names_the_outcome(rc, sandboxed, want):
+    assert bench.exit_class(rc, sandboxed) == want
+
+
+def test_run_task_records_exit_class_no_sandbox(bench_dir, monkeypatch):
+    monkeypatch.setattr(bench.sandbox, 'available', lambda: None)
+    r = bench.run_task(bench.BENCH / 't2', 1)
+    assert r['accept_exit'] == 1 and r['exit_class'] == 'no_sandbox'
+    assert bench.run_task(bench.BENCH / 't1', 1)['exit_class'] == 'pass'
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: runs accept.sh via bash")
+def test_replay_records_exit_class(replay_repo, monkeypatch):
+    monkeypatch.setattr(bench.sandbox, 'available', lambda: None)
+    bench.cmd_replay(['HEAD'])
+    sha = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=replay_repo, capture_output=True, text=True, check=True).stdout.strip()
+    res = json.loads((replay_repo / 'harness' / 'replay' / f'{sha}.json').read_text(encoding='utf-8'))
+    assert res['tasks']['t1']['exit_class'] == 'pass'
+    assert res['tasks']['t2']['exit_class'] == 'no_sandbox'
