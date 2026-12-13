@@ -19,10 +19,11 @@ Why: {reason}
 Files you are expected to touch: {files}
 Instructions: {prompt}
 Do not rename, move or delete a path, or remove a public function/class other code uses, unless it is in your files list (check callers with Grep first).
-Finish the work: no stubs (a function that only passes), no TODO or debug leftovers, no swallowed exceptions, no test without an assertion, no eval/shell=True/SQL built from strings.
-{deps}Acceptance check (it will be run for you afterwards): {acceptance}
-When finished, verify your own work, then reply in 2-4 sentences: what you changed and what the check showed. Do not commit. Do not touch anything outside this directory. When you cite code, write it as file:line "verbatim quote" with the quote copied exactly from that line; a citation the harness cannot find is marked [UNVERIFIED] for the steps after you.
-End your reply with one line that is exactly 'CLAIM: PASS' if the acceptance check passes in this directory now, or 'CLAIM: FAIL' if it does not."""
+Finish the work: no stubs (a function that only passes), no TODO or debug leftovers, no swallowed exceptions, no test without an assertion, no eval/shell=True/SQL built from strings. Do not stop until the change is complete.
+The constraints gate fails a step that adds skip, xfail, noqa, type: ignore, nosec or gitleaks:allow markers, that deletes a test file or an assert, or that leaves a secret in the diff. Do not add any of them.
+{deps}The harness runs this acceptance command itself after you, in this directory under bash, with this interpreter: {acceptance}
+When finished, reply in 2-4 sentences: what you changed. Do not commit. Do not touch anything outside this directory. When you cite code, write it as file:line "verbatim quote" with the quote copied exactly from that line; a citation the harness cannot find is marked [UNVERIFIED] for the steps after you.
+End your reply with one line that is exactly 'CLAIM: PASS' if you believe the acceptance command exits 0 in this directory now, or 'CLAIM: FAIL' if not. The harness compares this line with its own result (claims.machine_check), so it stays."""
 
 
 EARLIER = "Earlier attempts at this step (do not repeat what failed):"

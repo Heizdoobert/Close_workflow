@@ -1,0 +1,18 @@
+"""A1: the step prompt no longer asks the agent to run the tests itself; it names what the constraints gate rejects and keeps the CLAIM line."""
+
+from flow_engine import plan, planprompts
+
+
+def test_step_prompt_does_not_ask_the_agent_to_run_the_tests_itself():
+    assert "verify your own work" not in planprompts.STEP_PROMPT
+    assert "Do not stop until the change is complete." in planprompts.STEP_PROMPT
+
+
+def test_step_prompt_names_what_the_constraints_gate_rejects():
+    for rule in ("skip", "xfail", "noqa", "type: ignore", "nosec", "gitleaks:allow", "deletes a test file", "an assert"):
+        assert rule in planprompts.STEP_PROMPT, rule
+
+
+def test_step_prompt_keeps_the_claim_line_because_the_harness_reads_it():
+    assert "CLAIM: PASS" in planprompts.STEP_PROMPT
+    assert plan._claim("done\nCLAIM: PASS") == "PASS"  # plan.py consumes it (claims.machine_check compares it)
