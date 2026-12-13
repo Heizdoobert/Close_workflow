@@ -59,18 +59,18 @@ và ghi lý do trong CHANGELOG.
 - secrets: `flow_engine/gate.py:139` (`secrets_builtin`), `flow_engine/secrets.py:68` (`detect_secrets`)
 - constraints and weakened bar: `flow_engine/gate.py:81` (`constraints`)
 - blast radius: `flow_engine/gate.py:150` (`blast_radius`)
-- security and code-verify: `flow_engine/audit.py:54` (`hardening`), `flow_engine/audit.py:169` (`verify`)
-- claims file:line and pins: `flow_engine/audit.py:132` (`claims`)
-- answer not in the schema: `not_run`, see `flow_engine/method.py:169` (`parse_review`) and `flow_engine/method.py:270` (`parse_persona`)
+- security and code-verify: `flow_engine/audit.py:54` (`hardening`), `flow_engine/audit.py:169` (`verify`). A hard finding blocks: retry of the step and a SHIP blocker. A soft finding is a recommendation only.
+- claims file:line and pins: `flow_engine/audit.py:132-165` (`claims`) checks only that the cited file exists, the line is within its length, and the pin appears in a manifest. It does not check what the text says.
+- answer not in the schema: `not_run`, `flow_engine/method.py:174` (`parse_review`) and `flow_engine/method.py:270` (`parse_persona`)
 - merge decision: `flow_engine/method.py:295` (`decide`)
 
-(b) Judgment zones. A model's view counts only with evidence attached:
-- review and persona finding text: kept only for files in the diff, `flow_engine/method.py:169` and `flow_engine/method.py:270`
-- root cause and spec: the harness cannot verify them, so they are reported as MỘT PHẦN, `flow_engine/method.py:39` (`problems`)
+(b) Judgment zones. A model's view is used only with evidence attached:
+- review and persona finding text: a finding is kept only when its file is in the diff (`flow_engine/method.py:178`, `flow_engine/method.py:270`). Its line and text are not verified.
+- root cause and spec: presence is checked and the row says MỘT PHẦN (`flow_engine/method.py:222`). Truth is not checked; `flow_engine/method.py:39` (`problems`) checks only the research citations.
 - interview confidence: the agent's own number, `flow_engine/interview.py:148` (`_parse`)
 - scout note: unverified text; only the quote is checked, `flow_engine/method.py:133` (`parse_scout`)
-- planner decomposition: checked for shape and acceptance rules only, `flow_engine/plan.py:339` (`create`)
-- claims_llm verdict: blocks only when marked verifiable, `flow_engine/claims_llm.py:85` (`review`)
+- planner decomposition: checked for shape and acceptance rules only, `flow_engine/plan.py:142` (`validate`), called from `flow_engine/plan.py:394` (`create`)
+- claims_llm verdict: the model's verdict is produced at `flow_engine/claims_llm.py:85` (`review`). It blocks only when the verdict is mismatch and verifiable is true (`flow_engine/method.py:351-353`); otherwise it is a recommendation.
 
 (c) Convention. Any claim not backed by a citation or check output is marked `[UNVERIFIED]`.
 Missing evidence goes to the user as a question. It is never guessed.
