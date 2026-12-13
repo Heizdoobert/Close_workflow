@@ -3,6 +3,7 @@
 import json
 import os
 import pathlib
+import re
 
 import pytest
 from test_plan import env, step  # noqa: F401  (env: shared fake-agent fixture)
@@ -450,16 +451,16 @@ def test_legacy_record_with_a_sentinel_run_does_not_crash():
 def test_a_control_byte_makes_every_citation_unverified(tmp_path):
     """Fail closed: a NUL (or another C0 byte) anywhere in the text marks every citation in it unverified, whatever its position."""
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
-    for text in [':\x00a.py:1 "x = 1"', 'x\x00a.py:1 "x = 1"', 'a.py:1 "x = 1" and later \x00 more text']:
+    for text in [' \x00a.py:1 "x = 1"', 'x\x00a.py:1 "x = 1"', 'a.py:1 "x = 1" and later \x00 more text']:
         h = claims.build_handoff("s1", text, str(tmp_path))
         assert h["citations"] and not any(c["verified"] for c in h["citations"]), repr(text)
         out = claims.render_handoff(h)
         assert "[UNVERIFIED]" in out and "\x00" not in out and "\u2400" in out, repr(text)
 
 
-def test_a_control_byte_shows_as_a_visible_marker(tmp_path):
+def test_a_control_byte_is_removed_and_counted_in_the_text(tmp_path):
     h = claims.build_handoff("s1", "step a\x00b done", str(tmp_path))
-    assert claims.render_handoff(h) == "step a\u2400b done"
+    assert claims.render_handoff(h) == "step ab done [1 control chars removed \u2400]"
 
 
 def test_a_secret_split_by_a_nul_is_redacted_in_render_and_json(tmp_path):
@@ -468,4 +469,54 @@ def test_a_secret_split_by_a_nul_is_redacted_in_render_and_json(tmp_path):
     dumped = json.dumps(h)
     for text in (out, dumped):
         assert "AAAA" not in text and "BBBB1234567890" not in text, text
+    assert "[REDACTED]" in out
+
+
+INVIS_CHARS = ["\x01", "\x00", "\x07", "\x7f", "\x9b", "\r", "\u200b", "\ufeff", "\u202e"]
+
+
+@pytest.mark.parametrize("c", INVIS_CHARS)
+@pytest.mark.parametrize("place", ["path", "after_ext", "quote", "before", "far"])
+def test_an_invisible_char_in_any_place_leaves_every_citation_unverified(tmp_path, c, place):
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    text = {
+        "path": f'a{c}.py:1 "x = 1"',
+        "after_ext": f'a.py{c}:1 "x = 1"',
+        "quote": f'a.py:1 "x{c} = 1"',
+        "before": f'{c}a.py:1 "x = 1"',
+        "far": f'a.py:1 "x = 1" and later {c}',
+    }[place]
+    h = claims.build_handoff("s1", text, str(tmp_path))
+    assert h["citations"] and not any(x["verified"] for x in h["citations"]), text
+    out = claims.render_handoff(h)
+    assert "[UNVERIFIED]" in out and "[1 control chars removed \u2400]" in out, repr(out)
+    assert not any(ch in out for ch in INVIS_CHARS if ch not in "\r"), repr(out)
+    assert "\r" not in out
+    assert not re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\ufeff]", h["summary"]), repr(h["summary"])
+
+
+def test_a_big_run_of_control_bytes_is_counted_and_the_cap_holds(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    h = claims.build_handoff("s1", "sk-AAAA" + "\x00" * 5000 + "BBBB1234567890 and a.py:1 \"x = 1\"", str(tmp_path))
+    out = claims.render_handoff(h)
+    assert "[5000 control chars removed \u2400]" in out
+    assert "AAAA" not in out and "BBBB1234567890" not in out and "[REDACTED]" in out
+    assert len(out) <= 1500
+
+
+def test_clean_text_is_unchanged(tmp_path):
+    h = claims.build_handoff("s1", "step a done\n\tline two", str(tmp_path))
+    assert claims.render_handoff(h) == "step a done\n\tline two"
+
+
+@pytest.mark.parametrize("text, leak", [
+    ("key sk-AAAA\u200bBBBB1234567890 end", "BBBB1234567890"),
+    ("tok ghp_AAAA\x00BBBBCCCCDDDDEEEEFFFFGGGGHHHHIIII1234 end", "BBBBCCCC"),
+    ("-----BEGIN RSA PRIVATE KEY-----\nMIIab\x00cdef\n-----END RSA PRIVATE KEY-----", "cdef"),
+])
+def test_a_secret_split_by_an_invisible_char_is_redacted_in_render_and_json(tmp_path, text, leak):
+    h = claims.build_handoff("s1", text, str(tmp_path))
+    out = claims.render_handoff(h)
+    for shown in (out, json.dumps(h, ensure_ascii=False)):
+        assert leak not in shown, shown
     assert "[REDACTED]" in out

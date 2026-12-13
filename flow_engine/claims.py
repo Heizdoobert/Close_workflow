@@ -175,17 +175,11 @@ class Handoff(TypedDict):
 HANDOFF_SUMMARY = 500
 
 
-# C0 control bytes other than tab, newline and carriage return (\x01 is the sentinel, removed in _clean_text)
-CTRL = re.compile(r"[\x00\x02-\x08\x0b\x0c\x0e-\x1f]")
-MARK = "\u2400"  # SYMBOL FOR NULL: what a control byte shows as, so the reader sees what the agent wrote
-
-
-def _scan(text: str, wt: str | pathlib.Path) -> list[tuple[re.Match[str], bool, int, str]]:
-    """Each citation in text with its verdict, in order: (match, verified, line, quote). Fail closed: a control byte anywhere in the
-    text makes every citation in it unverified, since the byte can split a citation the agent did not write literally."""
+def _scan(text: str, wt: str | pathlib.Path, poisoned: bool = False) -> list[tuple[re.Match[str], bool, int, str]]:
+    """Each citation in text with its verdict, in order: (match, verified, line, quote). poisoned (the text held invisible bytes, see
+    _normalize) makes every citation unverified: a removed byte may have split a citation the agent did not write literally."""
     cache: dict[str, list[str]] = {}
     out = []
-    poisoned = CTRL.search(text) is not None
     for m in CITE_REF.finditer(text):
         want = _line_no(m.group(2)) or 0
         quote = m.group(3) or ""
@@ -210,11 +204,7 @@ def _inline(raw: str, verdict: Callable[[int], bool], cut: int | None) -> tuple[
         parts += [raw[last:m.start()], f"{SENTINEL}{i}{SENTINEL}"]
         last = m.end()
     parts.append(raw[last:])
-    joined = "".join(parts)
-    plain = CTRL.sub("", joined)
-    masked = redact(plain)
-    if masked == plain:  # nothing to redact: keep the control bytes in place, they are shown as MARK below
-        masked = joined
+    masked = redact("".join(parts))
     out: list[str] = []
     shown: list[int] = []
     size, stop = 0, False
@@ -228,14 +218,14 @@ def _inline(raw: str, verdict: Callable[[int], bool], cut: int | None) -> tuple[
         if stop or idx is None or idx != len(shown) or idx >= len(matches):
             stop = True
             continue
-        piece = _guard(matches[idx].group(0)) + ("" if verdict(idx) else " [UNVERIFIED]")
+        piece = redact(matches[idx].group(0)) + ("" if verdict(idx) else " [UNVERIFIED]")
         if cut is not None and size + len(piece) > cut:
             stop = True
             continue
         out.append(piece)
         size += len(piece)
         shown.append(idx)
-    return _guard("".join(out)), shown
+    return redact("".join(out)), shown
 
 
 HANDOFF_LISTED = 10  # citations listed after the summary, and stored beyond the inline ones
@@ -297,33 +287,34 @@ def _tail(cites: list[Citation], more: int, more_unverified: int, room: int) -> 
         n -= 1
 
 
-def _guard(text: str) -> str:
-    """Display form of text that may hold control bytes. Redaction runs on the text without them, so a secret split by a control byte
-    is still one secret. When redaction changes nothing, each control byte shows in place as MARK; when it does, the redacted text is
-    shown with one MARK per byte after it (the positions are lost, the count is not)."""
-    plain = CTRL.sub("", text)
-    shown = redact(plain)
-    if shown == plain:
-        return CTRL.sub(MARK, text)
-    n = len(text) - len(plain)
-    return shown + (" " + MARK * n if n else "")
+INVIS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]")  # not text: C0 except \n \t, DEL, C1,
+# soft hyphen, zero-width and bidi format characters. Removed first, so nothing downstream (scan, redaction, sentinels) sees them.
+NOTE_RE = re.compile(r" \[\d+ control chars removed \u2400\]$")
+
+
+def _normalize(value: Any) -> tuple[str, int]:
+    """The text without invisible bytes, and how many were removed. Every removal is noted in the text, and the citations in such a text
+    are unverified: a removed byte may have split a citation the agent did not write literally."""
+    clean, n = INVIS.subn("", _s(value))
+    return clean, n
+
+
+def _note(n: int) -> str:
+    return f" [{n} control chars removed \u2400]" if n else ""
 
 
 def _show(value: Any) -> str:
-    """Display text for a stored value; verdicts were made on the raw text."""
-    return _guard(_s(value))
-
-
-def _clean_text(value: Any) -> str:
-    """Agent text with the sentinel byte removed (a sentinel in agent text would read as a citation marker). Control bytes are kept:
-    the scan sees them and every citation in such text is unverified."""
-    return _s(value).replace(SENTINEL, "")
+    """Display text for a stored value: invisible bytes removed, then redacted (so a secret split by one is still redacted)."""
+    return redact(_normalize(value)[0])
 
 
 def _build(step: str, text: str, wt: str | pathlib.Path, cut: int | None) -> Handoff:
-    raw = _clean_text(text).strip()
-    scan = _scan(raw, wt)
-    summary, shown = _inline(raw, lambda i: scan[i][1], cut)
+    clean, n = _normalize(text)
+    raw = clean.strip()  # a sentinel byte in agent text is removed by _normalize, so it can never read as a citation marker
+    note = _note(n)  # counts toward the cut and is never cut
+    scan = _scan(raw, wt, poisoned=n > 0)
+    summary, shown = _inline(raw, lambda i: scan[i][1], None if cut is None else cut - len(note))
+    summary += note
     keep = len(shown) + HANDOFF_LISTED
     cites: list[Citation] = [{"file": redact(m.group(1)), "line": line, "quote": redact(quote), "verified": ok} for m, ok, line, quote in scan[:keep]]
     rest = scan[keep:]
@@ -339,24 +330,30 @@ def build_handoff(step: str, text: str, wt: str | pathlib.Path) -> Handoff:
 
 def render_handoff(h: Handoff) -> str:
     """The summary as stored, then the citations that are not inline, capped at HANDOFF_TOTAL characters in all. Nothing is dropped silently:
-    the rest are counted, with how many are unverified.
+    the rest are counted, with how many are unverified. The control-byte note at the end of a summary is never cut.
     A record written before `shown` existed has a raw summary: there the citations are matched exactly (file, line, quote) against the stored
     verified ones, never by order, and any stored citation not found inline is listed."""
     cites: list[Citation] = [c for c in (h.get("citations") or []) if isinstance(c, dict)]
     summary_budget = HANDOFF_TOTAL - COUNT_LINE_RESERVE  # the count line always fits after the summary
-    if "shown" in h:  # a current record: the summary already carries its tags and redaction
+    if "shown" in h:  # a current record: the summary already carries its tags, note and redaction
         summary = _show(h.get("summary"))
         shown = _line_no(h["shown"]) or 0
-        if len(summary) > summary_budget:  # cut on a citation boundary; a citation cut off is listed, not inline
-            summary = _cut_summary(summary, summary_budget)
-            shown = min(shown, len([1 for _ in _atoms(summary)]))
+        note = NOTE_RE.search(summary)
+        tail_note = note.group(0) if note else ""
+        body, limit = summary[: len(summary) - len(tail_note)], summary_budget - len(tail_note)
+        if len(body) > limit:  # cut on a citation boundary; a citation cut off is listed, not inline
+            body = _cut_summary(body, limit)
+            shown = min(shown, len([1 for _ in _atoms(body)]))
+        summary = body + tail_note
         not_inline = cites[shown:]
         more, more_unverified = _line_no(h.get("more", 0)) or 0, _line_no(h.get("more_unverified", 0)) or 0
     else:
-        raw = _clean_text(h.get("summary"))  # old records were stored NUL-free
+        clean, n = _normalize(h.get("summary"))  # old records were stored NUL-free; any invisible byte makes the citations unverified
         verified = {(c["file"], _line_no(c["line"]), c["quote"]) for c in cites if c.get("verified")}
-        summary, shown = _inline(raw, lambda i: _legacy_key(raw, i) in verified, summary_budget)
-        done = {_legacy_key(raw, i) for i in shown}
+        note = _note(n)
+        summary, shown = _inline(clean, (lambda i: False) if n else (lambda i: _legacy_key(clean, i) in verified), summary_budget - len(note))
+        summary += note
+        done = {_legacy_key(clean, i) for i in shown}
         not_inline = [c for c in cites if (c["file"], _line_no(c["line"]), c["quote"]) not in done]
         more, more_unverified = 0, 0
     tail = _tail(not_inline, more, more_unverified, HANDOFF_TOTAL - len(summary))
