@@ -313,8 +313,7 @@ def limits_argv(raw):
     keys, empty entries and values that are not positive integers raise ValueError: nothing here reaches a shell."""
     flags, seen = [], set()
     for item in raw.split(","):
-        key, sep, val = item.strip().partition("=")
-        key, val = key.strip(), val.strip()
+        key, sep, val = item.partition("=")
         if not sep or key not in _LIMIT_KEYS or key in seen:
             raise ValueError(f"FLOW_SANDBOX_LIMITS: bad entry {item.strip()!r} (keys: {', '.join(_LIMIT_KEYS)}, each once)")
         seen.add(key)
@@ -339,12 +338,13 @@ def wrap(argv, workdir, claude: bool = True) -> list[str]:
     if name is None:
         raise RuntimeError("no usable sandbox backend")
     cmd = _BACKENDS[name].wrap(argv, workdir, claude=claude)
-    raw = os.environ.get("FLOW_SANDBOX_LIMITS", "").strip()
-    if not raw:
+    raw = os.environ.get("FLOW_SANDBOX_LIMITS")
+    if raw is None:  # unset: off; set but blank is an error, limits_argv rejects it
         return cmd
+    prefix = limits_argv(raw)
     if shutil.which("prlimit") is None:
         raise RuntimeError("FLOW_SANDBOX_LIMITS is set but prlimit (util-linux) is not installed")
-    return limits_argv(raw) + cmd
+    return prefix + cmd
 
 
 _warned = False

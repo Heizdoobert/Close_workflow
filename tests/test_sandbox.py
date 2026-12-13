@@ -518,3 +518,15 @@ def test_limits_reject_bad_input_with_value_error(raw, tmp_path, monkeypatch):
     monkeypatch.setenv("FLOW_SANDBOX_LIMITS", raw)
     with pytest.raises(ValueError, match="FLOW_SANDBOX_LIMITS"):
         sandbox.wrap(["x"], str(wt))
+
+
+@pytest.mark.parametrize("raw", ["", "   ", "\t"])
+def test_limits_set_but_blank_raises_and_unset_stays_off(raw, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    monkeypatch.setenv("FLOW_SANDBOX_LIMITS", raw)
+    with pytest.raises(ValueError, match="FLOW_SANDBOX_LIMITS"):
+        sandbox.wrap(["x"], str(wt))
+    monkeypatch.delenv("FLOW_SANDBOX_LIMITS")
+    assert sandbox.wrap(["x"], str(wt))[0] == "bwrap"
