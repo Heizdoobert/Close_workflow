@@ -53,10 +53,11 @@ def test_a_plan_approved_with_dirty_files_refuses_to_run_after_the_list_changes(
     assert plan.approve(pid, wait_for=True, allow_dirty=True) == "done"
     st = _state(env, pid)
     assert st["dirty_approved"] == ["?? scratch.txt"]
-    st["dirty_approved"] = []  # someone edits the recorded approval: the hash no longer matches
+    st.update(status="approved", dirty_approved=[])  # approved, not yet run: someone edits the recorded approval, the hash no longer matches
     (env.home / "plans" / pid / "state.json").write_text(json.dumps(st), encoding="utf-8")
     with pytest.raises(plan.PlanError, match="changed after approval"):
         plan.run(pid)
+    assert _state(env, pid)["status"] == "failed"
 
 
 def test_cli_approve_refuses_then_allow_dirty_flag_approves(env, capsys):
@@ -74,3 +75,47 @@ def test_clean_repo_approve_needs_no_flag_and_records_no_dirty_list(env):
     st = _state(env, pid)
     assert "dirty_approved" not in st
     assert st["plan_hash"] == plan._hash(json.loads((env.home / "plans" / pid / "plan.json").read_text(encoding="utf-8")))
+
+
+def _write_state(e, pid, st):
+    (e.home / "plans" / pid / "state.json").write_text(json.dumps(st, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def test_a_finished_plan_whose_approval_was_edited_is_refused_and_keeps_its_result(env):
+    pid = _dirty_plan(env)
+    assert plan.approve(pid, wait_for=True, allow_dirty=True) == "done"
+    st = _state(env, pid)
+    st["dirty_approved"] = []  # the approval is edited after the run finished
+    _write_state(env, pid, st)
+    path = env.home / "plans" / pid / "state.json"
+    before = path.read_bytes()
+    with pytest.raises(plan.PlanError, match="plan is done"):
+        plan.run(pid)
+    assert path.read_bytes() == before  # refused before the tamper guard writes: status, error, finished untouched
+    assert _state(env, pid)["status"] == "done"
+
+
+@pytest.mark.parametrize("status", ["done", "partial", "failed", "cancelled", "rejected", "superseded", "expired"])
+def test_a_terminal_plan_is_refused_before_any_write_even_when_tampered(env, status):
+    pid = _dirty_plan(env)
+    assert plan.approve(pid, wait_for=True, allow_dirty=True) == "done"
+    st = _state(env, pid)
+    st.update(status=status, error="kept", finished="kept-time")
+    st["dirty_approved"] = []
+    _write_state(env, pid, st)
+    path = env.home / "plans" / pid / "state.json"
+    before = path.read_bytes()
+    with pytest.raises(plan.PlanError, match=f"plan is {status}"):
+        plan.run(pid)
+    assert path.read_bytes() == before
+
+
+def test_a_done_plan_with_untouched_approval_is_still_refused_as_before(env):
+    pid = _dirty_plan(env)
+    assert plan.approve(pid, wait_for=True, allow_dirty=True) == "done"
+    path = env.home / "plans" / pid / "state.json"
+    before = path.read_bytes()
+    with pytest.raises(plan.PlanError, match="plan is done"):
+        plan.run(pid)
+    assert path.read_bytes() == before
+

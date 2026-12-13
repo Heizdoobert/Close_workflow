@@ -253,7 +253,7 @@ _ALLOWED = {
     "running": {"done", "partial", "failed", "cancelled", "awaiting_approval"},  # run end, cancel, recover give-up, approved patch no longer matches on a resumed run (_await_manual)
     "failed": {"approved"},  # retry
     "partial": {"approved"},  # retry
-    "done": {"approved", "failed"},  # reopen; run() on a done plan whose approval hash no longer matches (tamper guard runs before the status check)
+    "done": {"approved"},  # reopen only: run() refuses a finished plan before any write, so nothing moves done -> failed
     "superseded": {"approved"},  # reopen
     "expired": {"approved"},  # reopen
 }
@@ -1173,6 +1173,9 @@ def run(pid):
                                      or not state.get("plan_hash") or state["review_hash"] != _hash(plan)):
         lock.close()
         raise PlanError("the current plan version and hash must be approved before execution")
+    if state["status"] not in ("approved", "running"):  # refuse before the tamper guard: a finished result is never rewritten (done, partial, failed, cancelled, rejected, superseded, expired)
+        lock.close()
+        raise PlanError(f"plan is {state['status']}")
     if state.get("plan_hash") and _approval_hash(plan, state, state.get("dirty_approved", [])) != state["plan_hash"]:  # approval froze this plan: an edited plan.json must not run (or resume)
         if state.get("approved_patch"):
             with lock:
@@ -1182,9 +1185,6 @@ def run(pid):
         _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
         lock.close()
         raise PlanError(state["error"])
-    if state["status"] not in ("approved", "running"):
-        lock.close()
-        raise PlanError(f"plan is {state['status']}")
     try:
         _kill_orphans(d, state)  # under the lock: groups a dead runner left behind are not ours to keep
         ctx = Ctx(pid, d, plan, state)
