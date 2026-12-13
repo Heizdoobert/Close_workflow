@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
-from flow_engine.claims import verified_line
+from flow_engine.claims import inside_root, verified_line
 
 TEXT_MIN = 20
 SHAPE = ('"analysis":{"research":[{"file":"path that exists in the repo","finding":"what you learned there"}],"root_cause":"why the problem or need exists",'
@@ -270,10 +270,13 @@ def _persona_line(root: Path | None, file: str, raw: Any) -> str | None:
     s = _s(raw, 10)
     if root is None:
         return s
-    path = (root / file).resolve()
-    if not (s.isascii() and s.isdigit()) or not path.is_relative_to(root) or not path.is_file():
+    path = inside_root(root, file)
+    if not (s.isascii() and s.isdigit()) or path is None:
         return None
-    return s if 1 <= int(s) <= len(path.read_text(errors="ignore").splitlines()) else None
+    try:
+        return s if 1 <= int(s) <= len(path.read_text(errors="ignore").splitlines()) else None
+    except (OSError, ValueError):
+        return None
 
 
 def parse_persona(name: str, obj: Any, changed: Iterable[str], wt: str | None = None) -> dict[str, Any]:

@@ -1476,7 +1476,7 @@ def _content_claims(analysis):
         if isinstance(item, dict):
             file, finding = str(item.get("file", "")), str(item.get("finding", ""))
             m = claims.CITE.search(finding)
-            out.append({"file": file, "text": f"{file}: {finding}", "line": int(m.group(2)) if m and m.group(1) == file else None})
+            out.append({"file": file, "text": f"{file}: {finding}", "line": claims._line_no(m.group(2)) if m and m.group(1) == file else None})
     return out
 
 

@@ -93,19 +93,19 @@ def check_analysis(d: str | pathlib.Path, state: Mapping[str, Any] | None, analy
 def inside_root(root: str | pathlib.Path, rel: Any) -> pathlib.Path | None:
     """The real file at rel under root, or None when rel is not a relative path to a file that stays inside root (symlinks resolved)."""
     rel = "" if rel is None else str(rel)
-    if not rel or "\\" in rel or rel.startswith("/") or re.match(r"^[A-Za-z]:", rel):
+    if not rel or "\\" in rel or "\x00" in rel or rel.startswith("/") or re.match(r"^[A-Za-z]:", rel):
         return None
     if ".." in pathlib.PurePosixPath(rel).parts:
         return None
-    candidate = pathlib.Path(root) / rel
-    if not candidate.is_file():
-        return None
-    real = os.path.realpath(candidate)
-    base = os.path.realpath(root)
-    try:
+    try:  # a name the OS refuses (too long, a NUL byte) is not a file inside root
+        candidate = pathlib.Path(root) / rel
+        if not candidate.is_file():
+            return None
+        real = os.path.realpath(candidate)
+        base = os.path.realpath(root)
         if os.path.commonpath([real, base]) != base:
             return None
-    except ValueError:
+    except (OSError, ValueError):
         return None
     return pathlib.Path(real)
 
@@ -211,8 +211,8 @@ def _inline(raw: str, verdict: Callable[[int], bool], cut: int | None) -> tuple[
             out.append(tok[:room])
             size += min(len(tok), room)
             continue
-        idx = int(tok)
-        if stop or idx != len(shown) or idx >= len(matches):
+        idx = _line_no(tok)
+        if stop or idx is None or idx != len(shown) or idx >= len(matches):
             stop = True
             continue
         piece = redact(matches[idx].group(0)) + ("" if verdict(idx) else " [UNVERIFIED]")
@@ -245,29 +245,51 @@ def _cite_line(c: Citation) -> str:
     return body[: HANDOFF_LINE - len(tag)] + tag if len(body) + len(tag) > HANDOFF_LINE else body + tag
 
 
+_ATOMS = (CITE_REF, re.compile(r"\[REDACTED\][\w./\\-]*:\d+(?: \"[^\"\n]*\")?(?: \[UNVERIFIED\])?"))
+
+
+def _atoms(text: str) -> list[tuple[int, int]]:
+    """Spans of the citations in text (a raw citation with its tag, or a redacted one), so a cut never splits one."""
+    spans = []
+    for m in CITE_REF.finditer(text):
+        end = m.end() + (len(" [UNVERIFIED]") if text.startswith(" [UNVERIFIED]", m.end()) else 0)
+        spans.append((m.start(), end))
+    spans += [m.span() for m in _ATOMS[1].finditer(text)]
+    return spans
+
+
+def _cut_summary(text: str, limit: int) -> str:
+    """text cut to at most limit characters, backed off out of any citation it would split."""
+    if len(text) <= limit:
+        return text
+    cut = limit
+    for start, end in _atoms(text):
+        if start < cut < end:
+            cut = start
+    return text[:cut]
+
+
 def _tail(cites: list[Citation], more: int, more_unverified: int, room: int) -> list[str]:
-    """The citations that are not inline, as lines, within room characters; the rest are counted in one line."""
-    lines: list[str] = []
-    used = 0
-    budget = max(0, room - COUNT_LINE_RESERVE)
-    for c in cites:
-        if len(lines) >= HANDOFF_LISTED:
-            break
-        line = _cite_line(c)
-        if used + len(line) + 1 > budget:
-            break
-        lines.append(line)
-        used += len(line) + 1
-    left = cites[len(lines):]
-    rest = len(left) + more
-    unverified = sum(1 for c in left if not c["verified"]) + more_unverified
-    if rest:
-        lines.append(f"... and {rest} more citations not listed ({unverified} unverified)")
-    return lines
+    """The citations that are not inline, as lines, within room characters; the rest are counted in one line.
+    room is at least COUNT_LINE_RESERVE (render makes sure), so the count line always fits."""
+    n = min(len(cites), HANDOFF_LISTED)
+    while True:
+        left = cites[n:]
+        rest = len(left) + more
+        unverified = sum(1 for c in left if not c["verified"]) + more_unverified
+        count = f"... and {rest} more citations not listed ({unverified} unverified)" if rest else ""
+        listed = [_cite_line(c) for c in cites[:n]]
+        if sum(len(x) + 1 for x in listed) + (len(count) + 1 if count else 0) <= room or n == 0:
+            return listed + ([count] if count else [])
+        n -= 1
+
+
+def _clean_text(value: Any) -> str:
+    return _s(value).replace(SENTINEL, "").replace("\x00", "")
 
 
 def _build(step: str, text: str, wt: str | pathlib.Path, cut: int | None) -> Handoff:
-    raw = _s(text).replace(SENTINEL, "").strip()  # a sentinel byte in agent text would be read as a citation marker
+    raw = _clean_text(text).strip()  # a sentinel byte in agent text would be read as a citation marker; a NUL is not text
     scan = _scan(raw, wt)
     summary, shown = _inline(raw, lambda i: scan[i][1], cut)
     keep = len(shown) + HANDOFF_LISTED
@@ -289,14 +311,19 @@ def render_handoff(h: Handoff) -> str:
     A record written before `shown` existed has a raw summary: there the citations are matched exactly (file, line, quote) against the stored
     verified ones, never by order, and any stored citation not found inline is listed."""
     cites: list[Citation] = [c for c in (h.get("citations") or []) if isinstance(c, dict)]
+    summary_budget = HANDOFF_TOTAL - COUNT_LINE_RESERVE  # the count line always fits after the summary
     if "shown" in h:  # a current record: the summary already carries its tags and redaction
-        summary = redact(_s(h.get("summary")).replace(SENTINEL, ""))
-        not_inline = cites[_line_no(h["shown"]) or 0:]
+        summary = redact(_clean_text(h.get("summary")))
+        shown = _line_no(h["shown"]) or 0
+        if len(summary) > summary_budget:  # cut on a citation boundary; a citation cut off is listed, not inline
+            summary = _cut_summary(summary, summary_budget)
+            shown = min(shown, len([1 for _ in _atoms(summary)]))
+        not_inline = cites[shown:]
         more, more_unverified = _line_no(h.get("more", 0)) or 0, _line_no(h.get("more_unverified", 0)) or 0
     else:
-        raw = _s(h.get("summary")).replace(SENTINEL, "")
+        raw = _clean_text(h.get("summary"))
         verified = {(c["file"], _line_no(c["line"]), c["quote"]) for c in cites if c.get("verified")}
-        summary, shown = _inline(raw, lambda i: _legacy_key(raw, i) in verified, None)
+        summary, shown = _inline(raw, lambda i: _legacy_key(raw, i) in verified, summary_budget)
         done = {_legacy_key(raw, i) for i in shown}
         not_inline = [c for c in cites if (c["file"], _line_no(c["line"]), c["quote"]) not in done]
         more, more_unverified = 0, 0

@@ -399,3 +399,47 @@ def test_huge_digit_runs_and_a_sentinel_byte_do_not_crash(tmp_path):
 
 def test_line_numbers_longer_than_nine_digits_are_not_lines():
     assert claims._line_no("9" * 5000) is None and claims._line_no("12") == 12 and claims._line_no("x1") is None
+
+
+@pytest.mark.parametrize("name", ["a" * 300 + ".py", "b" * 5000 + ".py"])
+def test_hostile_file_names_are_unverified_not_errors(tmp_path, name):
+    (tmp_path / "ok.py").write_text("x = 1\n", encoding="utf-8")
+    assert claims.inside_root(tmp_path, name) is None
+    assert claims.verified_line(tmp_path, name, "x = 1") is None
+    h = claims.build_handoff("s1", f'{name}:1 "x = 1" and ok.py:1 "x = 1"', str(tmp_path))
+    assert [c["verified"] for c in h["citations"]] == [False, True]
+    assert "[UNVERIFIED]" in claims.render_handoff(h)
+
+
+def test_a_nul_byte_in_a_name_is_no_error_and_never_verified(tmp_path):
+    (tmp_path / "ok.py").write_text("x = 1\n", encoding="utf-8")
+    assert claims.inside_root(tmp_path, "a\x00.py") is None
+    h = claims.build_handoff("s1", 'a\x00.py:1 "x = 1" and ok.py:1 "x = 1"', str(tmp_path))
+    # the NUL is removed from the text first, so the citation names a.py: no such file in the worktree, so it is unverified, never verified
+    assert [(c["file"], c["verified"]) for c in h["citations"]] == [("a.py", False), ("ok.py", True)]
+    assert "\x00" not in claims.render_handoff(h) and "[UNVERIFIED]" in claims.render_handoff(h)
+
+
+def test_persona_line_and_planner_line_survive_hostile_names(tmp_path):
+    from flow_engine import method, plan
+    for name in ["a" * 297 + ".py", "a\x00.py"]:  # 300 characters: the longest name a finding keeps
+        assert method._persona_line(tmp_path, name, "1") is None
+        out = method.parse_persona("code-reviewer", {"findings": [{"file": name, "line": 1, "severity": "high", "problem": "p", "fix": "f"}]}, [name], wt=str(tmp_path))
+        assert len(out["findings"]) == 1 and out["findings"][0]["line"] is None
+    analysis = {"research": [{"file": "a.py", "finding": "a.py:" + "9" * 5000 + ' "x"'}]}
+    assert plan._content_claims(analysis)[0]["line"] is None
+
+
+def test_render_is_a_hard_cap_with_its_count_line():
+    h = {"step": "s1", "summary": "x" * 1490, "citations": [{"file": "b.py", "line": 2, "quote": "nope", "verified": False}],
+         "shown": 0, "spans": [], "more": 3, "more_unverified": 1}
+    out = claims.render_handoff(h)
+    assert len(out) <= 1500
+    assert "more citations not listed (1 unverified)" in out
+    assert "- b.py:2" in out and "[UNVERIFIED]" in out
+
+
+def test_legacy_record_with_a_sentinel_run_does_not_crash():
+    legacy = {"step": "s1", "summary": "a\x01" + "9" * 5000 + "\x01 b.py:1 \"nope\"", "citations": [{"file": "b.py", "line": 1, "quote": "nope", "verified": False}]}
+    out = claims.render_handoff(legacy)
+    assert "\x01" not in out and "[UNVERIFIED]" in out
