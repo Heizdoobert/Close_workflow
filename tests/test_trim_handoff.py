@@ -44,3 +44,13 @@ def test_citations_in_the_reflection_are_still_verified_in_the_handoff(env, prom
     assert plan.approve(pid, wait_for=True) == "done"
     dep = next(p for p in prompts if "Your step [s2]" in p)
     assert 'a.py:1 "x = 1" holds' in dep and 'a.py:1 "NOT IN THE FILE" [UNVERIFIED]' in dep
+
+
+def test_the_agents_own_words_are_labelled_after_the_harness_facts(env, prompts):
+    env.script([step("s1", files=["a.py"], acc="test -f a.py"), step("s2", deps=["s1"], files=["b.txt"], acc="test -f b.txt")],
+               {"s1": {"files": {"a.py": "x = 1\n"}, "reply": 'REFLECTION: a.py:1 "x = 1" holds'}, "s2": {"files": {"b.txt": "y\n"}}})
+    pid = plan.create("g")
+    assert plan.approve(pid, wait_for=True) == "done"
+    dep = next(p for p in prompts if "Your step [s2]" in p)
+    facts, label, words = dep.index("Changed files: a.py."), dep.index("Agent's words"), dep.index("REFLECTION: a.py:1")
+    assert facts < label < words

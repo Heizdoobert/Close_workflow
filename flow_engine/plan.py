@@ -1025,21 +1025,21 @@ def _handoff_facts(wt, acc, reflection, claimed):
     else:
         lines.append(f"Acceptance `{acc['cmd'][:200]}`: {'PASS' if acc['ok'] else 'FAIL'}.")
     if reflection:
+        lines.append("Agent's words (its REFLECTION; citations checked, the rest not):")
         lines.append(reflection)
     if claimed:
         lines.append(f"Agent claimed: {claimed}.")
     return "\n".join(lines)
 
 
-def _retry_prompt(ctx, step, wt, fb, same, hint):
-    """A retry is lean: the step in short, the acceptance command, what the worktree already changed, the failure, the journal once (no first-attempt
-    brief again: the agent already has it in its worktree), and the stored recipe if any."""
-    stat = git(wt, "diff", "--stat", "HEAD", check=False).stdout.strip()[-800:]
-    changes = "\n".join(x for x in (stat, f"Files touched: {', '.join(_touched(wt)) or 'none'}") if x)
+def _retry_prompt(ctx, step, wt, core, fb, same, hint):
+    """A retry is the step's full brief (core: goal, files, rules, analysis, dependency handoffs, the whole step text, the cite format, memory recall),
+    then what the worktree already changed (diff stat, once), the failure, the journal once (never the first attempt's journal prefix) and the recipe."""
+    stat = redact(git(wt, "diff", "--stat", "HEAD", check=False).stdout.strip()[-800:])
+    changes = "\n".join(x for x in (stat, redact(f"Files touched: {', '.join(_touched(wt)) or 'none'}")) if x)
     earlier = journal.brief(ctx.pid, step["id"], limit=600)
-    return RETRY_PROMPT.format(id=step["id"], title=step["title"], step=step["prompt"][:600], acceptance=step["acceptance"] or "none", changes=changes, fb=fb,
-                               journal=f"{EARLIER}\n{earlier}\n" if earlier else "", recipe=f"Worked before for the same failure:\n{hint}\n" if hint else "",
-                               same=f"{SAME_TWICE}\n" if same else "", rules=GATE_RULES, reflect=REFLECT)
+    return RETRY_PROMPT.format(core=core, changes=changes, fb=fb, journal=f"{EARLIER}\n{earlier}\n" if earlier else "",
+                               recipe=f"Worked before for the same failure:\n{hint}\n" if hint else "", same=f"{SAME_TWICE}\n" if same else "", reflect=REFLECT)
 
 
 def _tagged(text, wt):
@@ -1071,6 +1071,7 @@ def do_step(ctx, step, rescues_used=0):
                                      prompt=step["prompt"], analysis=method.step_brief(ctx.plan), deps=dep_txt + note, acceptance=step["acceptance"] or "none",
                                      rules=GATE_RULES)
     base_prompt = bridge.recall(f"{step['title']} {step['prompt'][:200]}", root=ctx.plan.get("repo")) + base_prompt
+    core = base_prompt  # the step's brief without the journal prefix: a retry adds the journal once, itself
     # the worktree was just made fresh: an earlier run, retry or rescue of this step left its attempts in the journal, so the agent is told them
     prior = journal.read(ctx.pid, sid)
     streak, last_hash = _streak(prior)
@@ -1103,6 +1104,7 @@ def do_step(ctx, step, rescues_used=0):
             break
         summary = redact(res.text.strip())
         reflection = _reflection(res.text)
+        ev.pop("reflection", None)  # the newest attempt's reflection only: an earlier one is in the journal
         if reflection:
             ev["reflection"] = reflection
         acc = accept(step, str(wt))  # first: a test that writes a key-shaped file must be seen by the secrets gate that runs after it
@@ -1128,7 +1130,7 @@ def do_step(ctx, step, rescues_used=0):
             journal.append(ctx.pid, sid, {"n": n, "status": "stuck"})
             break
         hint = bridge.get_recipe(failed_names)  # reflection: what fixed this kind of failure before
-        prompt = _retry_prompt(ctx, step, str(wt), fb, streak == 2, hint)
+        prompt = _retry_prompt(ctx, step, str(wt), core, fb, streak == 2, hint)
         if hint:
             ev["recipe_used"] = failed_names
     ev.update(summary=redact(summary)[:1200], duration_s=round(time.time() - t0, 1),

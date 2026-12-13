@@ -19,6 +19,12 @@ def test_gate_rules_say_tests_must_be_functions_not_module_level_asserts():
     assert "test_* functions" in planprompts.GATE_RULES and "module level" in planprompts.GATE_RULES
 
 
-def test_step_prompt_keeps_the_claim_line_because_the_harness_reads_it():
-    assert "CLAIM: PASS" in planprompts.STEP_PROMPT or "CLAIM: PASS" in planprompts.RETRY_PROMPT
+def test_step_prompt_names_the_gate_rules_and_the_claim_line():
+    assert "{rules}" in planprompts.STEP_PROMPT  # filled with GATE_RULES by plan.do_step
+    assert "CLAIM: PASS" in planprompts.STEP_PROMPT and "CLAIM: FAIL" in planprompts.STEP_PROMPT
+    assert "CLAIM" in planprompts.RETRY_PROMPT  # the retry points back at the CLAIM line of its brief
+
+
+def test_acceptance_line_names_no_interpreter_it_does_not_choose():
+    assert "with this interpreter" not in planprompts.STEP_PROMPT
     assert plan._claim("done\nCLAIM: PASS") == "PASS"  # plan.py consumes it (claims.machine_check compares it)
