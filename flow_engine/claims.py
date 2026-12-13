@@ -15,7 +15,7 @@ import tempfile
 from collections.abc import Callable, Mapping
 from typing import Any, TypedDict
 
-from flow_engine.secrets import redact
+from flow_engine.secrets import INVIS, redact
 
 
 def _s(value: Any) -> str:
@@ -287,9 +287,9 @@ def _tail(cites: list[Citation], more: int, more_unverified: int, room: int) -> 
         n -= 1
 
 
-INVIS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]")  # not text: C0 except \n \t, DEL, C1,
-# soft hyphen, zero-width and bidi format characters. Removed first, so nothing downstream (scan, redaction, sentinels) sees them.
-NOTE_RE = re.compile(r" \[\d+ control chars removed \u2400\]$")
+# the invisible bytes (INVIS, from secrets) are removed first, so nothing downstream (scan, redaction, sentinels) sees them
+NOTE_RE = re.compile(r" \[(\d+) control chars removed \u2400\]$")
+TAG_RE = re.compile(r" \[UNVERIFIED\]")
 
 
 def _normalize(value: Any) -> tuple[str, int]:
@@ -328,34 +328,57 @@ def build_handoff(step: str, text: str, wt: str | pathlib.Path) -> Handoff:
     return _build(step, text, wt, HANDOFF_SUMMARY)
 
 
+def _coerce(c: Mapping[str, Any], poisoned: bool) -> Citation:
+    """A stored citation with every field present and of its type. verified is true only when nothing about the record is tampered."""
+    return {"file": _s(c.get("file")), "line": _line_no(c.get("line")) or 0, "quote": _s(c.get("quote")),
+            "verified": c.get("verified") is True and not poisoned}
+
+
 def render_handoff(h: Handoff) -> str:
     """The summary as stored, then the citations that are not inline, capped at HANDOFF_TOTAL characters in all. Nothing is dropped silently:
     the rest are counted, with how many are unverified. The control-byte note at the end of a summary is never cut.
-    A record written before `shown` existed has a raw summary: there the citations are matched exactly (file, line, quote) against the stored
-    verified ones, never by order, and any stored citation not found inline is listed."""
-    cites: list[Citation] = [c for c in (h.get("citations") or []) if isinstance(c, dict)]
+    A stored record is not trusted: invisible bytes in its summary or its citation fields, or a citation field of the wrong type, make every
+    citation in it unverified (inline and listed), and the note counts them. A record written before `shown` existed has a raw summary: there
+    the citations are matched exactly (file, line, quote) against the stored verified ones, never by order."""
+    raw_cites = [c for c in (h.get("citations") or []) if isinstance(c, dict)]
+    clean, n = _normalize(h.get("summary"))
+    note = NOTE_RE.search(clean)
+    stored = int(note.group(1)) if note else 0  # a count is digits; the note is the last thing in a summary
+    body = clean[: note.start()] if note else clean
+    tampered = n + sum(_normalize(c.get(f))[1] for c in raw_cites for f in ("file", "quote"))
+    odd = any(not (isinstance(c.get("file"), str) and isinstance(c.get("quote", ""), str) and _line_no(c.get("line")) is not None)
+              for c in raw_cites)
+    poisoned = tampered > 0 or odd
+    cites = [_coerce(c, poisoned) for c in raw_cites]
+    count = stored + tampered
     summary_budget = HANDOFF_TOTAL - COUNT_LINE_RESERVE  # the count line always fits after the summary
-    if "shown" in h:  # a current record: the summary already carries its tags, note and redaction
-        summary = _show(h.get("summary"))
+    note_text = _note(count)
+    limit = summary_budget - len(note_text)
+    if "shown" in h and not poisoned:  # a current record: the summary already carries its tags and redaction
+        text = redact(body)
         shown = _line_no(h["shown"]) or 0
-        note = NOTE_RE.search(summary)
-        tail_note = note.group(0) if note else ""
-        body, limit = summary[: len(summary) - len(tail_note)], summary_budget - len(tail_note)
-        if len(body) > limit:  # cut on a citation boundary; a citation cut off is listed, not inline
-            body = _cut_summary(body, limit)
-            shown = min(shown, len([1 for _ in _atoms(body)]))
-        summary = body + tail_note
+        if len(text) > limit:  # cut on a citation boundary; a citation cut off is listed, not inline
+            text = _cut_summary(text, limit)
+            shown = min(shown, len([1 for _ in _atoms(text)]))
+        summary = text + note_text
         not_inline = cites[shown:]
         more, more_unverified = _line_no(h.get("more", 0)) or 0, _line_no(h.get("more_unverified", 0)) or 0
-    else:
-        clean, n = _normalize(h.get("summary"))  # old records were stored NUL-free; any invisible byte makes the citations unverified
-        verified = {(c["file"], _line_no(c["line"]), c["quote"]) for c in cites if c.get("verified")}
-        note = _note(n)
-        summary, shown = _inline(clean, (lambda i: False) if n else (lambda i: _legacy_key(clean, i) in verified), summary_budget - len(note))
-        summary += note
-        done = {_legacy_key(clean, i) for i in shown}
-        not_inline = [c for c in cites if (c["file"], _line_no(c["line"]), c["quote"]) not in done]
-        more, more_unverified = 0, 0
+    else:  # tampered, or a legacy record: the citations are re-tagged here, every one unverified when the record is tampered
+        if "shown" in h:
+            text, verdict = TAG_RE.sub("", body), (lambda i: False)
+        else:
+            verified = {(c["file"], c["line"], c["quote"]) for c in cites if c["verified"]}
+            text, verdict = body, (lambda i: False) if poisoned else (lambda i: _legacy_key(body, i) in verified)
+        text, shown_idx = _inline(text, verdict, limit)
+        summary = text + note_text
+        if "shown" in h:
+            not_inline = cites[len(shown_idx):]
+        else:
+            done = {_legacy_key(body, i) for i in shown_idx}
+            not_inline = [c for c in cites if (c["file"], c["line"], c["quote"]) not in done]
+        current = "shown" in h
+        more = (_line_no(h.get("more", 0)) or 0) if current else 0
+        more_unverified = more if poisoned else ((_line_no(h.get("more_unverified", 0)) or 0) if current else 0)
     tail = _tail(not_inline, more, more_unverified, HANDOFF_TOTAL - len(summary))
     return summary + ("\n" + "\n".join(tail) if tail else "")
 

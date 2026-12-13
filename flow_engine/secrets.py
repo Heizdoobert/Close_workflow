@@ -21,6 +21,10 @@ SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "[REDACTED]"),
     (re.compile(r"\beyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\b"), "[REDACTED]"),
 ]
+# not text: C0 except \n and \t, DEL, C1, soft hyphen, zero-width and bidi format characters (claims removes these first)
+INVIS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]")
+# bytes that can split a secret without being text: a tab, or any invisible byte
+SPLIT = re.compile("\t|" + INVIS.pattern)
 # one name per SECRET_PATTERNS entry, shown in gate findings
 RULE_NAMES = ["private-key", "sk-key", "aws-key", "github-token", "bearer-token", "assigned-secret", "slack-token", "jwt"]
 SHAPE_RULES = {"private-key", "sk-key", "aws-key", "github-token", "slack-token", "jwt"}
@@ -31,21 +35,58 @@ SECRET_ENV = re.compile(r"(?i)^(?!GIT_CONFIG_KEY_\d+$).*(KEY|TOKEN|SECRET|PASSW|
 KEEP_AUTH = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN')
 
 
+def _collapsed(text: str, tab: str | None) -> tuple[str, list[int]]:
+    """text without invisible bytes, its tabs kept as tab or dropped (tab None), and where each kept character sits in text."""
+    chars: list[str] = []
+    index: list[int] = []
+    for i, ch in enumerate(text):
+        if INVIS.fullmatch(ch):
+            continue
+        if ch == "\t":
+            if tab is None:
+                continue
+            ch = tab
+        chars.append(ch)
+        index.append(i)
+    return "".join(chars), index
+
+
+def _unsplit(text: str, rules: list[tuple[re.Pattern[str], str]]) -> str:
+    """Mask a secret that a tab or an invisible byte splits. The rules run on copies with those bytes dropped, and with tabs as spaces
+    (so a PEM header `BEGIN<TAB>RSA` matches); each match maps back to its span in text. Text with no such byte is returned as is."""
+    if not SPLIT.search(text):
+        return text
+    for tab in (None, " "):
+        copy, index = _collapsed(text, tab)
+        spans = sorted((index[m.start()], index[m.end() - 1] + 1, m.expand(repl))
+                       for rx, repl in rules for m in rx.finditer(copy) if m.end() > m.start())
+        parts: list[str] = []
+        pos = 0
+        for a, b, rep in spans:
+            if a < pos:
+                continue
+            parts += [text[pos:a], rep]
+            pos = b
+        text = "".join(parts) + text[pos:]
+    return text
+
+
 def redact(text: Any) -> str:
-    """Mask likely secrets (keys, tokens, passwords, private key blocks) in text; the surrounding words stay."""
+    """Mask likely secrets (keys, tokens, passwords, private key blocks) in text; the surrounding words stay. A secret split by a tab or an
+    invisible byte is masked too."""
     out: str = "" if text is None else str(text)
     for rx, repl in SECRET_PATTERNS:
         out = rx.sub(repl, out)
-    return out
+    return _unsplit(out, SECRET_PATTERNS)
 
 
 def redact_shapes(text: Any) -> str:
     """Mask only the secrets with a fixed shape (private key block, sk-, AKIA, gh tokens). For code a model must read: the assigned-secret rule would also rewrite `token = self.next_token()`."""
     out: str = "" if text is None else str(text)
-    for (rx, repl), name in zip(SECRET_PATTERNS, RULE_NAMES):
-        if name in SHAPE_RULES:
-            out = rx.sub(repl, out)
-    return out
+    shapes = [(rx, repl) for (rx, repl), name in zip(SECRET_PATTERNS, RULE_NAMES) if name in SHAPE_RULES]
+    for rx, repl in shapes:
+        out = rx.sub(repl, out)
+    return _unsplit(out, shapes)
 
 
 def redact_obj(o: Any) -> Any:
@@ -69,7 +110,10 @@ def detect_secrets(text: Any) -> list[str]:
     """Rule names that match in a text (order of SECRET_PATTERNS). The single fail-closed primitive:
     `scan_line` is its one-line view, `has_secret` its boolean. A non-empty result means 'treat as a secret'."""
     line = "" if text is None else str(text)
-    return [name for (rx, _), name in zip(SECRET_PATTERNS, RULE_NAMES) if rx.search(line)]
+    views = [line]
+    if SPLIT.search(line):
+        views += [_collapsed(line, None)[0], _collapsed(line, " ")[0]]
+    return [name for (rx, _), name in zip(SECRET_PATTERNS, RULE_NAMES) if any(rx.search(v) for v in views)]
 
 
 def scan_line(line: Any) -> list[str]:

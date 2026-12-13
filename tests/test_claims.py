@@ -520,3 +520,55 @@ def test_a_secret_split_by_an_invisible_char_is_redacted_in_render_and_json(tmp_
     for shown in (out, json.dumps(h, ensure_ascii=False)):
         assert leak not in shown, shown
     assert "[REDACTED]" in out
+
+
+def _tampered_cases(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    good = claims.build_handoff("s1", 'a.py:1 "x = 1" end', str(tmp_path))
+    assert good["citations"][0]["verified"] is True
+    return good
+
+
+@pytest.mark.parametrize("c", ["\x00", "​"])
+def test_a_tampered_current_record_is_never_shown_verified(tmp_path, c):
+    good = _tampered_cases(tmp_path)
+    cases = {
+        "summary": dict(good, summary=good["summary"].replace("a.py", "a" + c + ".py")),
+        "file": dict(good, citations=[dict(good["citations"][0], file="a" + c + ".py")]),
+        "quote": dict(good, citations=[dict(good["citations"][0], quote="x = 1" + c)]),
+    }
+    for where, h in cases.items():
+        out = claims.render_handoff(h)
+        assert "[UNVERIFIED]" in out and "[1 control chars removed ␀]" in out, (where, out)
+        assert "\x00" not in out and "​" not in out, (where, repr(out))
+
+
+@pytest.mark.parametrize("c", ["\x00", "​"])
+def test_a_tampered_legacy_record_is_never_shown_verified(tmp_path, c):
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    cases = {
+        "summary": {"step": "s", "summary": 'a' + c + '.py:1 "x = 1" ok',
+                    "citations": [{"file": "a.py", "line": 1, "quote": "x = 1", "verified": True}]},
+        "file": {"step": "s", "summary": 'a.py:1 "x = 1" ok',
+                 "citations": [{"file": "a" + c + ".py", "line": 1, "quote": "x = 1", "verified": True}]},
+        "quote": {"step": "s", "summary": 'a.py:1 "x = 1" ok',
+                  "citations": [{"file": "a.py", "line": 1, "quote": "x = 1" + c, "verified": True}]},
+    }
+    for where, h in cases.items():
+        out = claims.render_handoff(h)
+        assert "[UNVERIFIED]" in out and "␀" in out, (where, out)
+        assert "\x00" not in out and "​" not in out, (where, repr(out))
+
+
+def test_an_odd_typed_stored_citation_is_unverified(tmp_path):
+    good = _tampered_cases(tmp_path)
+    h = dict(good, citations=[dict(good["citations"][0], file=None)])
+    out = claims.render_handoff(h)
+    assert "[UNVERIFIED]" in out, out
+
+
+def test_a_nul_after_a_colon_is_never_verified(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    h = claims.build_handoff("s1", ':\x00a.py:1 "x = 1"', str(tmp_path))
+    assert not any(c["verified"] for c in h["citations"])
+    assert "[1 control chars removed \u2400]" in claims.render_handoff(h)
