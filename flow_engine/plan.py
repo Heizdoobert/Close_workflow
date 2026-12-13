@@ -1440,10 +1440,19 @@ def run_claims(ctx):
     if cap < 0.02:
         llm = {"status": "not_run", "error": "plan budget used up"}
     else:
-        llm = claims_llm.review(ctx.chain, claims.analysis_text(analysis), _claims_text(ctx), mc["rows"], cap,
-                                lambda chain, p, c: agents.call(chain, p, agents.Opts(wt, agents.READ_TOOLS, c, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted, tag=ctx.pid), []), wt=wt)
-        ctx.add_cost(llm.get("cost", 0), llm.get("tokens") or {}, unknown=llm.get("cost_unknown", 0))
+        llm = claims_llm.review(ctx.chain, claims.analysis_text(analysis), _claims_text(ctx), mc["rows"], cap, _claims_call(ctx, wt), wt=wt)
     return {"status": "ok", "machine": mc, "llm": llm, "blockers": mc["blockers"]}
+
+
+def _claims_call(ctx, wt):
+    """The claims LLM calls: read-only and prompt-only (the api backend serves only prompt-only calls). Each call goes to the ledger as its own row."""
+    timeout = int(os.environ.get("FLOW_CALL_TIMEOUT", "300"))
+
+    def call(chain, p, c):
+        res, cost, tok = agents.call(chain, p, agents.Opts(wt, agents.READ_TOOLS, c, timeout, budget_exhausted=ctx.budget_exhausted, prompt_only=True, token_cap=ctx.token_cap(), tag=ctx.pid), [])
+        ctx.add_cost(cost, tok, role="claims", backend=getattr(res, "backend", ""), unknown=getattr(res, "unknown_cost", 0))
+        return res, cost, tok
+    return call
 
 
 def _claims_for_decide(st):

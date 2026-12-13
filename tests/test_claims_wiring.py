@@ -165,3 +165,23 @@ def test_create_stores_analysis_sha(env):
     sha = state["analysis_sha"]
     assert len(sha) == 64 and all(c in "0123456789abcdef" for c in sha)
     assert sha == claims.file_sha(d / "analysis.md")
+
+
+def _fake_split(monkeypatch, review='{"findings": []}', content='{"checks": []}'):
+    """Answer the claims review and the content check differently; record each (prompt, opts)."""
+    calls = []
+
+    def fake(chain, prompt, opts, trace):
+        calls.append((prompt, opts))
+        text = content if "BEGIN DATA CLAIM" in prompt else review
+        return SimpleNamespace(ok=True, text=text, error="", backend="fake"), 0.001, {"input": 10, "output": 5}
+    monkeypatch.setattr(plan.agents, "call", fake)
+    return calls
+
+
+
+def test_review_call_is_prompt_only(tmp_path, monkeypatch):
+    monkeypatch.delenv("FLOW_CLAIM_CONTENT", raising=False)
+    calls = _fake_split(monkeypatch)
+    plan.run_claims(_ctx(tmp_path, monkeypatch))
+    assert calls and all(opts.prompt_only for _, opts in calls)

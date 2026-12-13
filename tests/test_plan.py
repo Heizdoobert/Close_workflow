@@ -218,7 +218,7 @@ def test_gemini_parent_only_plans_and_decides_every_hands_on_call_runs_on_gpt_os
     assert [c for c in env.calls() if c[0] == "review"] == [["review", "scouted"]]
     st = json.loads((env.home / "plans" / pid / "state.json").read_text())
     assert st["scout"] == {"status": "ok", "facts": [{"file": "a.py", "line": 1, "quote": "value = 1", "note": "the constant"}], "dropped": 2}  # only the quote that is really in the file
-    assert [(c["role"], c["backend"]) for c in st["calls"]] == [("map", f"agy:{HYD}"), ("planner", f"agy:{gem}"), ("step:s1", f"agy:{HYD}"), ("step:s2", f"agy:{HYD}"), ("scout", f"agy:{HYD}"), ("review", f"agy:{gem}")]
+    assert [(c["role"], c["backend"]) for c in st["calls"]] == [("map", f"agy:{HYD}"), ("planner", f"agy:{gem}"), ("step:s1", f"agy:{HYD}"), ("step:s2", f"agy:{HYD}"), ("scout", f"agy:{HYD}"), ("review", f"agy:{gem}"), ("claims", "agy:gemini-3.8-flash-low")]
     assert "| scout | agy:gemini-4-hydrogen-xhigh | 1 | 7 |" in (env.home / "plans" / pid / "report.md").read_text()
     for k, v in st["tokens"].items():  # the totals count the map and planner calls too: they agree with the ledger rows
         assert v == sum(c.get(k, 0) for c in st["calls"]), k
