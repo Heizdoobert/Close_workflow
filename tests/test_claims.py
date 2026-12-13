@@ -572,3 +572,29 @@ def test_a_nul_after_a_colon_is_never_verified(tmp_path):
     h = claims.build_handoff("s1", ':\x00a.py:1 "x = 1"', str(tmp_path))
     assert not any(c["verified"] for c in h["citations"])
     assert "[1 control chars removed \u2400]" in claims.render_handoff(h)
+
+
+def test_a_non_string_summary_is_never_shown_verified(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    good = claims.build_handoff("s1", 'a.py:1 "x = 1" end', str(tmp_path))
+    out = claims.render_handoff(dict(good, summary=42))
+    assert "[UNVERIFIED]" in out and "record not trusted" in out, out
+
+
+@pytest.mark.parametrize("field, value", [("shown", 10**18), ("shown", -5), ("shown", "x" * 50),
+                                          ("more", -5), ("more", 10**18), ("more_unverified", "huge")])
+def test_odd_counts_in_a_stored_record_poison_it(tmp_path, field, value):
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    good = claims.build_handoff("s1", 'a.py:1 "x = 1" end', str(tmp_path))
+    out = claims.render_handoff(dict(good, **{field: value}))
+    assert "[UNVERIFIED]" in out and "record not trusted" in out, (field, out[:200])
+    assert len(out) <= 1500
+
+
+def test_a_citation_with_extra_keys_is_not_trusted(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    good = claims.build_handoff("s1", 'a.py:1 "x = 1" end', str(tmp_path))
+    h = dict(good, citations=[dict(good["citations"][0], shown=10**18, more=-5)])
+    out = claims.render_handoff(h)
+    assert "[UNVERIFIED]" in out and "record not trusted" in out, out
+    assert 'a.py:1 "x = 1" [UNVERIFIED]' in out, out
