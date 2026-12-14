@@ -4,6 +4,7 @@ worktree's CLAUDE.md files, and it gets a short --system-prompt. Calls that read
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -68,3 +69,27 @@ def test_sandbox_still_binds_the_worktree_not_the_scratch_dir(seen, tmp_path, mo
     agents.run_claude("haiku", "p", agents.Opts(str(tmp_path), tools=agents.READ_TOOLS, prompt_only=True))
     assert seen["wrap"] == [str(tmp_path)]
     assert seen["calls"][0][1] != str(tmp_path)
+
+
+def test_scratch_dir_is_removed_when_sandbox_wrap_raises(seen, tmp_path, monkeypatch):
+    made = []
+    real_mkdtemp = agents.tempfile.mkdtemp
+    monkeypatch.setattr(agents.tempfile, "mkdtemp", lambda **kw: made.append(real_mkdtemp(**kw)) or made[-1])
+    monkeypatch.setattr(agents.sandbox, "available", lambda: "bwrap")
+
+    def boom(argv, workdir, claude=True):
+        raise RuntimeError("wrap failed")
+    monkeypatch.setattr(agents.sandbox, "wrap", boom)
+    with pytest.raises(RuntimeError):
+        agents.run_claude("haiku", "p", agents.Opts(str(tmp_path), tools=agents.READ_TOOLS, prompt_only=True))
+    assert len(made) == 1 and not os.path.exists(made[0])
+
+
+def test_tmpdir_inside_the_worktree_still_gives_a_cwd_outside_it(seen, tmp_path, monkeypatch):
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    monkeypatch.setattr(agents.tempfile, "tempdir", str(wt))  # TMPDIR pointing into the worktree
+    agents.run_claude("haiku", "p", agents.Opts(str(wt), tools=agents.READ_TOOLS, prompt_only=True))
+    _cmd, cwd, existed = seen["calls"][0]
+    assert existed
+    assert wt.resolve() not in Path(cwd).resolve().parents and Path(cwd).resolve() != wt.resolve()

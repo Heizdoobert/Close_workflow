@@ -276,6 +276,17 @@ def _tool_result_text(content):
     return ""
 
 
+def _scratch_root(workdir):
+    """Temp root for the prompt-only scratch dir. A TMPDIR inside the worktree or the engine root would put that tree's
+    CLAUDE.md files back on claude's ancestor chain, so such a TMPDIR falls back to /tmp on POSIX."""
+    root = _engine_root() if _engine_root is not None else os.environ.get("FLOW_HOME") or Path(__file__).resolve().parent.parent
+    avoid = [Path(workdir).resolve(), Path(root).resolve()]
+    tmp = Path(tempfile.gettempdir()).resolve()
+    if sys.platform != "win32" and any(tmp == a or a in tmp.parents for a in avoid):
+        return "/tmp"  # ponytail: fixed /tmp, not a user-chosen temp root; add a FLOW_SCRATCH_DIR knob if /tmp is ever unusable
+    return str(tmp)
+
+
 def run_claude(model, prompt, o):
     backend = sandbox.available()
     exe = "claude" if backend == "kiri" else claude_bin()
@@ -296,22 +307,22 @@ def run_claude(model, prompt, o):
     # C1: claude -p loads the CLAUDE.md files of its cwd's ancestors (~11K tokens under a worktree). A prompt-only call has no
     # tools, so it runs from an empty scratch dir outside any repo; sandbox.wrap still binds the worktree as before.
     scratch = None
-    if o.prompt_only and not o.read_repo:
-        cmd += ["--system-prompt", PROMPT_ONLY_SYSTEM]
-        scratch = tempfile.TemporaryDirectory(prefix="flow-prompt-")
-    if backend is not None:
-        cmd = sandbox.wrap(cmd, o.workdir)
-    else:
-        sandbox.warn_no_sandbox()
     try:
-        p = _run(cmd, replace(o, workdir=scratch.name) if scratch else o, stdin=prompt)
+        if o.prompt_only and not o.read_repo:
+            cmd += ["--system-prompt", PROMPT_ONLY_SYSTEM]
+            scratch = tempfile.mkdtemp(prefix="flow-prompt-", dir=_scratch_root(o.workdir))
+        if backend is not None:
+            cmd = sandbox.wrap(cmd, o.workdir)
+        else:
+            sandbox.warn_no_sandbox()
+        p = _run(cmd, replace(o, workdir=scratch) if scratch else o, stdin=prompt)
     except subprocess.TimeoutExpired:
         return _fail(f"timeout after {o.timeout}s", f"claude:{model}", True)
     except OSError as e:
         return _fail(str(e), f"claude:{model}", False)
     finally:
-        if scratch is not None:
-            scratch.cleanup()
+        if scratch is not None:  # removed on every path, including a non-OSError from sandbox.wrap
+            shutil.rmtree(scratch, ignore_errors=True)
     if isinstance(o.events, list):
         r = None
         turn = 0
