@@ -1,0 +1,182 @@
+"""Step worktrees live outside the engine tree (claude -p loads every CLAUDE.md above its cwd), and every consumer
+finds them there, or at the legacy plans/<pid>/wt of plans created before the move."""
+
+import json
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+from flow_engine import engine, plan, sandbox
+
+
+def sh(cwd, *a):
+    return subprocess.run(a, cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def has_ref(repo, ref):
+    return subprocess.run(["git", "rev-parse", "--verify", "-q", ref], cwd=repo, capture_output=True).returncode == 0
+
+
+def inside(p, root):
+    return p == root or root in p.parents
+
+
+@pytest.fixture
+def xdg(tmp_path_factory, monkeypatch):
+    """Per test cache root, outside tmp_path so it never sits under an engine ROOT that a test points at tmp_path."""
+    base = tmp_path_factory.mktemp("xdg")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(base))
+    return base / "flow" / "wt"
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine, "ROOT", tmp_path / "engine")
+    (tmp_path / "engine").mkdir()
+    return tmp_path / "engine"
+
+
+@pytest.fixture
+def repo(tmp_path):
+    r = tmp_path / "repo"
+    r.mkdir()
+    sh(r, "git", "init", "-q")
+    sh(r, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base")
+    return r
+
+
+def make_plan(home, repo, pid, status, steps=("s1", "s2"), root=None, legacy=False, finished="2020-01-01T00:00:00+00:00"):
+    """root: where the worktrees really are (pinned in state.json as wt_root). legacy=True puts them in plans/<pid>/wt, as before the move."""
+    d = home / "plans" / pid
+    d.mkdir(parents=True)
+    base = sh(repo, "git", "rev-parse", "HEAD")
+    pj = {"goal": "g", "repo": str(repo), "base": base, "steps": [
+        {"id": s, "title": "t", "reason": "r", "prompt": "p", "deps": [], "files": [f"{s}.py"], "acceptance": "true"} for s in steps]}
+    st = {"id": pid, "status": status, "goal": "g", "steps": {s: {"status": "done"} for s in steps}, "finished": finished}
+    (d / "plan.json").write_text(json.dumps(pj))
+    (d / "state.json").write_text(json.dumps(st))
+    if legacy:
+        root = d / "wt"
+    elif root is None:
+        return d
+    else:
+        st["wt_root"] = str(root)
+        (d / "state.json").write_text(json.dumps(st))
+    root.mkdir(parents=True, exist_ok=True)
+    for s in steps:
+        sh(repo, "git", "worktree", "add", "-q", "-b", f"flowstep/{pid}/{s}", str(root / s), base)
+    sh(repo, "git", "worktree", "add", "-q", "-b", f"flow/{pid}", str(root / "_plan"), base)
+    return d
+
+
+def test_new_root_is_outside_the_engine_tree_and_the_target_repo(home, repo, xdg):
+    root = plan.wt_root(home / "plans" / "p1", {}, repo)
+
+    assert root == xdg / "p1"
+    assert not inside(root, home) and not inside(root, repo)
+    # no ancestor of the worktree is the engine root or inside it, so no engine CLAUDE.md is in claude's ancestor chain
+    assert not any(a == home or home in a.parents for a in root.parents)
+
+
+def test_xdg_cache_home_is_used_only_when_absolute(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CACHE_HOME", "relative/cache")
+    assert plan.wt_base() == Path.home() / ".cache" / "flow" / "wt"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "c"))
+    assert plan.wt_base() == tmp_path / "c" / "flow" / "wt"
+
+
+def test_root_inside_engine_or_repo_falls_back_outside_both(home, repo, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(home / "cache"))
+    root = plan.wt_root(home / "plans" / "p1", {}, repo)
+    assert not inside(root, home) and not inside(root, repo)
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(repo / "cache"))
+    root = plan.wt_root(home / "plans" / "p1", {}, repo)
+    assert not inside(root, home) and not inside(root, repo)
+
+
+def test_pinned_and_legacy_roots_win_over_the_default(home, repo, xdg):
+    d = home / "plans" / "p1"
+    (d / "wt").mkdir(parents=True)
+    assert plan.wt_root(d, {}, repo) == d / "wt"  # a legacy plan keeps where its worktrees are
+    assert plan.wt_root(d, {"wt_root": str(xdg / "p1")}, repo) == xdg / "p1"  # pinned in state.json
+
+
+def test_ctx_pins_the_root_once_and_keeps_legacy_plans_in_place(home, repo, xdg):
+    d_new = home / "plans" / "pnew"
+    d_new.mkdir(parents=True)
+    st_new = {"id": "pnew", "status": "approved", "steps": {}}
+    ctx = plan.Ctx("pnew", d_new, {"repo": str(repo), "steps": []}, st_new)
+    assert ctx.wt == xdg / "pnew" and ctx.plan_wt == xdg / "pnew" / "_plan"
+    assert st_new["wt_root"] == str(xdg / "pnew")
+
+    d_old = make_plan(home, repo, "pold", "approved", legacy=True)
+    st_old = json.loads((d_old / "state.json").read_text())
+    ctx = plan.Ctx("pold", d_old, json.loads((d_old / "plan.json").read_text()), st_old)
+    assert ctx.wt == d_old / "wt" and st_old["wt_root"] == str(d_old / "wt")
+
+
+def test_clean_removes_the_new_location_and_its_empty_plan_dir(home, repo, xdg):
+    d = make_plan(home, repo, "pdone", "done", root=xdg / "pdone")
+    (d / "report.md").write_text("report")
+
+    out = plan.clean()
+
+    assert not (xdg / "pdone").exists()
+    assert not has_ref(repo, "refs/heads/flowstep/pdone/s1") and not has_ref(repo, "refs/heads/flowstep/pdone/s2")
+    assert has_ref(repo, "refs/heads/flow/pdone")
+    assert "pdone: worktree wt/s1" in out
+    assert {p.name for p in d.iterdir()} >= {"plan.json", "state.json", "report.md"}
+
+
+def test_clean_still_removes_legacy_worktrees(home, repo, xdg):
+    d = make_plan(home, repo, "pold", "failed", legacy=True)
+
+    plan.clean()
+
+    assert not (d / "wt").exists() and not has_ref(repo, "refs/heads/flowstep/pold/s1")
+
+
+def test_clean_never_touches_a_running_plan_at_the_new_location(home, repo, xdg):
+    make_plan(home, repo, "plive", "running", root=xdg / "plive")
+
+    assert plan.clean() == []
+    assert (xdg / "plive" / "s1").is_dir() and has_ref(repo, "refs/heads/flowstep/plive/s1")
+
+
+def test_recover_resumes_a_legacy_plan_and_keeps_its_location(home, repo, xdg, monkeypatch):
+    spawned = []
+    monkeypatch.setattr(plan, "spawn", spawned.append)
+    monkeypatch.setenv("FLOW_STALE", "1")
+    d = make_plan(home, repo, "pdead", "running", legacy=True)
+    st = json.loads((d / "state.json").read_text())
+    st["heartbeat"] = time.time() - 1000
+    (d / "state.json").write_text(json.dumps(st))
+
+    out = plan.recover()
+
+    assert spawned == ["pdead"] and out and out[0].startswith("resumed pdead")
+    assert (d / "wt" / "s1").is_dir()  # not moved: the resumed runner pins plans/<pid>/wt
+
+
+def test_discard_worktrees_removes_both_locations(home, repo, xdg):
+    new = make_plan(home, repo, "pnew", "done", root=xdg / "pnew")
+    old = make_plan(home, repo, "pold", "done", legacy=True)
+
+    plan.discard_worktrees(new)
+    plan.discard_worktrees(old)
+
+    assert not (xdg / "pnew").exists() and not (old / "wt").exists()
+
+
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="bwrap not installed")
+def test_sandbox_binds_a_worktree_at_the_new_location_writable(xdg):
+    wt = xdg / "p1" / "s1"
+    wt.mkdir(parents=True)
+    cmd = sandbox.wrap(["true"], str(wt))
+    pairs = list(zip(cmd, cmd[1:]))
+    assert ("--bind", str(wt.resolve())) in pairs  # the step's own worktree is the writable path
+    assert cmd[cmd.index("--ro-bind") + 1:cmd.index("--ro-bind") + 3] == ["/", "/"]

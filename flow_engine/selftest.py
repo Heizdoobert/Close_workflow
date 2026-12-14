@@ -67,6 +67,7 @@ def run(model=None, keep=False, out=print):
         for k, v in saved.items():
             os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
         if pid and not keep:
+            plan.discard_worktrees(plan.plans_dir() / pid)  # step worktrees live under wt_base(), not in the plan dir
             shutil.rmtree(plan.plans_dir() / pid, ignore_errors=True)
         if not keep:
             shutil.rmtree(tmp, ignore_errors=True)

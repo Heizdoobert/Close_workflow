@@ -1,6 +1,6 @@
 """plan -> human approval -> sub-agents in isolated git worktrees (parallel where independent) -> evidence report.
 
-Layout, per plan: <ROOT>/plans/<pid>/{plan.json, plan.md, state.json, STATUS.md, run.log, run.lock, report.md, report.json, journal/, wt/}
+Layout, per plan: <ROOT>/plans/<pid>/{plan.json, plan.md, state.json, STATUS.md, run.log, run.lock, report.md, report.json, journal/}; worktrees in wt_base()/<pid>/ (see wt_root)
 Git: branch flow/<pid> holds the merged result; each step works on flowstep/<pid>/<step> in its own worktree and is merged
 only after its gates and acceptance command pass. Nothing touches your current branch: you review and merge flow/<pid>.
 state.json is the source of truth (Redis is a best-effort mirror), so a crashed runner can be resumed.
@@ -98,6 +98,54 @@ def plans_dir():
     return engine.ROOT / "plans"
 
 
+def wt_base():
+    """Parent of every plan's worktrees: $XDG_CACHE_HOME/flow/wt (default ~/.cache/flow/wt). Outside the engine tree on purpose:
+    `claude -p` loads every CLAUDE.md above its cwd, and a worktree under plans/ paid the engine's own docs (~11K tokens) on every step call."""
+    xdg = os.environ.get("XDG_CACHE_HOME", "")
+    base = Path(xdg) if xdg and Path(xdg).is_absolute() else Path.home() / ".cache"
+    return base / "flow" / "wt"
+
+
+def _inside(p, root):
+    rp, rr = Path(os.path.realpath(p)), Path(os.path.realpath(root))
+    return rp == rr or rr in rp.parents
+
+
+def _pinned(d):
+    """state.json of a plan dir, {} when unreadable (cleanup must not fail on it)."""
+    try:
+        return json.loads((d / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def wt_root(d, state=None, repo=None):
+    """The directory holding one plan's worktrees: <sid>/ per step and _plan/. A root pinned in state.json (wt_root) wins; a plan
+    that still has plans/<pid>/wt keeps it; a new plan gets wt_base()/<pid>. Never inside the engine tree or the target repo: falls back to
+    the system temp dir, and raises if even that is inside one of them."""
+    if state and state.get("wt_root"):
+        return Path(state["wt_root"])
+    if (d / "wt").is_dir():
+        return d / "wt"
+    bad = [engine.ROOT] + ([Path(repo)] if repo else [])
+    for root in (wt_base() / d.name, Path(tempfile.gettempdir()) / "flow-wt" / d.name):
+        if not any(_inside(root, b) for b in bad):
+            return root
+    raise PlanError("worktree root would sit inside the engine or the target repo")
+
+
+def wt_dirs(d, state=None):
+    """Every directory this plan's worktrees may be in: the pinned one, the legacy plans/<pid>/wt and the default locations."""
+    return sorted({d / "wt", wt_base() / d.name, Path(tempfile.gettempdir()) / "flow-wt" / d.name}
+                  | ({Path(state["wt_root"])} if state and state.get("wt_root") else set()))
+
+
+def discard_worktrees(d):
+    """Delete every worktree directory of a plan (selftest's own plan; git metadata goes with its throwaway repo)."""
+    for root in wt_dirs(d, _pinned(d)):
+        shutil.rmtree(root, ignore_errors=True)
+
+
 # Audit C3: journal reads the plans dir through this seam (call-time read of the plans_dir global, so
 # monkeypatching plan.plans_dir still works) instead of importing plan, which would close a cycle.
 journal.set_plans_dir(lambda: plans_dir())
@@ -113,11 +161,11 @@ def _mode_lost(path):
 
 
 def _nomode():
-    """Worktrees live under plans/, which can be on another filesystem than the repo. If that one cannot keep file modes, every checked-out file reads as `old mode 100644 new mode 100755`: the plan
+    """Worktrees live under wt_base(), which can be on another filesystem than the repo. If that one cannot keep file modes, every checked-out file reads as `old mode 100644 new mode 100755`: the plan
     worktree turns dirty, `git merge` refuses and every step fails. Real run: repo on ext4, FLOW_SKILL on NTFS. The env var reaches every git call here, the gates and the agents. Cost: a mode change
     (chmod +x) made by a step is not committed on such a filesystem, which could not keep it anyway."""
     n = int(os.environ.get("GIT_CONFIG_COUNT", "0"))
-    if any(os.environ.get(f"GIT_CONFIG_KEY_{i}") == "core.fileMode" for i in range(n)) or not _mode_lost(plans_dir()):
+    if any(os.environ.get(f"GIT_CONFIG_KEY_{i}") == "core.fileMode" for i in range(n)) or not _mode_lost(wt_base()):
         return
     os.environ.update({"GIT_CONFIG_COUNT": str(n + 1), f"GIT_CONFIG_KEY_{n}": "core.fileMode", f"GIT_CONFIG_VALUE_{n}": "false"})
 
@@ -727,28 +775,32 @@ def _clean_plan(d, plan_, result_branches):
     if not rp or not Path(rp).is_dir():
         return []
     out = []
+    pinned = _pinned(d)
 
     def drop(args, what):
         if git(rp, *args, check=False).returncode == 0:
             out.append(f"{pid}: {what}")
 
-    wt_dir = d / "wt"
-    names = sorted(p.name for p in wt_dir.iterdir()) if wt_dir.is_dir() else []
-    for name in names:  # step worktrees and the plan worktree (_plan); the branch flow/<pid> survives the worktree
-        drop(["worktree", "remove", "--force", str(wt_dir / name)], f"worktree wt/{name}")
-    step_ids = {s["id"] for s in plan_["steps"]} | (set(names) - {"_plan"})
+    roots = wt_dirs(d, pinned)  # the pinned root, the legacy plans/<pid>/wt and the default: whichever holds this plan's worktrees
+    names = set()
+    for root in roots:
+        for wt in sorted(root.iterdir()) if root.is_dir() else []:
+            names.add(wt.name)  # step worktrees and the plan worktree (_plan); the branch flow/<pid> survives the worktree
+            drop(["worktree", "remove", "--force", str(wt)], f"worktree wt/{wt.name}")
+    step_ids = {s["id"] for s in plan_["steps"]} | (names - {"_plan"})
     for sid in sorted(step_ids):
         drop(["branch", "-D", f"flowstep/{pid}/{sid}"], f"branch flowstep/{pid}/{sid}")
     if result_branches:
-        status = json.loads((d / "state.json").read_text(encoding="utf-8")).get("status") if (d / "state.json").is_file() else ""
+        status = pinned.get("status", "")
         if status == "done":
             drop(["branch", "-D", f"flow/{pid}"], f"branch flow/{pid}")
         else:  # failed/partial: the merged steps live only on this branch and `retry` continues on it
             out.append(f"{pid}: kept branch flow/{pid} (plan is {status or 'unknown'}, not done)")
-    try:
-        wt_dir.rmdir()  # only when empty
-    except OSError:
-        pass
+    for root in roots:
+        try:
+            root.rmdir()  # only when empty: the per-plan dir of wt_base() goes with its last worktree
+        except OSError:
+            pass
     return out
 
 
@@ -799,7 +851,8 @@ class Ctx:
     def __init__(self, pid, d, plan, state):
         self.pid, self.d, self.plan, self.state = pid, d, plan, state
         self.repo, self.branch = plan.get("repo") or repo(), f"flow/{pid}"
-        self.plan_wt = d / "wt" / "_plan"
+        self.wt = Path(state.setdefault("wt_root", str(wt_root(d, state, self.repo))))  # pinned on first run: a resumed plan finds its worktrees where they are
+        self.plan_wt = self.wt / "_plan"
         self.slock, self.glock, self.mlock = threading.Lock(), threading.Lock(), threading.Lock()
         self.chain = agents.chain_from_env(None, state.get("parent_model"), "general")  # planner-side work: non-code steps, review, SHIP
         self.code_chain = agents.chain_from_env(None, state.get("parent_model"), "code")
@@ -913,7 +966,7 @@ def _gate_line(g):
 
 
 def _cleanup(ctx, sid):
-    wt = ctx.d / "wt" / sid
+    wt = ctx.wt / sid
     git(ctx.repo, "worktree", "remove", "--force", str(wt), check=False)
     git(ctx.repo, "branch", "-D", f"flowstep/{ctx.pid}/{sid}", check=False)
 
@@ -1049,7 +1102,7 @@ def _tagged(text, wt):
 
 def do_step(ctx, step, rescues_used=0):
     sid = step["id"]
-    wt, br = ctx.d / "wt" / sid, f"flowstep/{ctx.pid}/{sid}"  # not under flow/<pid>/: git refuses a ref that is also a directory
+    wt, br = ctx.wt / sid, f"flowstep/{ctx.pid}/{sid}"  # not under flow/<pid>/: git refuses a ref that is also a directory
     ev = ctx.state["steps"][sid]
     with ctx.glock, _git_repo_lock(ctx.repo):  # git worktree add takes repo-level locks
         base_sha = git(ctx.plan_wt, "rev-parse", "HEAD").stdout.strip()
@@ -1245,7 +1298,7 @@ def run(pid):
                 with lock:
                     return _await_manual(pid, d, state)
             start = patch["commit"]
-        ctx.plan_wt.parent.mkdir(exist_ok=True)
+        ctx.wt.mkdir(parents=True, exist_ok=True)
         if not ctx.plan_wt.exists():
             with ctx.glock, _git_repo_lock(ctx.repo):  # two runners on one repo must not add a worktree at the same time
                 git(ctx.repo, "worktree", "prune", check=False)

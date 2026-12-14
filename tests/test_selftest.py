@@ -6,7 +6,7 @@ import tempfile
 import pytest
 from test_plan import env, step  # noqa: F401  (env is the shared fake-agent fixture)
 
-from flow_engine import cli, selftest
+from flow_engine import cli, plan, selftest
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fake binaries are POSIX scripts")
 MODULES = {"slug.py": "def slugify(t):\n    return t\n", "wordcount.py": "def top_words(t, n):\n    return []\n", "roman.py": "def to_roman(n):\n    return 'I'\n"}
@@ -25,6 +25,7 @@ def test_selftest_passes_with_working_agents_and_cleans_up(env, capsys):
     for needle in ("every step merged", "integration re-run", "16-step coverage table", "SHIP ran and decided", "your branch was not touched"):
         assert needle in out, needle
     assert not list((env.home / "plans").glob("*"))  # its own plan is removed; --keep leaves it
+    assert not list(plan.wt_base().glob("*"))  # its worktrees are removed too, not only the plan dir
 
 
 def test_selftest_fails_loudly_when_a_step_cannot_pass(env, capsys, monkeypatch, tmp_path):
