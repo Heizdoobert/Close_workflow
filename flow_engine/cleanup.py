@@ -18,7 +18,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import cast
 
-from flow_engine import engine
+from flow_engine import engine, plan
 
 PLAN_DONE_STATUSES = ("done", "rejected")  # only these are archived; running/awaiting_approval/partial/failed are sacred
 PLAN_AGE_DAYS = 30
@@ -121,6 +121,8 @@ def run(apply: bool = False, plan_age_days: float = PLAN_AGE_DAYS, log_age_days:
         lines.append("DRY-RUN: nothing moved. Re-run with --apply to archive.")
         return lines
     if plans:
+        for d, _, _ in plans:
+            plan.discard_worktrees(d)  # its step worktrees live in the worktree cache, not in the plan dir; before the archive: the pinned wt_root is read from state.json
         out = _archive([d for d, _, _ in plans], engine.ROOT / "plans_archive", "plans")
         lines.append(f"archived {len(plans)} plans -> {out}")
     if log_files or journal_files:

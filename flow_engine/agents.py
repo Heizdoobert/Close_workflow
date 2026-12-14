@@ -283,7 +283,7 @@ def _scratch_root(workdir):
     avoid = [Path(workdir).resolve(), Path(root).resolve()]
     tmp = Path(tempfile.gettempdir()).resolve()
     if sys.platform != "win32" and any(tmp == a or a in tmp.parents for a in avoid):
-        return "/tmp"  # ponytail: fixed /tmp, not a user-chosen temp root; add a FLOW_SCRATCH_DIR knob if /tmp is ever unusable
+        return "/tmp"  # ponytail: fixed /tmp, not a user-chosen temp root; add a scratch-root setting if /tmp is ever unusable
     return str(tmp)
 
 

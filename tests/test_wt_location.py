@@ -2,6 +2,7 @@
 finds them there, or at the legacy plans/<pid>/wt of plans created before the move."""
 
 import json
+import os
 import shutil
 import subprocess
 import time
@@ -180,3 +181,58 @@ def test_sandbox_binds_a_worktree_at_the_new_location_writable(xdg):
     pairs = list(zip(cmd, cmd[1:]))
     assert ("--bind", str(wt.resolve())) in pairs  # the step's own worktree is the writable path
     assert cmd[cmd.index("--ro-bind") + 1:cmd.index("--ro-bind") + 3] == ["/", "/"]
+
+
+def test_report_names_the_pinned_worktree_root(home, repo, xdg):
+    make_plan(home, repo, "prep", "done", root=xdg / "prep")
+
+    text = (plan.report("prep")).read_text(encoding="utf-8")
+
+    assert f"git worktree remove {xdg / 'prep' / '_plan'}" in text
+    assert "plans/prep/wt" not in text  # the real root, not the legacy path the report used to print
+
+
+def test_tampered_pinned_root_is_ignored_and_nothing_outside_is_deleted(home, repo, xdg, tmp_path):
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "keep.txt").write_text("keep")
+    d = make_plan(home, repo, "ptamper", "done", root=xdg / "ptamper")
+    st = json.loads((d / "state.json").read_text())
+    for bad in ("/", str(victim), str(xdg / "other")):
+        st["wt_root"] = bad
+        (d / "state.json").write_text(json.dumps(st))
+        assert Path(bad) not in plan.wt_dirs(d, st)  # rejected, and never handed to rmtree
+        try:
+            got = plan.wt_root(d, st, repo)
+        except plan.PlanError:  # the default dir exists (make_plan made it): refusing is fine, using the tampered value is not
+            got = None
+        assert got != Path(bad)
+
+    st["wt_root"] = str(victim)
+    (d / "state.json").write_text(json.dumps(st))
+    plan.discard_worktrees(d)
+
+    assert (victim / "keep.txt").read_text() == "keep"
+    events = (engine.LOG.read_text() if engine.LOG.exists() else "")
+    assert "wt_root_ignored" in events
+
+
+def test_new_plan_refuses_a_worktree_dir_another_engine_already_owns(home, repo, xdg):
+    (xdg / "pshared").mkdir(parents=True)  # same cache, same pid: another engine's step dirs
+
+    with pytest.raises(plan.PlanError):
+        plan.wt_root(home / "plans" / "pshared", {}, repo)
+
+
+def test_cleanup_archive_also_discards_the_plan_worktrees(home, repo, xdg, monkeypatch):
+    from flow_engine import cleanup
+
+    monkeypatch.setattr(engine, "LOGS", home / "logs")  # never archive the real logs dir
+    d = make_plan(home, repo, "pold", "done", root=xdg / "pold")
+    old = time.time() - 40 * 86400
+    os.utime(d, (old, old))
+
+    cleanup.run(apply=True)
+
+    assert not (xdg / "pold").exists()
+    assert not (home / "plans" / "pold").exists() and list((home / "plans_archive").glob("plans-*.tar.gz"))

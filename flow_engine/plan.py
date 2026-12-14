@@ -119,25 +119,45 @@ def _pinned(d):
         return {}
 
 
+def _allowed_roots(d):
+    """The only places a plan's worktrees may be: plans/<pid>/wt (legacy), wt_base()/<pid> and tempdir/flow-wt/<pid>, resolved."""
+    return {os.path.realpath(p) for p in (d / "wt", wt_base() / d.name, Path(tempfile.gettempdir()) / "flow-wt" / d.name)}
+
+
+def _pinned_root(d, state):
+    """state.json wt_root when it names an allowed place; anything else (a hand-edited or tampered state) is logged and ignored."""
+    value = (state or {}).get("wt_root")
+    if not value:
+        return None
+    if os.path.realpath(str(value)) in _allowed_roots(d):
+        return Path(value)
+    engine.log(json.dumps({"ts": engine.now(), "event": "wt_root_ignored", "plan": d.name, "wt_root": str(value)[:200]}))
+    return None
+
+
 def wt_root(d, state=None, repo=None):
-    """The directory holding one plan's worktrees: <sid>/ per step and _plan/. A root pinned in state.json (wt_root) wins; a plan
+    """The directory holding one plan's worktrees: <sid>/ per step and _plan/. A valid root pinned in state.json (wt_root) wins; a plan
     that still has plans/<pid>/wt keeps it; a new plan gets wt_base()/<pid>. Never inside the engine tree or the target repo: falls back to
-    the system temp dir, and raises if even that is inside one of them."""
-    if state and state.get("wt_root"):
-        return Path(state["wt_root"])
+    the system temp dir. Refuses (PlanError) when the chosen dir already exists: another engine's step dirs must not be shared."""
+    pinned = _pinned_root(d, state)
+    if pinned:
+        return pinned
     if (d / "wt").is_dir():
         return d / "wt"
     bad = [engine.ROOT] + ([Path(repo)] if repo else [])
     for root in (wt_base() / d.name, Path(tempfile.gettempdir()) / "flow-wt" / d.name):
-        if not any(_inside(root, b) for b in bad):
-            return root
+        if any(_inside(root, b) for b in bad):
+            continue
+        if root.exists():
+            raise PlanError(f"worktree dir {root} already exists: another engine or an old run owns it")
+        return root
     raise PlanError("worktree root would sit inside the engine or the target repo")
 
 
 def wt_dirs(d, state=None):
-    """Every directory this plan's worktrees may be in: the pinned one, the legacy plans/<pid>/wt and the default locations."""
-    return sorted({d / "wt", wt_base() / d.name, Path(tempfile.gettempdir()) / "flow-wt" / d.name}
-                  | ({Path(state["wt_root"])} if state and state.get("wt_root") else set()))
+    """Every directory this plan's worktrees may be in: the pinned one (if valid), the legacy plans/<pid>/wt and the default locations."""
+    pinned = _pinned_root(d, state)
+    return sorted({d / "wt", wt_base() / d.name, Path(tempfile.gettempdir()) / "flow-wt" / d.name} | ({pinned} if pinned else set()))
 
 
 def discard_worktrees(d):
@@ -851,7 +871,8 @@ class Ctx:
     def __init__(self, pid, d, plan, state):
         self.pid, self.d, self.plan, self.state = pid, d, plan, state
         self.repo, self.branch = plan.get("repo") or repo(), f"flow/{pid}"
-        self.wt = Path(state.setdefault("wt_root", str(wt_root(d, state, self.repo))))  # pinned on first run: a resumed plan finds its worktrees where they are
+        self.wt = wt_root(d, state, self.repo)
+        state["wt_root"] = str(self.wt)  # pinned on first run: a resumed plan finds its worktrees where they are
         self.plan_wt = self.wt / "_plan"
         self.slock, self.glock, self.mlock = threading.Lock(), threading.Lock(), threading.Lock()
         self.chain = agents.chain_from_env(None, state.get("parent_model"), "general")  # planner-side work: non-code steps, review, SHIP
@@ -1826,7 +1847,7 @@ def report(pid):
         L += ["", "## Token theo vai trò", "", "| Vai trò | Backend | Lượt | Input | Cache đọc | Output | Suy nghĩ |", "|---|---|---|---|---|---|---|"]
         L += [f"| {r} | {b} | {a[0]} | {a[1]} | {a[2]} | {a[3]} | {a[4]} |" for (r, b), a in agg.items()]
     L += _token_md(st)
-    L += ["", "## Cách review", f"- `git diff {plan['base'][:10]}..flow/{pid}` xem toàn bộ thay đổi", f"- `git merge flow/{pid}` khi đồng ý; `git worktree remove plans/{pid}/wt/_plan` để dọn"]
+    L += ["", "## Cách review", f"- `git diff {plan['base'][:10]}..flow/{pid}` xem toàn bộ thay đổi", f"- `git merge flow/{pid}` khi đồng ý; `git worktree remove {wt_root(d, st, plan.get('repo')) / '_plan'}` để dọn"]
     (d / "report.md").write_text(redact("\n".join(L) + "\n"), encoding="utf-8")
     _atomic(d / "report.json", json.dumps(redact_obj({"plan": plan, "state": st}), indent=2, ensure_ascii=False))
     return d / "report.md"
