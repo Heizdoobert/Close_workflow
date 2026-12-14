@@ -37,6 +37,8 @@ TRANSIENT = re.compile(
 
 READ_TOOLS = "Read,Grep,Glob"
 WRITE_TOOLS = "Read,Grep,Glob,Edit,Write,Bash"
+# C1: short system prompt for prompt-only claude calls (replaces the default one, measured 4976 -> 2628 cache_create tokens)
+PROMPT_ONLY_SYSTEM = "You are a careful reviewer. Follow the user's instructions exactly and answer only in the format they ask for."
 BASH_ALLOW = os.environ.get("FLOW_BASH_ALLOW", "Bash(python3:*) Bash(python:*) Bash(pytest:*) Bash(git status:*) Bash(git diff:*) Bash(ls:*) Bash(cat:*)")
 
 
@@ -291,16 +293,25 @@ def run_claude(model, prompt, o):
     if isinstance(o.events, list):
         i = cmd.index("--output-format")
         cmd[i + 1:i + 2] = ["stream-json", "--verbose"]
+    # C1: claude -p loads the CLAUDE.md files of its cwd's ancestors (~11K tokens under a worktree). A prompt-only call has no
+    # tools, so it runs from an empty scratch dir outside any repo; sandbox.wrap still binds the worktree as before.
+    scratch = None
+    if o.prompt_only and not o.read_repo:
+        cmd += ["--system-prompt", PROMPT_ONLY_SYSTEM]
+        scratch = tempfile.TemporaryDirectory(prefix="flow-prompt-")
     if backend is not None:
         cmd = sandbox.wrap(cmd, o.workdir)
     else:
         sandbox.warn_no_sandbox()
     try:
-        p = _run(cmd, o, stdin=prompt)
+        p = _run(cmd, replace(o, workdir=scratch.name) if scratch else o, stdin=prompt)
     except subprocess.TimeoutExpired:
         return _fail(f"timeout after {o.timeout}s", f"claude:{model}", True)
     except OSError as e:
         return _fail(str(e), f"claude:{model}", False)
+    finally:
+        if scratch is not None:
+            scratch.cleanup()
     if isinstance(o.events, list):
         r = None
         turn = 0
