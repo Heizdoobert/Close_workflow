@@ -394,7 +394,7 @@ def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None)
             raise PlanError(f"planner failed: {res.error}")
         try:
             cand = validate(extract_json(res.text))
-            bad = method.problems(cand.get("analysis"), lambda f: git(wd, "cat-file", "-e", f"HEAD:{f}", check=False).returncode == 0)  # research must cite files that exist
+            bad = method.problems(cand.get("analysis"), lambda f: git(wd, "cat-file", "-t", f"HEAD:{f}", check=False).stdout.strip() == "blob")  # research must cite files that exist (a directory is not one)
             if bad:
                 raise PlanError("; ".join(bad))
             plan = cand
@@ -1084,6 +1084,8 @@ def do_step(ctx, step, rescues_used=0):
     for n in range(1, int(os.environ.get("FLOW_RETRIES", "2")) + 2):
         ev.pop("reflection", None)  # before any break below: an earlier attempt's line is never the last one's
         summary = ""  # likewise the reply: an agent error must not report the reply of an earlier attempt
+        ev.pop("claimed", None)  # likewise the claim and the acceptance result: the handoff reports the newest attempt only
+        acc_last = None
         cap = ctx.cap(sid)  # this step's reservation, minus what it has already paid
         if cap <= 0:
             error = f"plan budget ${ctx.budget} exhausted"
