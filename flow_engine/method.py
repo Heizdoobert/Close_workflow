@@ -38,9 +38,14 @@ def _s(x: Any, n: int = CUT) -> str:
     return str(x or "").strip()[:n]
 
 
+def research_path(x: Any) -> str:
+    """The file part of a research entry: no leading ./ and no trailing :line (planners write file:line). clean() stores this form, so the SHIP check reads the same path."""
+    return re.sub(r":\d+$", "", re.sub(r"^\./", "", _s(x)))
+
+
 def _tracked(r: dict[str, Any], has_file: Callable[[str], bool]) -> bool:
     """A research entry cites a tracked file of the repo: not under .git (the worktree's .git is a file, and git keeps no .git path in a tree) and has_file says it exists at the base commit."""
-    f = re.sub(r"^\./", "", _s(r.get("file")))
+    f = research_path(r.get("file"))
     return bool(f) and ".git" not in re.split(r"[/\\]", f) and has_file(f)
 
 
@@ -66,7 +71,7 @@ def problems(a: Any, has_file: Callable[[str], bool]) -> list[str]:
 def clean(a: Any) -> dict[str, Any]:
     """Only the known keys, strings cut, so plan.json stays small and predictable."""
     b = a["blast_radius"]
-    return {"research": [{"file": _s(r.get("file"), 200), "finding": _s(r.get("finding"), 300)} for r in a["research"] if isinstance(r, dict)][:8],
+    return {"research": [{"file": research_path(_s(r.get("file"), 200)), "finding": _s(r.get("finding"), 300)} for r in a["research"] if isinstance(r, dict)][:8],
             **{k: _s(a.get(k)) for k in SIMPLE},
             "alternatives": [{"option": _s(x.get("option"), 300), "rejected_because": _s(x.get("rejected_because"), 300)} for x in a["alternatives"] if isinstance(x, dict)][:5],
             "blast_radius": {"affected": [_s(x, 200) for x in b["affected"]][:12], "risks": _s(b.get("risks"), 500)}}
