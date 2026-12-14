@@ -122,7 +122,10 @@ def run(apply: bool = False, plan_age_days: float = PLAN_AGE_DAYS, log_age_days:
         return lines
     if plans:
         for d, _, _ in plans:
-            plan.discard_worktrees(d)  # its step worktrees live in the worktree cache, not in the plan dir; before the archive: the pinned wt_root is read from state.json
+            try:
+                plan.discard_worktrees(d)  # its step worktrees live in the worktree cache, not in the plan dir; before the archive: the pinned wt_root is read from state.json
+            except Exception as e:  # one bad plan (a pin that cannot be used, a repo gone) must not abort the whole run
+                engine.log(json.dumps({"ts": engine.now(), "event": "cleanup_worktrees_failed", "plan": d.name, "error": f"{type(e).__name__}: {e}"[:200]}))
         out = _archive([d for d, _, _ in plans], engine.ROOT / "plans_archive", "plans")
         lines.append(f"archived {len(plans)} plans -> {out}")
     if log_files or journal_files:

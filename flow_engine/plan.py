@@ -1,6 +1,6 @@
 """plan -> human approval -> sub-agents in isolated git worktrees (parallel where independent) -> evidence report.
 
-Layout, per plan: <ROOT>/plans/<pid>/{plan.json, plan.md, state.json, STATUS.md, run.log, run.lock, report.md, report.json, journal/}; worktrees in wt_base()/<pid>/ (see wt_root)
+Layout, per plan: <ROOT>/plans/<pid>/{plan.json, plan.md, state.json, STATUS.md, run.log, run.lock, report.md, report.json, journal/}; worktrees in wt_base()/<engine tag>/<pid>/ (see wt_root)
 Git: branch flow/<pid> holds the merged result; each step works on flowstep/<pid>/<step> in its own worktree and is merged
 only after its gates and acceptance command pass. Nothing touches your current branch: you review and merge flow/<pid>.
 state.json is the source of truth (Redis is a best-effort mirror), so a crashed runner can be resumed.
@@ -112,24 +112,80 @@ def _inside(p, root):
 
 
 def _pinned(d):
-    """state.json of a plan dir, {} when unreadable (cleanup must not fail on it)."""
+    """state.json of a plan dir, {} when unreadable or not an object (cleanup must not fail on it)."""
     try:
-        return json.loads((d / "state.json").read_text(encoding="utf-8"))
+        state = json.loads((d / "state.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
+    return state if isinstance(state, dict) else {}
+
+
+def _engine_tag():
+    """Short stable tag of this engine tree: two engines (two checkouts) never share a worktree root."""
+    return hashlib.sha256(str(engine.ROOT.resolve()).encode("utf-8")).hexdigest()[:12]
+
+
+def _default_roots(pid):
+    """Where a new plan's worktrees go: wt_base()/<engine tag>/<pid>, the temp dir as second choice."""
+    return [wt_base() / _engine_tag() / pid, Path(tempfile.gettempdir()) / "flow-wt" / _engine_tag() / pid]
+
+
+def _legacy_roots(d):
+    """Places older engines used: plans/<pid>/wt, wt_base()/<pid> (before the engine tag), tempdir/flow-wt/<pid>."""
+    return [d / "wt", wt_base() / d.name, Path(tempfile.gettempdir()) / "flow-wt" / d.name]
 
 
 def _allowed_roots(d):
-    """The only places a plan's worktrees may be: plans/<pid>/wt (legacy), wt_base()/<pid> and tempdir/flow-wt/<pid>, resolved."""
-    return {os.path.realpath(p) for p in (d / "wt", wt_base() / d.name, Path(tempfile.gettempdir()) / "flow-wt" / d.name)}
+    """The only places a plan's worktrees may be, resolved."""
+    return {os.path.realpath(p) for p in _default_roots(d.name) + _legacy_roots(d)}
+
+
+def _plan_repo(d):
+    """The target repo recorded in plan.json, or None."""
+    try:
+        repo_dir = json.loads((d / "plan.json").read_text(encoding="utf-8")).get("repo")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return repo_dir if isinstance(repo_dir, str) and repo_dir else None
+
+
+def _git_worktrees_under(d, real):
+    """True when the plan's repo still lists a worktree directly under `real` (its worktrees survived a changed cache dir)."""
+    repo_dir = _plan_repo(d)
+    if not repo_dir:
+        return False
+    try:
+        out = subprocess.run(["git", "-C", repo_dir, "worktree", "list", "--porcelain"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    for line in out.splitlines():
+        if line.startswith("worktree ") and Path(os.path.realpath(line[len("worktree "):])).parent == Path(real):
+            return True
+    return False
+
+
+def _accept_pin(d, value):
+    """A pinned root is used when it is one of the allowed places, or when it is this plan's own dir (named by its pid, or plans/<pid>/wt)
+    and its worktrees are still registered in the plan's repo: an XDG_CACHE_HOME or TMPDIR change must not orphan a live plan."""
+    try:
+        if not os.path.isabs(value):
+            return False
+        real = os.path.realpath(value)
+        if real in _allowed_roots(d):
+            return True
+        p = Path(real)
+        own = p.name == d.name or (p.name == "wt" and p.parent.name == d.name)
+        return own and _git_worktrees_under(d, real)
+    except (ValueError, OSError, TypeError):  # NUL byte and friends: not a path
+        return False
 
 
 def _pinned_root(d, state):
-    """state.json wt_root when it names an allowed place; anything else (a hand-edited or tampered state) is logged and ignored."""
-    value = (state or {}).get("wt_root")
+    """state.json wt_root when it names an accepted place; anything else (a hand-edited or tampered state) is logged and ignored."""
+    value = state.get("wt_root") if isinstance(state, dict) else None
     if not value:
         return None
-    if os.path.realpath(str(value)) in _allowed_roots(d):
+    if _accept_pin(d, str(value)):
         return Path(value)
     engine.log(json.dumps({"ts": engine.now(), "event": "wt_root_ignored", "plan": d.name, "wt_root": str(value)[:200]}))
     return None
@@ -137,33 +193,36 @@ def _pinned_root(d, state):
 
 def wt_root(d, state=None, repo=None):
     """The directory holding one plan's worktrees: <sid>/ per step and _plan/. A valid root pinned in state.json (wt_root) wins; a plan
-    that still has plans/<pid>/wt keeps it; a new plan gets wt_base()/<pid>. Never inside the engine tree or the target repo: falls back to
-    the system temp dir. Refuses (PlanError) when the chosen dir already exists: another engine's step dirs must not be shared."""
+    that still has plans/<pid>/wt keeps it; a new plan gets wt_base()/<engine tag>/<pid>. Never inside the engine tree or the target
+    repo: falls back to the system temp dir. An existing dir there is reused (the same engine wrote it; resume reads its worktrees)."""
     pinned = _pinned_root(d, state)
     if pinned:
         return pinned
     if (d / "wt").is_dir():
         return d / "wt"
     bad = [engine.ROOT] + ([Path(repo)] if repo else [])
-    for root in (wt_base() / d.name, Path(tempfile.gettempdir()) / "flow-wt" / d.name):
-        if any(_inside(root, b) for b in bad):
-            continue
-        if root.exists():
-            raise PlanError(f"worktree dir {root} already exists: another engine or an old run owns it")
-        return root
+    for root in _default_roots(d.name):
+        if not any(_inside(root, b) for b in bad):
+            return root
     raise PlanError("worktree root would sit inside the engine or the target repo")
 
 
 def wt_dirs(d, state=None):
-    """Every directory this plan's worktrees may be in: the pinned one (if valid), the legacy plans/<pid>/wt and the default locations."""
+    """Every directory this plan's worktrees may be in: the pinned one (if valid), the current defaults and the legacy locations."""
     pinned = _pinned_root(d, state)
-    return sorted({d / "wt", wt_base() / d.name, Path(tempfile.gettempdir()) / "flow-wt" / d.name} | ({pinned} if pinned else set()))
+    return sorted(set(_default_roots(d.name) + _legacy_roots(d)) | ({pinned} if pinned else set()))
 
 
 def discard_worktrees(d):
-    """Delete every worktree directory of a plan (selftest's own plan; git metadata goes with its throwaway repo)."""
+    """Delete every worktree directory of a plan (selftest's own plan, cleanup), then prune the plan's repo of the stale entries."""
     for root in wt_dirs(d, _pinned(d)):
         shutil.rmtree(root, ignore_errors=True)
+    repo_dir = _plan_repo(d)
+    if repo_dir:
+        try:
+            subprocess.run(["git", "-C", repo_dir, "worktree", "prune"], capture_output=True, timeout=60)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass  # the repo may be gone or not a repo any more: nothing to prune
 
 
 # Audit C3: journal reads the plans dir through this seam (call-time read of the plans_dir global, so
@@ -1312,6 +1371,7 @@ def run(pid):
     try:
         _kill_orphans(d, state)  # under the lock: groups a dead runner left behind are not ours to keep
         ctx = Ctx(pid, d, plan, state)
+        ctx.save()  # the pinned wt_root reaches disk before any worktree dir is made: a crash after this resumes in the same place
         patch = state.get("approved_patch")
         start = plan["base"]
         if patch:

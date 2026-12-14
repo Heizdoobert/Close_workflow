@@ -76,7 +76,7 @@ def make_plan(home, repo, pid, status, steps=("s1", "s2"), root=None, legacy=Fal
 def test_new_root_is_outside_the_engine_tree_and_the_target_repo(home, repo, xdg):
     root = plan.wt_root(home / "plans" / "p1", {}, repo)
 
-    assert root == xdg / "p1"
+    assert root == xdg / plan._engine_tag() / "p1"
     assert not inside(root, home) and not inside(root, repo)
     # no ancestor of the worktree is the engine root or inside it, so no engine CLAUDE.md is in claude's ancestor chain
     assert not any(a == home or home in a.parents for a in root.parents)
@@ -111,8 +111,8 @@ def test_ctx_pins_the_root_once_and_keeps_legacy_plans_in_place(home, repo, xdg)
     d_new.mkdir(parents=True)
     st_new = {"id": "pnew", "status": "approved", "steps": {}}
     ctx = plan.Ctx("pnew", d_new, {"repo": str(repo), "steps": []}, st_new)
-    assert ctx.wt == xdg / "pnew" and ctx.plan_wt == xdg / "pnew" / "_plan"
-    assert st_new["wt_root"] == str(xdg / "pnew")
+    assert ctx.wt == xdg / plan._engine_tag() / "pnew" and ctx.plan_wt == ctx.wt / "_plan"
+    assert st_new["wt_root"] == str(ctx.wt)
 
     d_old = make_plan(home, repo, "pold", "approved", legacy=True)
     st_old = json.loads((d_old / "state.json").read_text())
@@ -217,11 +217,93 @@ def test_tampered_pinned_root_is_ignored_and_nothing_outside_is_deleted(home, re
     assert "wt_root_ignored" in events
 
 
-def test_new_plan_refuses_a_worktree_dir_another_engine_already_owns(home, repo, xdg):
-    (xdg / "pshared").mkdir(parents=True)  # same cache, same pid: another engine's step dirs
+def test_resume_without_a_pin_takes_the_existing_default_dir(home, repo, xdg):
+    # a crash between Ctx() and the first save left the dir but no wt_root: the plan must still resume there
+    existing = xdg / plan._engine_tag() / "pshared"
+    existing.mkdir(parents=True)
 
-    with pytest.raises(plan.PlanError):
-        plan.wt_root(home / "plans" / "pshared", {}, repo)
+    assert plan.wt_root(home / "plans" / "pshared", {}, repo) == existing
+
+
+def test_two_engine_trees_never_share_a_worktree_root(home, repo, xdg, tmp_path, monkeypatch):
+    other = tmp_path / "other-engine"
+    other.mkdir()
+    a = plan.wt_root(home / "plans" / "psame", {}, repo)
+    monkeypatch.setattr(engine, "ROOT", other)
+    b = plan.wt_root(other / "plans" / "psame", {}, repo)
+
+    assert a != b and a.name == b.name == "psame"
+
+
+def test_pin_is_persisted_before_any_worktree_is_made(home, repo, xdg):
+    d = make_plan(home, repo, "ppin", "approved")  # no worktrees yet
+    st = json.loads((d / "state.json").read_text())
+    ctx = plan.Ctx("ppin", d, json.loads((d / "plan.json").read_text()), st)
+    ctx.save()  # what run() does right after building Ctx, before mkdir
+
+    assert json.loads((d / "state.json").read_text())["wt_root"] == str(xdg / plan._engine_tag() / "ppin")
+
+
+def test_pinned_root_survives_a_moved_cache_when_its_worktrees_exist(home, repo, xdg, tmp_path, monkeypatch):
+    d = make_plan(home, repo, "pmoved", "done", root=xdg / "pmoved")
+    moved = tmp_path / "moved-cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(moved))  # XDG changed after the run: the pin is still the real place
+
+    st = json.loads((d / "state.json").read_text())
+    assert plan.wt_root(d, st, repo) == xdg / "pmoved"
+    assert xdg / "pmoved" in plan.wt_dirs(d, st)
+
+
+def test_moved_cache_without_worktrees_under_the_pin_is_still_ignored(home, repo, xdg, tmp_path):
+    d = make_plan(home, repo, "pgone", "done")
+    fake = tmp_path / "elsewhere" / "pgone"
+    st = {"wt_root": str(fake)}
+
+    assert fake not in plan.wt_dirs(d, st)
+
+
+def test_nul_and_relative_pins_are_ignored_not_raised(home, repo, xdg):
+    d = make_plan(home, repo, "pbad", "done", root=xdg / "pbad")
+
+    for bad in ("\u0000", "rel/pbad", "a\u0000/pbad"):
+        st = {"wt_root": bad}
+        assert plan._pinned_root(d, st) is None
+        assert Path(bad) not in plan.wt_dirs(d, st)
+
+
+def test_non_dict_state_is_treated_as_empty(home, repo, xdg):
+    d = make_plan(home, repo, "plist", "done", root=xdg / "plist")
+    (d / "state.json").write_text("[1, 2]")
+
+    assert plan.wt_root(d, [1, 2], repo) == xdg / plan._engine_tag() / "plist"
+    plan.discard_worktrees(d)  # must not raise
+    assert not (xdg / "plist").exists()
+
+
+def test_discard_prunes_the_plan_repo(home, repo, xdg):
+    d = make_plan(home, repo, "pprune", "done", root=xdg / "pprune")
+
+    plan.discard_worktrees(d)
+
+    assert str(xdg / "pprune") not in sh(repo, "git", "worktree", "list", "--porcelain")
+
+
+def test_cleanup_continues_past_a_plan_whose_pin_cannot_be_used(home, repo, xdg, monkeypatch):
+    from flow_engine import cleanup
+
+    monkeypatch.setattr(engine, "LOGS", home / "logs")
+    bad = make_plan(home, repo, "pbad2", "done")
+    st = json.loads((bad / "state.json").read_text())
+    st["wt_root"] = "\u0000"
+    (bad / "state.json").write_text(json.dumps(st))
+    old = time.time() - 40 * 86400
+    os.utime(bad, (old, old))
+    good = make_plan(home, repo, "pgood", "done", root=xdg / "pgood")
+    os.utime(good, (old, old))
+
+    cleanup.run(apply=True)  # must not raise
+
+    assert not (home / "plans" / "pgood").exists() and not (xdg / "pgood").exists()
 
 
 def test_cleanup_archive_also_discards_the_plan_worktrees(home, repo, xdg, monkeypatch):
