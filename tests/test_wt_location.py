@@ -855,6 +855,8 @@ def test_kill_tree_does_not_wait_for_a_grandchild_that_holds_the_pipe(monkeypatc
         plangit._kill_tree(p)
         elapsed = time.time() - t0
         assert elapsed < bound, f"_kill_tree took {elapsed:.1f}s: it waited for the grandchild that holds the pipe"
+        # nt arm is smoke-only: nothing here proves the grandchild survived taskkill /T on Windows, so only the bound is checked there.
+        # test_kill_tree_returns_bounded_with_a_pipe_holding_fake_on_every_os is the deterministic guard on nt.
         if os.name != "nt":  # on POSIX the grandchild must still hold the pipe, or the test proves nothing
             os.kill(grandchild, 0)
     finally:
@@ -865,6 +867,75 @@ def test_kill_tree_does_not_wait_for_a_grandchild_that_holds_the_pipe(monkeypatc
                 pass
         if p.poll() is None:
             p.kill()
+
+
+def test_kill_tree_returns_bounded_with_a_pipe_holding_fake_on_every_os(monkeypatch):
+    """Deterministic on every OS, no real process, signal or taskkill. The fake pipe blocks in read() the way a surviving grandchild
+    would, so any wait on it that is not bounded hangs. The thread join turns a hang into a failure. Guards against a blocking
+    p.stdout.close(), an unbounded communicate() and an unbounded wait().
+    Not a real Windows pipe: the reader-thread timing on nt is unverified here, only the call pattern is checked."""
+    monkeypatch.setattr(plangit, "KILL_DRAIN", 1)
+    monkeypatch.setattr(plangit.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr=""))  # nt taskkill
+    monkeypatch.setattr(plangit.os, "killpg", lambda *a, **k: None, raising=False)  # POSIX: never signal a real group
+    gate = threading.Event()  # set in teardown: unblocks the fake reader
+    wait_gate = threading.Event()  # set in teardown: unblocks a wait() with no timeout
+
+    class _BlockingPipe:
+        def __init__(self, calls):
+            self.calls = calls
+            self.lock = threading.Lock()  # the reader holds it in read(), as CPython's buffered reader does
+
+        def read(self):
+            with self.lock:
+                gate.wait()
+            return ""
+
+        def close(self):
+            self.calls["close"] += 1
+            with self.lock:  # blocks while the reader is inside read(), like a real buffered close()
+                pass
+
+    class _FakePopen:
+        def __init__(self):
+            self.pid = 999999  # fake: never signalled, the os.killpg and subprocess.run patches above take the kill
+            self.calls = {"close": 0, "wait_timeout": [], "communicate_timeout": []}
+            self.stdout = _BlockingPipe(self.calls)
+            self._reader = threading.Thread(target=self.stdout.read, daemon=True)
+            self._reader.start()
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            self.calls["wait_timeout"].append(timeout)
+            if timeout is None:
+                wait_gate.wait()  # unbounded wait: blocks until teardown, so the join below fails
+            return 0
+
+        def communicate(self, timeout=None):
+            self.calls["communicate_timeout"].append(timeout)
+            self._reader.join(timeout)  # timeout None: blocks with the reader, as a real unbounded communicate would
+            if self._reader.is_alive():
+                raise subprocess.TimeoutExpired(cmd="git", timeout=timeout)
+            return ("", "")
+
+    p = _FakePopen()
+    done = threading.Thread(target=plangit._kill_tree, args=(p,), daemon=True)
+    try:
+        t0 = time.time()
+        done.start()
+        done.join(plangit.KILL_DRAIN * 3 + 2)  # slack so a healthy run is never cut short; a blocking mutation fails here
+        elapsed = time.time() - t0
+        assert not done.is_alive(), "_kill_tree did not return: it blocked on the pipe or on an unbounded wait"
+        assert elapsed < plangit.KILL_DRAIN * 3, f"_kill_tree took {elapsed:.1f}s"
+        assert p.calls["close"] == 0, "_kill_tree closed stdout: a close() waits on the reader thread"
+        assert p.calls["communicate_timeout"] and all(t is not None for t in p.calls["communicate_timeout"]), p.calls
+        assert p.calls["wait_timeout"] and all(t is not None for t in p.calls["wait_timeout"]), p.calls
+    finally:
+        gate.set()
+        wait_gate.set()
+        done.join(5)
+        p._reader.join(5)
 
 
 def test_merge_timeout_is_a_failed_merge_and_is_aborted(home, monkeypatch, tmp_path):
