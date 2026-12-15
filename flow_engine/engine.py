@@ -9,9 +9,20 @@ import shutil
 import sqlite3
 import time
 from pathlib import Path
+from typing import Any
 
-from flow_engine import agents, api, backup, bridge, gate, intake, notify, sandbox
-from flow_engine.cost import CostEstimator
+from flow_engine import (
+    agents,
+    api,
+    backup,
+    bridge,
+    filelock,
+    gate,
+    intake,
+    notify,
+    sandbox,
+)
+from flow_engine.cost import estimate_spent
 from flow_engine.resp import Redis, RedisError
 
 ROOT = Path(os.environ.get("FLOW_HOME") or Path(__file__).resolve().parent.parent)
@@ -27,7 +38,7 @@ agents.set_engine_root(lambda: ROOT)
 sandbox.set_engine_root(lambda: ROOT)
 
 
-def user():
+def user() -> str:
     """The caller's namespace for multi-user installs (SRS §2.2): FLOW_USER, else '' (flat single-user, keys unchanged)."""
     return os.environ.get("FLOW_USER", "").strip()
 
@@ -98,11 +109,11 @@ load_env()
 load_config()
 
 
-def now():
+def now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
-def redis():
+def redis() -> Any:
     """SRS v3.0: the SQLite queue store is the default broker; FLOW_QUEUE=redis opts back in."""
     from flow_engine import queue_store
     if os.environ.get("FLOW_QUEUE", "sqlite").strip().lower() in ("redis", "tcp"):
@@ -289,7 +300,6 @@ def _execute(tid, message):
     tok = {"input_tokens": 0, "cache_read": 0, "cache_create": 0, "output_tokens": 0}
     spent, attempt, ok, res, gate_out, first_fail, trace = 0.0, 0, False, agents.Result(False), "", "", []
     prompt = bridge.recall(message) + message
-    estimator = CostEstimator()  # one pricing snapshot for this task's budget (cost.py is the single source of truth)
     budget_hit = False
     with intake.transaction(ROOT) as db:  # BR-4: the cap is the task's pool, raised only via an approval with reason
         budget = intake.task_budget(db, user(), tid)
@@ -305,7 +315,7 @@ def _execute(tid, message):
         if cost == 0 and tokens:
             who = res.backend or (chain[0].rstrip("!+") if chain else "")
             if who.startswith("agy:"):  # agy reports tokens, not dollars: estimate its spend so the budget below still binds
-                cost = estimator.estimate(who, tokens)
+                cost = estimate_spent(who, tokens) or 0.0  # unknown price: 0 here, logged by cost.py; the token budget still binds
         spent += cost
         with intake.transaction(ROOT) as db:  # settle this call exactly once: spent survives Redis expiry and resumes
             intake.record_cost(db, user(), tid, f"{tid}:{int(time.time()*1000)}:{attempt}", res.backend or model, cost)
@@ -374,13 +384,7 @@ def try_lock(path):
     """Hold an OS file lock for the process lifetime (released automatically on crash). None = someone else holds it."""
     f = open(path, "a+")
     try:
-        if os.name == "nt":
-            import msvcrt
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        filelock.acquire(f, blocking=False)
     except OSError:
         f.close()
         return None
@@ -457,8 +461,8 @@ def _task_workdir(message, tid=""):
                 wd = json.loads(row[0]).get("workdir")
                 if wd:
                     return Path(wd)
-        except (sqlite3.Error, ValueError, OSError):
-            pass  # no row / unreadable payload: fall through to the env/ROOT defaults
+        except (sqlite3.Error, ValueError, OSError) as e:
+            _workdir_fallback(tid, e, "FLOW_WORKDIR" if os.environ.get("FLOW_WORKDIR") else "ROOT")  # no row / unreadable payload: fall through to the env/ROOT defaults
     wd = os.environ.get("FLOW_WORKDIR")
     if wd:
         return Path(wd)
@@ -466,9 +470,17 @@ def _task_workdir(message, tid=""):
         payload = json.loads(message)
         if isinstance(payload, dict) and payload.get("workdir"):
             return Path(payload["workdir"])
-    except (ValueError, TypeError):
-        pass
+    except (ValueError, TypeError) as e:
+        if message.lstrip().startswith("{"):  # a JSON-looking message that does not parse: the fallback is silent otherwise
+            _workdir_fallback(tid, e, "ROOT")
     return Path(ROOT)
+
+
+def _workdir_fallback(tid, e, used):
+    try:
+        log(json.dumps({"ts": now(), "event": "workdir_fallback", "task_id": tid, "reason": type(e).__name__, "used": used}))
+    except OSError:
+        pass  # an unwritable log must not turn the fallback into a crash
 
 
 def _process(path, redis_):

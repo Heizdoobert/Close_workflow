@@ -12,7 +12,7 @@ from flow_engine import agents, api, apilog, engine
 KEY = "sk-planted-SECRET-do-not-leak"
 MODEL = "anthropic/claude-haiku"
 USAGE = {"input_tokens": 12, "output_tokens": 5, "cache_read": 4, "cache_create": 3, "thinking": 0}
-EXPECTED = {"ts", "event", "role", "backend", "model", "input_tokens", "output_tokens", "cache_read", "cache_create", "cost_usd", "duration_ms", "status"}
+EXPECTED = {"ts", "event", "role", "backend", "model", "tag", "input_tokens", "output_tokens", "cache_read", "cache_create", "cost_usd", "duration_ms", "status"}
 
 
 @pytest.fixture
@@ -48,6 +48,12 @@ def test_line_is_one_json_object_with_the_expected_keys():
     assert rec["role"] == "planner" and rec["backend"] == "api:anthropic" and rec["model"] == MODEL
     assert (rec["input_tokens"], rec["output_tokens"], rec["cache_read"], rec["cache_create"]) == (12, 5, 4, 3)
     assert rec["cost_usd"] == 0.5 and rec["duration_ms"] == 120 and rec["status"] == "ok"
+
+
+def test_tag_defaults_to_empty_string():
+    rec = json.loads(apilog.line("planner", "api:anthropic", MODEL, USAGE, 0.5, 1, "ok"))
+    assert rec["tag"] == ""
+    assert rec["role"] == "planner" and rec["status"] == "ok"  # the other keys are unchanged
 
 
 def test_unknown_cost_is_null_not_zero():

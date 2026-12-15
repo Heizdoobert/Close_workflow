@@ -24,6 +24,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -205,6 +206,8 @@ class _BwrapAdapter:
             cmd += _claude_hidden()
         cmd += _hidden(wd)
         cmd += _no_signing(wd)
+        if not claude and os.environ.get("FLOW_SANDBOX_NONET") == "1":  # test and acceptance code gets no network
+            cmd.append("--unshare-net")
         return cmd + ["--die-with-parent", "--"] + list(argv)
 
 
@@ -299,12 +302,51 @@ def backend_name() -> str | None:
     return name if name in _BACKENDS else None
 
 
+_LIMIT_KEYS = ("cpu", "nproc", "as", "fsize")
+_LIMIT_MAX = 2 ** 63 - 1  # the largest value a POSIX rlimit takes (RLIM_INFINITY)
+_SIZE_UNITS = {"": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}
+
+
+def limits_argv(raw):
+    """prlimit prefix for FLOW_SANDBOX_LIMITS, e.g. "cpu=60,as=2g,nproc=256,fsize=100m". Sizes take an optional k/m/g
+    (binary) suffix and are passed to prlimit as bytes, since prlimit does not parse suffixes. Unknown keys, repeated
+    keys, empty entries and values that are not positive integers raise ValueError: nothing here reaches a shell."""
+    flags, seen = [], set()
+    for item in raw.split(","):
+        if any(ch.isspace() for ch in item):  # no whitespace anywhere: a stray space or newline would change the value
+            raise ValueError(f"FLOW_SANDBOX_LIMITS: whitespace in entry {item!r} (write e.g. cpu=60,as=2g with no spaces)")
+        key, sep, val = item.partition("=")
+        if not sep or key not in _LIMIT_KEYS or key in seen:
+            raise ValueError(f"FLOW_SANDBOX_LIMITS: bad entry {item.strip()!r} (keys: {', '.join(_LIMIT_KEYS)}, each once)")
+        seen.add(key)
+        if key in ("as", "fsize"):
+            m = re.fullmatch(r"([0-9]+)([kmgKMG]?)", val)  # ASCII only: \d and isdigit() also match other scripts' digits
+            if not m:
+                raise ValueError(f"FLOW_SANDBOX_LIMITS: {key} needs a size such as 2g or 100m, got {val!r}")
+            n = int(m.group(1)) * _SIZE_UNITS[m.group(2).lower()]
+        else:
+            if not re.fullmatch(r"[0-9]+", val):
+                raise ValueError(f"FLOW_SANDBOX_LIMITS: {key} needs a whole number, got {val!r}")
+            n = int(val)
+        if not 0 < n <= _LIMIT_MAX:
+            raise ValueError(f"FLOW_SANDBOX_LIMITS: {key} must be between 1 and {_LIMIT_MAX}, got {val!r}")
+        flags.append(f"--{key}={n}")
+    return ["prlimit", *flags, "--"]
+
+
 def wrap(argv, workdir, claude: bool = True) -> list[str]:
-    """Wrap a command with the selected backend and its credential policy."""
+    """Wrap a command with the selected backend and its credential policy. FLOW_SANDBOX_LIMITS, when set, puts prlimit in front."""
     name = backend_name()
     if name is None:
         raise RuntimeError("no usable sandbox backend")
-    return _BACKENDS[name].wrap(argv, workdir, claude=claude)
+    cmd = _BACKENDS[name].wrap(argv, workdir, claude=claude)
+    raw = os.environ.get("FLOW_SANDBOX_LIMITS")
+    if raw is None:  # unset: off; set but blank is an error, limits_argv rejects it
+        return cmd
+    prefix = limits_argv(raw)
+    if shutil.which("prlimit") is None:
+        raise RuntimeError("FLOW_SANDBOX_LIMITS is set but prlimit (util-linux) is not installed")
+    return prefix + cmd
 
 
 _warned = False

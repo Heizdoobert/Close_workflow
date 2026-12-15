@@ -23,3 +23,8 @@ harness/runs/
 vendor/
 .agent/artifacts/
 .agent/harness/
+
+# --- mutation testing (mutmut working dirs, see [tool.mutmut]) ---
+mutants/
+.mutmut-cache
+mutmut-debug.log

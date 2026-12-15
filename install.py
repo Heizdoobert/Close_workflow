@@ -59,6 +59,18 @@ def make_venv():
     if not (BIN / ("python.exe" if WIN else "python")).exists():
         say(f"creating {VENV}")
         run([sys.executable, "-m", "venv", VENV], check=True)
+    ensure_pip()
+
+
+def ensure_pip():
+    """A venv made by `uv venv` (or `uv sync`) has no pip, and an existing venv is never recreated: seed pip with ensurepip."""
+    venv_py = BIN / ("python.exe" if WIN else "python")
+    if run([venv_py, "-m", "pip", "--version"], capture_output=True).returncode == 0:
+        return
+    say("venv has no pip: seeding it with ensurepip")
+    if run([venv_py, "-m", "ensurepip", "--upgrade"], capture_output=True).returncode != 0:
+        sys.exit(f"{venv_py} has no pip and ensurepip failed. Fix: delete {VENV} and re-run install.py, "
+                 f"or seed it with `uv venv --seed {VENV}`")
 
 
 def install_packages(agent_src, embed):

@@ -44,3 +44,10 @@ def test_dependabot_covers_actions_weekly():
     text = DEPENDABOT.read_text(encoding="utf-8")
     assert 'package-ecosystem: "github-actions"' in text
     assert 'interval: "weekly"' in text
+
+
+def test_test_job_installs_from_the_lock_with_the_test_extra():
+    # --frozen: the install must use uv.lock as committed, never re-resolve; --extra test brings hypothesis.
+    text = _ci_text()
+    assert "uv sync --frozen --extra test" in text
+    assert 'pip install -e ".[test]"' not in text

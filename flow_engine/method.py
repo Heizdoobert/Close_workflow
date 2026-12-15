@@ -13,11 +13,17 @@ or orphan anything it did not declare (gate.blast_radius), review findings must 
 root cause or the spec is true. The coverage table says which is which.
 """
 
+from __future__ import annotations
+
 import re
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
+from typing import Any
+
+from flow_engine.claims import inside_root, verified_line
 
 TEXT_MIN = 20
-SHAPE = ('"analysis":{"research":[{"file":"path that exists in the repo","finding":"what you learned there"}],"root_cause":"why the problem or need exists",'
+SHAPE = ('"analysis":{"research":[{"file":"path of a tracked file in the repo (not under .git)","finding":"what you learned there"}],"root_cause":"why the problem or need exists",'
          '"approach":"how it can be done","alternatives":[{"option":"another way","rejected_because":"why not"}],"fix":"the chosen solution and why it is the best",'
          '"blast_radius":{"affected":["paths or modules that call or depend on what changes"],"risks":"what could break and how the plan avoids it"},'
          '"spec":"detailed technical spec: behaviour, interfaces, edge cases"}')
@@ -28,17 +34,31 @@ SIMPLE = ("root_cause", "approach", "fix", "spec")
 CUT = 1500
 
 
-def _s(x, n=CUT):
+def _s(x: Any, n: int = CUT) -> str:
     return str(x or "").strip()[:n]
 
 
-def problems(a, has_file):
+def research_path(x: Any) -> str:
+    """The file part of a research entry: no leading ./ and no trailing :line (planners write file:line). clean() stores this form, so the SHIP check reads the same path."""
+    return re.sub(r":\d+$", "", re.sub(r"^\./", "", _s(x)))
+
+
+def _tracked(r: dict[str, Any], has_file: Callable[[str], bool]) -> bool:
+    """A research entry cites a tracked file of the repo: not under .git (the worktree's .git is a file, and git keeps no .git path in a tree) and has_file says it exists at the base commit."""
+    f = research_path(r.get("file"))
+    return bool(f) and ".git" not in re.split(r"[/\\]", f) and has_file(f)
+
+
+def problems(a: Any, has_file: Callable[[str], bool]) -> list[str]:
     """What is missing or weak in an analysis block (empty list = fine). has_file(path) says whether a cited file exists at the base commit."""
     if not isinstance(a, dict):
         return ["analysis block missing (research, root_cause, approach, alternatives, fix, blast_radius, spec)"]
     out = [f"analysis.{k} missing or shorter than {TEXT_MIN} chars" for k in SIMPLE if len(_s(a.get(k))) < TEXT_MIN]
     rs = [r for r in (a.get("research") or []) if isinstance(r, dict)]
-    if not any(len(_s(r.get("finding"))) >= 10 and has_file(re.sub(r"^\./", "", _s(r.get("file")))) for r in rs):
+    bad = [_s(r.get("file"), 80) for r in rs if not _tracked(r, has_file)]  # every entry counts: one bad path is a re-ask, not a silent pass
+    if bad:
+        out.append("analysis.research must cite tracked files of the repo (not under .git): " + ", ".join(bad[:3]))
+    if not any(len(_s(r.get("finding"))) >= 10 and _tracked(r, has_file) for r in rs):
         out.append("analysis.research needs at least one {file, finding} where the file exists in the repo: " + (f"not found: {[_s(r.get('file'), 80) for r in rs][:3]}" if rs else "none given"))
     if not any(isinstance(x, dict) and _s(x.get("option")) and _s(x.get("rejected_because")) for x in (a.get("alternatives") or [])):
         out.append("analysis.alternatives needs at least one {option, rejected_because}")
@@ -48,29 +68,34 @@ def problems(a, has_file):
     return out
 
 
-def clean(a):
+def clean(a: Any) -> dict[str, Any]:
     """Only the known keys, strings cut, so plan.json stays small and predictable."""
     b = a["blast_radius"]
-    return {"research": [{"file": _s(r.get("file"), 200), "finding": _s(r.get("finding"), 300)} for r in a["research"] if isinstance(r, dict)][:8],
+    return {"research": [{"file": research_path(_s(r.get("file"), 200)), "finding": _s(r.get("finding"), 300)} for r in a["research"] if isinstance(r, dict)][:8],
             **{k: _s(a.get(k)) for k in SIMPLE},
             "alternatives": [{"option": _s(x.get("option"), 300), "rejected_because": _s(x.get("rejected_because"), 300)} for x in a["alternatives"] if isinstance(x, dict)][:5],
             "blast_radius": {"affected": [_s(x, 200) for x in b["affected"]][:12], "risks": _s(b.get("risks"), 500)}}
 
 
-def _cut(text, n):
+def _as_list(x: Any) -> list[Any]:
+    """An optional list field: anything else (a number, a string) is ignored, never iterated."""
+    return x if isinstance(x, list) else []
+
+
+def _cut(text: str, n: int) -> str:
     return text.encode()[:n].decode(errors="ignore")
 
 
-def brief(a, limit=1100):
+def brief(a: Any, limit: int = 1100) -> str:
     """What each step agent is told of the analysis: the chosen approach, the blast radius and the spec, within `limit` bytes."""
     if not a:
         return ""
     t = (f"Plan analysis (follow it):\nfix: {_cut(a['fix'], 250)}\naffected, must keep working: {_cut('; '.join(a['blast_radius']['affected']) or 'nothing existing', 250)}\n"
          f"spec: {_cut(a['spec'], 450)}\n")
-    return _cut(t, limit) + "\n"
+    return _cut(t, max(0, limit - 1)) + "\n"  # the newline is part of the limit
 
 
-def md(a, each=120):
+def md(a: Any, each: int = 120) -> list[str]:
     """Compact form for plan.md (the full text stays in plan.json)."""
     if not a:
         return []
@@ -79,7 +104,7 @@ def md(a, each=120):
             f"- blast radius: {_cut('; '.join(a['blast_radius']['affected']) or '-', each)} | risks: {_cut(a['blast_radius']['risks'], each)}", f"- spec: {_cut(a['spec'], each)}", ""]
 
 
-def report_md(a):
+def report_md(a: Any) -> list[str]:
     """The analysis in full, for the top of report.md (Vietnamese labels like the rest of the report)."""
     if not a:
         return ["_Plan này không có khối analysis (plan cũ hoặc viết tay): bước 1-6 không được kiểm._"]
@@ -89,7 +114,7 @@ def report_md(a):
                f"**6. Spec:** {a['spec']}"])
 
 
-def cap_diff(diff, limit):
+def cap_diff(diff: str, limit: int) -> str:
     """Cut a diff at a line boundary under `limit` bytes, saying so."""
     if len(diff.encode()) <= limit:
         return diff
@@ -99,56 +124,53 @@ def cap_diff(diff, limit):
         if size > limit:
             break
         out.append(line)
-    return "\n".join(out) + f"\n... (diff cut at {limit} bytes: read the rest with Read/Grep)"
+    return "\n".join(out) + f"\n... (diff cut at {limit} bytes: judge only the part shown and say what is unseen)"
 
 
-def scout_prompt(goal, spec, changed):
+def scout_prompt(goal: str, spec: str, changed: Iterable[str]) -> str:
     return ("You are the scout of an automated engineering system. Read-only: do not edit anything. The merged result of a plan is in your current directory.\n"
             "Reviewers who decide whether to ship will rely on what you gather, so they do not have to read the repository again. Gather facts, do not judge.\n"
             f"Goal: {goal}\nSpec: {_cut(spec, 600)}\nChanged files: {', '.join(changed)}\n\n"
-            "Read every changed file and its tests. Collect up to 40 facts: for each public function or branch that changed, where it is called from, which test "
+            "Read every changed file and its tests. Collect up to 12 facts: for each public function or branch that changed, where it is called from, which test "
             "exercises it (or that none does), how error paths and edge cases of the spec are handled, anything touching input validation, files, processes or secrets.\n"
             'Reply with ONLY one JSON object: {"facts":[{"file":"path","line":0,"quote":"one line copied exactly from that file","note":"what this line shows"}]}\n'
             "A fact whose quote is not found verbatim in the file is thrown away. To say something is missing, quote the line where it would be expected.")
 
 
-def map_prompt(goal):
+def map_prompt(goal: str) -> str:
     return ("You are the scout of an automated engineering system. Read-only: do not edit anything. The repository is in your current directory.\n"
             "The planner who must plan this goal will rely on what you gather, so they do not have to search the repository. Gather facts, do not judge or design.\n"
             f"Goal: {goal}\n\n"
-            "Find the files, functions and tests this goal touches, who calls them, what they import, how the code is laid out, the conventions to follow and how tests are run. Up to 40 facts.\n"
+            "Find the files, functions and tests this goal touches, who calls them, what they import, how the code is laid out, the conventions to follow and how tests are run. Up to 12 facts.\n"
             'Reply with ONLY one JSON object: {"facts":[{"file":"path","line":0,"quote":"one line copied exactly from that file","note":"what this line shows"}]}\n'
             "A fact whose quote is not found verbatim in the file is thrown away.")
 
 
-def parse_scout(obj, wt):
+def parse_scout(obj: Any, wt: str) -> dict[str, Any]:
     """Keep a fact only when its quote is really a line of the file it names (inside the worktree); the line number is corrected to where the quote is."""
-    root, facts, raw, cache = Path(wt).resolve(), [], [i for i in (obj.get("facts") if isinstance(obj.get("facts"), list) else []) if isinstance(i, dict)], {}
+    facts, raw = [], [i for i in (obj.get("facts") if isinstance(obj.get("facts"), list) else []) if isinstance(i, dict)]
+    cache: dict[str, list[str]] = {}
     for i in raw:
         f, quote = _s(i.get("file"), 300), _s(i.get("quote"), 200)
-        path = (root / f).resolve()
-        if not f or len(quote) < 3 or not path.is_relative_to(root) or not path.is_file():
-            continue
-        if f not in cache:
-            cache[f] = path.read_text(errors="ignore").splitlines()
-        hits = [n for n, line in enumerate(cache[f], 1) if quote in line]
-        if hits:
-            want = int(i["line"]) if str(i.get("line", "")).isdigit() else 0
-            facts.append({"file": f, "line": min(hits, key=lambda n: abs(n - want)), "quote": quote, "note": _s(i.get("note"), 200)})
+        line_hint = str(i.get("line", ""))
+        want = int(line_hint) if line_hint.isascii() and line_hint.isdigit() and len(line_hint) < 19 else 0  # isdigit accepts '²', int() does not
+        n = verified_line(wt, f, quote, want, cache)
+        if n is not None:
+            facts.append({"file": f, "line": n, "quote": quote, "note": _s(i.get("note"), 200)})
     return {"status": "ok", "facts": facts[:40], "dropped": len(raw) - len(facts)}
 
 
-def scout_text(facts, limit=6000):
+def scout_text(facts: list[dict[str, Any]], limit: int = 6000) -> str:
     """The block review and the SHIP personas get. Empty when there is no scout."""
     if not facts:
         return ""
     return ("Facts gathered by a scout that read the merged result (each quote was checked against the file by the harness; the notes are the scout's own reading, not checked). "
-            "Decide from the diff and these facts. Open a file only when a fact you need is missing or you doubt a note.\n"
+            "Decide from the diff and these facts; say what you could not check.\n"
             + _cut("\n".join(f"- {x['file']}:{x['line']} `{x['quote']}`: {x['note']}" for x in facts), limit) + "\n\n")
 
 
-def review_prompt(goal, spec, changed, diff, facts=""):
-    return ("You are the review and simplification agent of an automated engineering system. Read-only: do not edit anything. The merged result of a plan is in your current directory.\n"
+def review_prompt(goal: str, spec: str, changed: Iterable[str], diff: str, facts: str = "") -> str:
+    return ("You are the review and simplification agent of an automated engineering system. You have no tools: judge only the goal, spec, diff and facts below, and say what you could not check.\n"
             f"Goal: {goal}\nSpec: {_cut(spec, 600)}\nChanged files: {', '.join(changed)}\nDiff:\n{diff}\n\n{facts}"
             'Reply with ONLY one JSON object: {"review":[{"file":"","line":0,"severity":"high|medium|low","problem":"","fix":""}],"simplify":[{"file":"","what":""}],'
             '"edge_cases":["edge cases you checked"]}\n'
@@ -156,25 +178,25 @@ def review_prompt(goal, spec, changed, diff, facts=""):
             "Report only what you can point to in the diff; use empty lists when it is clean.")
 
 
-def parse_review(obj, changed):
+def parse_review(obj: Any, changed: Iterable[str]) -> dict[str, Any]:
     """Keep only findings about files that are in the diff (anything else is a guess); count the rest as dropped.
     An answer whose `review` is not a list of objects is not the review schema: not_run, never a silent empty 'ok'. An unknown severity counts as high (fail closed)."""
     items = obj.get("review") if isinstance(obj, dict) else None
     if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
         return {"status": "not_run", "error": "the answer is not the review schema"}
 
-    def keep(items, fields):
+    def keep(items: Any, fields: tuple[str, ...]) -> tuple[list[dict[str, str]], int]:
         ok = [i for i in (items if isinstance(items, list) else []) if isinstance(i, dict)]
-        good = [{f: _s(i.get(f), 250) for f in fields} for i in ok if _s(i.get("file"), 300) in changed][:10]
-        return good, len(ok) - len([i for i in ok if _s(i.get("file"), 300) in changed])
+        good = [{f: (_s(i.get(f), 300).removeprefix("./") if f == "file" else _s(i.get(f), 250)) for f in fields} for i in ok if _s(i.get("file"), 300).removeprefix("./") in changed][:10]
+        return good, len(ok) - len([i for i in ok if _s(i.get("file"), 300).removeprefix("./") in changed])
     rev, d1 = keep(obj.get("review"), ("file", "line", "severity", "problem", "fix"))
     sim, d2 = keep(obj.get("simplify"), ("file", "what"))
     for r in rev:
         r["severity"] = r["severity"].lower() if r["severity"].lower() in ("high", "medium", "low") else "high"
-    return {"status": "ok", "review": rev, "simplify": sim, "edge_cases": [_s(x, 150) for x in (obj.get("edge_cases") or []) if isinstance(x, str)][:8], "dropped": d1 + d2}
+    return {"status": "ok", "review": rev, "simplify": sim, "edge_cases": [_s(x, 150) for x in _as_list(obj.get("edge_cases")) if isinstance(x, str)][:8], "dropped": d1 + d2}
 
 
-def _ship_row(sh):
+def _ship_row(sh: Any) -> tuple[str, str]:
     if sh.get("decision") not in ("GO", "NO-GO"):
         return "THIẾU", f"không chạy: {sh.get('decision') or 'không có'}"
     ps = sh.get("personas") or {}
@@ -182,7 +204,7 @@ def _ship_row(sh):
     return "OK", f"{sh['decision']}: {len(sh['blockers'])} chặn, {len(sh['recommended'])} nên sửa, có kế hoạch rollback; {who}"
 
 
-def _scan_row(r, gate_name, last, done, what, limit=""):
+def _scan_row(r: Any, gate_name: str, last: list[Any], done: list[Any], what: str, limit: str = "") -> tuple[str, str]:
     """Security and code-verify rows: ran or not, what it found, how many steps passed the same scan as a gate."""
     if not r or r.get("status") != "ok":
         return "THIẾU", f"không chạy: {(r or {}).get('error') or 'không có'}"
@@ -190,7 +212,7 @@ def _scan_row(r, gate_name, last, done, what, limit=""):
     return ("MỘT PHẦN" if limit else "OK"), f"{what}: {r['n_hard']} chặn, {r['n_soft']} nên xem; gate qua ở {ok}/{len(done)} bước" + (f"; {limit}" if limit else "")
 
 
-def step_brief(plan):
+def step_brief(plan: Any) -> str:
     """What each step agent is told: the user's confirmed success criteria and non-goals, then the analysis."""
     b = plan.get("brief")
     req = (f"Requirements the user confirmed: success: {_cut(b['success'], 200)}; must not change: {_cut('; '.join(b['impact']), 200)}; non-goals: {_cut('; '.join(b['non_goals']) or '-', 200)}; "
@@ -198,7 +220,7 @@ def step_brief(plan):
     return req + brief(plan.get("analysis"))
 
 
-def coverage(plan, st):
+def coverage(plan: Any, st: Any) -> list[tuple[Any, ...]]:
     """(number, name, status, evidence) for each of the 16 steps, from facts in plan.json / state.json. status: OK, MỘT PHẦN or THIẾU."""
     a, b, steps = plan.get("analysis"), plan.get("brief"), st["steps"]
     done = [e for e in steps.values() if e["status"] == "done"]
@@ -208,7 +230,7 @@ def coverage(plan, st):
     told = "LLM tự viết, harness chỉ kiểm có mặt"
     no_a = ("THIẾU", "plan không có khối analysis")
 
-    def has(k):
+    def has(k: str) -> tuple[str, str]:
         return ("MỘT PHẦN", f"có, {told}") if a and a.get(k) else no_a
     rows = [("Interview (làm rõ yêu cầu)", *((("OK" if b["confidence"] >= 95 and all(v == "known" for v in b["coverage"].values()) else "MỘT PHẦN"),
                                                 f"{len(b['qa'])} câu hỏi, {sum(v == 'known' for v in b['coverage'].values())}/{len(b['coverage'])} mục (ai, vì sao, ảnh hưởng, thành công, ràng buộc, ngoài phạm vi, rủi ro) đã rõ, độ tự tin {b['confidence']}% (agent tự báo), user xác nhận brief"
@@ -233,7 +255,7 @@ def coverage(plan, st):
 PERSONAS = {
     "code-reviewer": "Five-axis review of the change: correctness, readability, architecture, security, performance. Severity: critical (breaks behaviour or data), important (should fix before ship), suggestion.",
     "security-auditor": "Vulnerability and threat-model pass: OWASP Top 10, input validation, secrets handling, auth/authz, injection, unsafe file or process use, dependency CVEs when a manifest changed. Severity: critical, high, medium, low.",
-    "test-engineer": "Coverage analysis of the change: which happy paths, edge cases, error paths and concurrency cases have no test (Read the existing tests). `problem` = the gap, `fix` = the test to add. Severity: critical (core path untested), important, suggestion.",
+    "test-engineer": "Coverage analysis of the change: which happy paths, edge cases, error paths and concurrency cases have no test (you cannot read the existing tests: name the tests you would expect, from the diff and facts). `problem` = the gap, `fix` = the test to add. Severity: critical (core path untested), important, suggestion.",
 }
 SENSITIVE_PATH = re.compile(r"(?i)(auth|login|passw|session|token|secret|credential|payment|billing|checkout|invoice|migrat|schema|\.sql$|database|(^|/)db[/._]|models?[/.]|\.env|config|setting|docker|compose|\.ya?ml$|\.toml$|\.github/)")
 SENSITIVE_TEXT = re.compile(r"(?i)\b(password|passwd|secret|token|credential|login_required|permission|authori[sz]|authenticat|csrf|select\s.+\sfrom|insert\s+into|delete\s+from|\.execute\()")
@@ -243,37 +265,53 @@ DOC_PATH = re.compile(r"(?i)(\.(md|rst)$|(^|/)docs?/|changelog)")
 SEV = ("critical", "high", "important", "medium", "low", "suggestion")
 
 
-def is_small(changed, lines, diff):
+def is_small(changed: Sequence[str], lines: int, diff: str) -> bool:
     """ship rule 5: the fan-out may be skipped only for <=2 files, <50 changed lines and nothing touching auth, payments, data access or config."""
     return len(changed) <= 2 and lines < 50 and not any(SENSITIVE_PATH.search(f) for f in changed) and not SENSITIVE_TEXT.search(
         "\n".join(line for line in diff.splitlines() if line[:1] in "+-" and not line.startswith(("+++", "---"))))  # removed lines too: dropping a guard is a change to it
 
 
-def persona_prompt(name, goal, spec, changed, diff, facts=""):
-    return (f"You are the {name} persona of an automated engineering system's ship check. Read-only: do not edit anything, do not call other agents. The merged result is in your current directory.\n"
+def persona_prompt(name: str, goal: str, spec: str, changed: Iterable[str], diff: str, facts: str = "") -> str:
+    return (f"You are the {name} persona of an automated engineering system's ship check. You have no tools: judge only the goal, spec, diff and facts below, and say what you could not check.\n"
             f"{PERSONAS[name]}\nGoal: {goal}\nSpec: {_cut(spec, 600)}\nChanged files: {', '.join(changed)}\nDiff:\n{diff}\n\n{facts}"
             'Reply with ONLY one JSON object: {"findings":[{"file":"","line":0,"severity":"","problem":"","fix":""}]'
             + (',"rollback_triggers":["observable signals that should make the team roll this change back"]' if name == "code-reviewer" else "")
             + '}. Report only what you can point to in the diff or in files it touches; an empty list when clean.')
 
 
-def parse_persona(name, obj, changed):
+def _persona_line(root: Path | None, file: str, raw: Any) -> str | None:
+    """A persona line is kept only as an int in 1..len(file) of the file in the worktree; anything else is None (the finding is kept). No worktree = no check."""
+    s = _s(raw, 10)
+    if root is None:
+        return s
+    path = inside_root(root, file)
+    if not (s.isascii() and s.isdigit()) or path is None:
+        return None
+    try:
+        return s if 1 <= int(s) <= len(path.read_text(errors="ignore").splitlines()) else None
+    except (OSError, ValueError):
+        return None
+
+
+def parse_persona(name: str, obj: Any, changed: Iterable[str], wt: str | None = None) -> dict[str, Any]:
     """Findings about files in the diff only (counted as dropped otherwise). An answer that is not the findings schema is not_run, never a silent GO;
-    an unknown severity counts as critical (fail closed); the 12 kept are the most severe."""
+    an unknown severity counts as critical (fail closed); the 12 kept are the most severe. wt = the worktree the line is checked against (see _persona_line)."""
     items = obj.get("findings") if isinstance(obj, dict) else None
     if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
         return {"status": "not_run", "error": "the answer is not the findings schema"}
     mine = [i for i in items if _s(i.get("file"), 300).removeprefix("./") in changed]
     out = []
+    root = Path(wt).resolve() if wt else None
     for i in mine:
         sev = _s(i.get("severity"), 20).lower()
-        out.append({"file": _s(i.get("file"), 300).removeprefix("./"), "line": _s(i.get("line"), 10), "severity": sev if sev in SEV else "critical", "problem": _s(i.get("problem"), 250), "fix": _s(i.get("fix"), 250)})
+        f = _s(i.get("file"), 300).removeprefix("./")
+        out.append({"file": f, "line": _persona_line(root, f, i.get("line")), "severity": sev if sev in SEV else "critical", "problem": _s(i.get("problem"), 250), "fix": _s(i.get("fix"), 250)})
     out.sort(key=lambda f: SEV.index(f["severity"]))
-    trig = [_s(x, 150) for x in (obj.get("rollback_triggers") or []) if isinstance(x, str)][:5] if name == "code-reviewer" else []
+    trig = [_s(x, 150) for x in _as_list(obj.get("rollback_triggers")) if isinstance(x, str)][:5] if name == "code-reviewer" else []
     return {"status": "ok", "findings": out[:12], "dropped": len(items) - len(mine), "rollback_triggers": trig}
 
 
-def rollback(pid, base, head, files, triggers):
+def rollback(pid: str, base: str, head: str, files: Iterable[str], triggers: Any) -> dict[str, Any]:
     """Mandatory before any GO: when to roll back, the exact commands, and an honest recovery estimate."""
     risky = [f for f in files if INFRA_PATH.search(f)]
     return {"triggers": (triggers or []) + ["test hoặc acceptance của plan fail sau khi merge", "lỗi mới trong logs/flow_engine.log liên quan tới file đã đổi"],
@@ -282,7 +320,7 @@ def rollback(pid, base, head, files, triggers):
             "rto": "vài phút: chỉ cần lệnh git" if not risky else f"git không đủ: {', '.join(risky[:4])} là cấu hình, hạ tầng hoặc dữ liệu, phải hoàn tác tay thêm"}
 
 
-def decide(plan, st, personas, files, small, step_review, claims=None):
+def decide(plan: Any, st: Any, personas: Any, files: Iterable[str], small: bool, step_review: Any, claims: Any = None) -> dict[str, Any]:
     """The merge phase, in code: blockers, recommended fixes, acknowledged risks. Any blocker (critical finding, failed integration, unfinished steps,
     a persona that did not run) means NO-GO; GO always comes with a rollback plan. claims: the analysis-vs-report check, None when not run.
     An LLM mismatch blocks only when verifiable, and an LLM pass that did not run is a blocker."""
@@ -332,7 +370,8 @@ def decide(plan, st, personas, files, small, step_review, claims=None):
         risks.append("đổi nhỏ (<=2 file, <50 dòng, không đụng auth/thanh toán/dữ liệu/cấu hình): bỏ fan-out theo luật của /ship, chỉ dựa vào bằng chứng của harness")
     if isinstance(claims, dict):
         blockers += [b for b in claims.get("blockers") or [] if isinstance(b, str)]
-        llm = claims.get("llm") if isinstance(claims.get("llm"), dict) else {}
+        raw_llm = claims.get("llm")
+        llm: dict[str, Any] = raw_llm if isinstance(raw_llm, dict) else {}
         for f in llm.get("findings") or []:
             if not isinstance(f, dict):
                 continue
@@ -348,11 +387,11 @@ def decide(plan, st, personas, files, small, step_review, claims=None):
     return {"decision": "NO-GO" if blockers else "GO", "blockers": blockers, "recommended": rec, "risks": risks}
 
 
-def is_test_path(f):
+def is_test_path(f: str) -> bool:
     return bool(re.search(r"(^|/)(tests?/|test_[^/]*$|[^/]*_test\.[a-z]+$)", f))
 
 
-def ship_md(sh):
+def ship_md(sh: Any) -> list[str]:
     """Phase C of /ship, for report.md."""
     if sh.get("decision") in (None, "off"):
         return []
@@ -366,7 +405,7 @@ def ship_md(sh):
     return lines
 
 
-def audit_md(title, r):
+def audit_md(title: str, r: Any) -> list[str]:
     """A security-hardening or code-verify section for report.md ([] when the scan did not run)."""
     if not r or r.get("status") != "ok":
         return []

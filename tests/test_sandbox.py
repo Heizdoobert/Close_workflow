@@ -467,3 +467,111 @@ def test_gates_require_a_sandbox_only_when_asked(tmp_path, monkeypatch):
     out = gate.run_gates(str(root))
     assert out["ok"] is False and out["gates"]["sandbox"]["ok"] is False
     assert "FLOW_GATE_SANDBOX=0" in out["gates"]["sandbox"]["findings"][0]
+
+
+def test_nonet_adds_unshare_net_only_for_the_test_policy(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    monkeypatch.setenv("FLOW_SANDBOX_NONET", "1")
+    no_claude = sandbox.wrap(["bash", "accept.sh"], str(wt), claude=False)
+    assert "--unshare-net" in no_claude and no_claude.index("--unshare-net") < no_claude.index("--")
+    with_claude = sandbox.wrap(["claude", "-p"], str(wt))  # agents need the API: the network stays
+    assert "--unshare-net" not in with_claude
+
+
+def test_nonet_is_off_by_default(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    monkeypatch.delenv("FLOW_SANDBOX_NONET", raising=False)
+    assert "--unshare-net" not in sandbox.wrap(["bash", "accept.sh"], str(wt), claude=False)
+    monkeypatch.setenv("FLOW_SANDBOX_NONET", "0")
+    assert "--unshare-net" not in sandbox.wrap(["bash", "accept.sh"], str(wt), claude=False)
+
+
+def test_limits_prefix_prlimit_flags_before_the_sandbox(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    monkeypatch.setenv("FLOW_SANDBOX_LIMITS", "cpu=60,as=2g,nproc=256,fsize=100m")
+    cmd = sandbox.wrap(["bash", "accept.sh"], str(wt), claude=False)
+    assert cmd[:6] == ["prlimit", "--cpu=60", "--as=2147483648", "--nproc=256", "--fsize=104857600", "--"]
+    assert cmd[6] == "bwrap" and cmd[-2:] == ["bash", "accept.sh"]
+    assert sandbox.wrap(["claude", "-p"], str(wt))[0] == "prlimit"
+
+
+def test_limits_are_off_by_default(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    monkeypatch.delenv("FLOW_SANDBOX_LIMITS", raising=False)
+    assert sandbox.wrap(["x"], str(wt))[0] == "bwrap"
+
+
+@pytest.mark.parametrize("raw", ["cpu=60,foo=1", "as=2x", "as=2.5g", "cpu=0", "cpu=-5", "cpu=60,cpu=5",
+                                 "cpu=60,", "as=-1", "fsize=1.5g", "cpu=60; rm -rf /", "cpu", "as=99999999999999999999999g"])
+def test_limits_reject_bad_input_with_value_error(raw, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    monkeypatch.setenv("FLOW_SANDBOX_LIMITS", raw)
+    with pytest.raises(ValueError, match="FLOW_SANDBOX_LIMITS"):
+        sandbox.wrap(["x"], str(wt))
+
+
+@pytest.mark.parametrize("raw", ["", "   ", "\t"])
+def test_limits_set_but_blank_raises_and_unset_stays_off(raw, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    monkeypatch.setenv("FLOW_SANDBOX_LIMITS", raw)
+    with pytest.raises(ValueError, match="FLOW_SANDBOX_LIMITS"):
+        sandbox.wrap(["x"], str(wt))
+    monkeypatch.delenv("FLOW_SANDBOX_LIMITS")
+    assert sandbox.wrap(["x"], str(wt))[0] == "bwrap"
+
+
+@pytest.mark.parametrize("raw", ["cpu= 60", "cpu =60", "cpu=60\n", " cpu=60", "cpu=6 0", "cpu=60, as=2g", "as=2g\tcpu=60", "cpu=60 "])
+def test_limits_reject_whitespace_inside_keys_and_values(raw):
+    with pytest.raises(ValueError, match="FLOW_SANDBOX_LIMITS"):
+        sandbox.limits_argv(raw)
+
+
+@pytest.mark.parametrize("raw", ["cpu=²", "nproc=٣", "as=٣g", "fsize=²m"])
+def test_limits_reject_non_ascii_digits_with_the_prefixed_message(raw):
+    with pytest.raises(ValueError, match="FLOW_SANDBOX_LIMITS"):
+        sandbox.limits_argv(raw)
+
+
+def test_limits_accept_the_rlimit_maximum_and_reject_one_more():
+    top = 2 ** 63 - 1
+    assert sandbox.limits_argv(f"cpu={top}") == ["prlimit", f"--cpu={top}", "--"]
+    assert sandbox.limits_argv(f"as={2 ** 33 - 1}g") == ["prlimit", f"--as={(2 ** 33 - 1) * 2 ** 30}", "--"]
+    with pytest.raises(ValueError, match="FLOW_SANDBOX_LIMITS"):
+        sandbox.limits_argv(f"cpu={top + 1}")
+    with pytest.raises(ValueError, match="FLOW_SANDBOX_LIMITS"):
+        sandbox.limits_argv("as=8589934592g")
+
+
+def test_limits_size_suffix_is_case_insensitive_and_zero_is_rejected():
+    assert sandbox.limits_argv("as=2G,fsize=512k") == ["prlimit", "--as=2147483648", "--fsize=524288", "--"]
+    for raw in ("as=0g", "fsize=0", "as=0k"):
+        with pytest.raises(ValueError, match="FLOW_SANDBOX_LIMITS"):
+            sandbox.limits_argv(raw)
+
+
+@pytest.mark.parametrize("raw", ["cpu=60 ", "cpu=60　", "cpu=60\x0b", "cpu=60\r", "as=2g "])
+def test_limits_reject_unicode_whitespace_too(raw):
+    with pytest.raises(ValueError, match="whitespace"):
+        sandbox.limits_argv(raw)
+
+
+def test_limits_set_but_prlimit_missing_raises_runtime_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    monkeypatch.setenv("FLOW_SANDBOX_LIMITS", "cpu=60")
+    monkeypatch.setattr(sandbox.shutil, "which", lambda name: None if name == "prlimit" else "/bin/" + name)
+    with pytest.raises(RuntimeError, match="prlimit"):
+        sandbox.wrap(["x"], str(wt))

@@ -4,19 +4,33 @@ Thank you for helping improve this project.
 
 ## Setup
 
-1. Use Python 3.10 or newer. Install the test dependency:
+1. Use Python 3.9 or newer. Install the test dependency and pinned static tools:
 
    ```bash
-   python3 -m pip install -e ".[test]"
+   python3 -m pip install -e ".[test]" "ruff==0.17.6" "mypy==1.20.2"
    ```
 
-2. Run the test suite from the repository root:
+2. Run the test and static checks from the repository root:
 
    ```bash
    python3 -m pytest -q
+   ruff check .
+   mypy flow_engine/secrets.py flow_engine/claims.py flow_engine/cost.py flow_engine/apiprice.py flow_engine/result.py flow_engine/apilog.py flow_engine/resp.py flow_engine/notify.py flow_engine/method.py flow_engine/plantokens.py flow_engine/planprompts.py flow_engine/backend_config.py flow_engine/planbase.py
    ```
 
    The whole suite must pass before you open a pull request.
+
+3. To run the static checks before each commit, enable the tracked Git hook:
+
+   ```bash
+   git config core.hooksPath .githooks
+   ```
+
+   The hook checks the whole working tree and fails if Ruff or mypy is missing.
+   VS Code users get Ruff diagnostics and Pylance basic type diagnostics while
+   editing with the recommended extensions and `.vscode/settings.json`. Pylance
+   is additional feedback; the pinned mypy command above is the type gate.
+   See [static analysis policy](docs/static-analysis-policy.md) for coverage and limits.
 
 ## Making a change
 

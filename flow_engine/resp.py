@@ -1,6 +1,9 @@
 """Minimal Redis client (RESP2 over a socket): replaces redis-cli so no OS needs extra tools."""
 
+from __future__ import annotations
+
 import socket
+from typing import Any
 
 
 class RedisError(Exception):
@@ -8,10 +11,10 @@ class RedisError(Exception):
 
 
 class Redis:
-    def __init__(self, host="localhost", port=6379, password=None, timeout=5.0):
+    def __init__(self, host: str = "localhost", port: int = 6379, password: str | None = None, timeout: float = 5.0) -> None:
         self.host, self.port, self.password, self.timeout = host, int(port), password, timeout
 
-    def call(self, *args):
+    def call(self, *args: Any) -> Any:
         # ponytail: one connection per command; add pooling if a hot loop ever needs it
         with socket.create_connection((self.host, self.port), self.timeout) as s:
             f = s.makefile("rwb")
@@ -19,7 +22,7 @@ class Redis:
                 self._roundtrip(f, "AUTH", self.password)
             return self._roundtrip(f, *args)
 
-    def _roundtrip(self, f, *args):
+    def _roundtrip(self, f: Any, *args: Any) -> Any:
         f.write(b"*%d\r\n" % len(args))
         for a in args:
             b = a if isinstance(a, bytes) else str(a).encode("utf-8")
@@ -27,7 +30,7 @@ class Redis:
         f.flush()
         return self._read(f)
 
-    def _read(self, f):
+    def _read(self, f: Any) -> Any:
         line = f.readline()
         if not line:
             raise RedisError("connection closed")

@@ -1,9 +1,26 @@
 """Shared behaviour of the fake claude/agy binaries. Driven entirely by env vars so each test scripts its own scenario."""
-import fcntl
 import json
 import os
 import re
 import time
+
+if os.name == "nt":
+    import msvcrt
+
+    def _lock(fh):
+        # byte 0 of the counter file, retried until free (msvcrt raises instead of blocking); released when fh closes
+        fh.seek(0)
+        while True:
+            try:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                return
+            except OSError:
+                time.sleep(0.01)
+else:
+    import fcntl
+
+    def _lock(fh):
+        fcntl.flock(fh, fcntl.LOCK_EX)  # released when fh closes
 
 D = os.environ["FAKE_STATE_DIR"]
 
@@ -22,7 +39,7 @@ def log(*f):
 def next_count(name):
     p = os.path.join(D, name)
     with open(p, "a+") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
+        _lock(fh)
         fh.seek(0)
         n = int(fh.read() or 0)
         fh.seek(0)
@@ -78,5 +95,6 @@ def work(prompt):
             content = open(path).read() + content  # rescue run builds on the merged tree
         open(path, "w").write(content)
     log("step-end", sid, time.time())
-    return f"step {sid} done: wrote {', '.join(files) or 'nothing'}"
+    text = f"step {sid} done: wrote {', '.join(files) or 'nothing'}"
+    return text + ("\n" + spec["reply"] if spec.get("reply") else "")  # reply: extra text the step agent answers with (citations)
 

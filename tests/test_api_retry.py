@@ -1,5 +1,6 @@
 """API retry and breaker rules: Retry-After is honoured by agents.call, and only transient failures open the breaker. Fake server only, no real key."""
 
+import json
 import time
 
 import fake_api
@@ -120,3 +121,22 @@ def test_failed_probe_with_a_permanent_answer_also_reopens(server, tmp_path):
     res = api.run_api(ANTHROPIC_MODEL, "say hi", o)
     assert res.error == "breaker open"
     assert server.fail_next == 503
+
+
+def test_every_api_line_of_a_retried_call_carries_the_tag(server, tmp_path, monkeypatch):
+    log = []
+    monkeypatch.setattr(api, "_log_sink", log.append)  # the sink run_api writes each attempt to
+    server.fail_next = 503
+    server.retry_after = "0"
+    sleeps = []
+    o = agents.Opts(str(tmp_path), prompt_only=True)
+    setattr(o, "tag", "p1/s2")  # set on the instance so this works before and after Opts gains a tag field
+    res, _, _ = agents.call([ANTHROPIC], "say hi", o, [], sleep=sleeps.append)
+    assert res.ok and res.text == "hello world"
+    assert len(log) == 2  # the 503 attempt and the 200 attempt
+    recs = [json.loads(x) for x in log]
+    assert [r["status"] for r in recs] == ["transient", "ok"]
+    for r in recs:
+        assert r["tag"] == "p1/s2"
+        assert {"event", "role", "backend", "model", "input_tokens", "output_tokens", "cost_usd", "duration_ms", "status"} <= set(r)
+        assert KEY not in json.dumps(r)

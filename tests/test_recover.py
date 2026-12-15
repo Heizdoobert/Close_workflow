@@ -191,3 +191,39 @@ def test_a_runner_that_keeps_dying_is_given_up_on_after_the_cap(home, spawned, m
     st = json.loads((home / "plans" / "pdead" / "state.json").read_text(encoding="utf-8"))
     assert spawned == ["pdead", "pdead"] and st["status"] == "failed" and "giving up" in st["error"] and out == ["gave up on pdead after 2 resumes"]
     assert plan.recover() == []  # a failed plan is left alone
+
+
+def _recover_lines(home, monkeypatch):
+    log_file = home / "flow_engine.log"
+    monkeypatch.setattr(engine, "LOGS", home)
+    monkeypatch.setattr(engine, "LOG", log_file)
+    return lambda: [json.loads(x) for x in log_file.read_text(encoding="utf-8").splitlines()] if log_file.exists() else []
+
+
+def test_recover_logs_resumed_once_with_silent_time(home, spawned, monkeypatch):
+    lines = _recover_lines(home, monkeypatch)
+    make_plan(home, "p1", "running", heartbeat=old())
+    plan.recover()
+    got = [x for x in lines() if x.get("event") == "recover"]
+    assert len(got) == 1 and got[0]["plan"] == "p1" and got[0]["action"] == "resumed"
+    assert got[0]["silent_s"] >= 999 and got[0]["resumes"] == 1 and got[0]["killed"] == 0
+
+
+def test_recover_logs_gave_up_when_resumes_are_used_up(home, spawned, monkeypatch):
+    lines = _recover_lines(home, monkeypatch)
+    monkeypatch.setenv("FLOW_MAX_RESUMES", "0")
+    make_plan(home, "p1", "running", heartbeat=old())
+    plan.recover()
+    got = [x for x in lines() if x.get("event") == "recover"]
+    assert len(got) == 1 and got[0]["action"] == "gave_up" and spawned == []
+
+
+def test_recover_logs_nothing_while_a_live_runner_holds_the_lock(home, spawned, monkeypatch):
+    lines = _recover_lines(home, monkeypatch)
+    d = make_plan(home, "p1", "running", heartbeat=old())
+    lk = engine.try_lock(d / "run.lock")
+    try:
+        plan.recover()
+    finally:
+        lk.close()
+    assert spawned == [] and not [x for x in lines() if x.get("event") == "recover"]

@@ -1,6 +1,7 @@
 import datetime
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -59,11 +60,12 @@ def make_plan(home, repo, pid, status, files=None, finished=None, wt=False):
         st["finished"] = finished
     (d / "plan.json").write_text(json.dumps(pj))
     (d / "state.json").write_text(json.dumps(st))
-    if wt:
-        (d / "wt").mkdir()
+    if wt:  # where a run puts them now: wt_base()/<pid>/<sid>
+        root = plan.wt_base() / pid
+        root.mkdir(parents=True)
         for sid in files:
-            sh(repo, "git", "worktree", "add", "-q", "-b", f"flowstep/{pid}/{sid}", str(d / "wt" / sid), base)
-        sh(repo, "git", "worktree", "add", "-q", "-b", f"flow/{pid}", str(d / "wt" / "_plan"), base)
+            sh(repo, "git", "worktree", "add", "-q", "-b", f"flowstep/{pid}/{sid}", str(root / sid), base)
+        sh(repo, "git", "worktree", "add", "-q", "-b", f"flow/{pid}", str(root / "_plan"), base)
     return d
 
 
@@ -103,7 +105,7 @@ def test_clean_removes_worktrees_and_step_branches_and_keeps_result_branch(home,
 
     out = plan.clean()
 
-    assert not (d / "wt" / "s1").exists() and not (d / "wt" / "s2").exists() and not (d / "wt" / "_plan").exists()
+    assert not (plan.wt_base() / d.name / "s1").exists() and not (plan.wt_base() / d.name / "s2").exists() and not (plan.wt_base() / d.name / "_plan").exists()
     assert not has_ref(repo, "refs/heads/flowstep/pdone/s1") and not has_ref(repo, "refs/heads/flowstep/pdone/s2")
     assert has_ref(repo, "refs/heads/flow/pdone")
     assert "pdone: worktree wt/s1" in out and "pdone: branch flowstep/pdone/s2" in out
@@ -133,7 +135,7 @@ def test_clean_never_touches_live_plans(home, repo, status):
     d = make_plan(home, repo, "plive", status, wt=True)
 
     assert plan.clean() == []
-    assert (d / "wt" / "s1").is_dir() and has_ref(repo, "refs/heads/flowstep/plive/s1")
+    assert (plan.wt_base() / d.name / "s1").is_dir() and has_ref(repo, "refs/heads/flowstep/plive/s1")
 
 
 def test_clean_skips_a_plan_whose_runner_still_holds_the_lock(home, repo):
@@ -153,9 +155,9 @@ def test_older_than_filters_by_finished_time(home, repo):
 
     out = plan.clean(older_than_days=5)
 
-    assert not (old / "wt" / "s1").exists() and not has_ref(repo, "refs/heads/flowstep/pold/s1")
-    assert (new / "wt" / "s1").is_dir() and has_ref(repo, "refs/heads/flowstep/pnew/s1")
-    assert (unfinished / "wt" / "s1").is_dir() and has_ref(repo, "refs/heads/flowstep/prej/s1")
+    assert not (plan.wt_base() / old.name / "s1").exists() and not has_ref(repo, "refs/heads/flowstep/pold/s1")
+    assert (plan.wt_base() / new.name / "s1").is_dir() and has_ref(repo, "refs/heads/flowstep/pnew/s1")
+    assert (plan.wt_base() / unfinished.name / "s1").is_dir() and has_ref(repo, "refs/heads/flowstep/prej/s1")
     assert all(line.startswith("pold: ") for line in out)
 
     plan.clean()  # without the filter the rest goes too
@@ -179,3 +181,25 @@ def test_clean_keeps_the_result_branch_of_a_plan_that_is_not_done(home, repo, st
 
     assert has_ref(repo, "refs/heads/flow/pkeep")
     assert any("kept branch flow/pkeep" in line for line in out)
+
+
+def test_clean_goes_on_past_a_timed_out_remove_and_still_prunes(home, repo, monkeypatch):
+    """A worktree remove that times out is one line; the next plan is still cleaned and the prune still runs."""
+    make_plan(home, repo, "pa", "done", {"s1": ["a.py"]}, finished=ago(0), wt=True)
+    make_plan(home, repo, "pb", "done", {"s1": ["b.py"]}, finished=ago(0), wt=True)
+    real, pruned = plan.git, []
+
+    def fake(cwd, *a, **k):
+        if a[:2] == ("worktree", "remove") and Path(a[-1]).parent.name == "pa":
+            raise plan.PlanError("git worktree: timed out after 600s")
+        if a[:2] == ("worktree", "prune"):
+            pruned.append(cwd)
+        return real(cwd, *a, **k)
+
+    monkeypatch.setattr(plan, "git", fake)
+    out = plan.clean()
+
+    assert any(line.startswith("pa: worktree wt/s1 NOT removed") and "timed out" in line for line in out)
+    assert "pb: branch flowstep/pb/s1" in out  # the next plan went on
+    assert not has_ref(repo, "refs/heads/flowstep/pb/s1")
+    assert pruned, "the worktree prune loop must run after a timeout"
