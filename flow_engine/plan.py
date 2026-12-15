@@ -54,6 +54,7 @@ from flow_engine.plangit import (  # noqa: F401  (re-export: WIN_RESERVED/WIN_BA
     _REPO_LOCKS_GUARD,
     IDENT,
     JUNK,
+    LONG_GIT_TIMEOUT,
     WIN_BAD_CHARS,
     WIN_RESERVED,
     _atomic,
@@ -1266,7 +1267,7 @@ def do_step(ctx, step, rescues_used=0):
     with ctx.glock, _git_repo_lock(ctx.repo):  # git worktree add takes repo-level locks
         base_sha = git(ctx.plan_wt, "rev-parse", "HEAD").stdout.strip()
         _cleanup(ctx, sid)
-        git(ctx.repo, "worktree", "add", "-q", "-b", br, str(wt), base_sha)
+        git(ctx.repo, "worktree", "add", "-q", "-b", br, str(wt), base_sha, timeout=LONG_GIT_TIMEOUT)
     ev.update(status="running", started=engine.now(), base=base_sha[:10], branch=br, attempts=[], api=ev.get("api", []))
     for k in ("stuck", "drift", "reflection", "claimed", "handoff"):  # per run: a retry or a resume starts these over
         ev.pop(k, None)
@@ -1387,7 +1388,7 @@ def do_step(ctx, step, rescues_used=0):
     if ev["drift"]:
         journal.append(ctx.pid, sid, {"n": len(ev["attempts"]), "status": "drift", "drift": ev["drift"]})
     with ctx.mlock:
-        m = git(ctx.plan_wt, *IDENT, "merge", "--no-ff", "-q", "-m", f"merge step {sid}: {step['title']}", br, check=False)
+        m = git(ctx.plan_wt, *IDENT, "merge", "--no-ff", "-q", "-m", f"merge step {sid}: {step['title']}", br, check=False, timeout=LONG_GIT_TIMEOUT)
         if m.returncode:
             git(ctx.plan_wt, "merge", "--abort", check=False)
     if m.returncode:
@@ -1463,9 +1464,9 @@ def run(pid):
             with ctx.glock, _git_repo_lock(ctx.repo):  # two runners on one repo must not add a worktree at the same time
                 git(ctx.repo, "worktree", "prune", check=False)
                 if git(ctx.repo, "rev-parse", "--verify", "-q", f"refs/heads/{ctx.branch}", check=False).returncode == 0:
-                    git(ctx.repo, "worktree", "add", "-q", str(ctx.plan_wt), ctx.branch)  # `clean` keeps flow/<pid>: a retry continues on it
+                    git(ctx.repo, "worktree", "add", "-q", str(ctx.plan_wt), ctx.branch, timeout=LONG_GIT_TIMEOUT)  # `clean` keeps flow/<pid>: a retry continues on it
                 else:
-                    git(ctx.repo, "worktree", "add", "-q", "-b", ctx.branch, str(ctx.plan_wt), start)
+                    git(ctx.repo, "worktree", "add", "-q", "-b", ctx.branch, str(ctx.plan_wt), start, timeout=LONG_GIT_TIMEOUT)
         if patch:
             if git(ctx.plan_wt, "rev-parse", "HEAD").stdout.strip() != start or git(ctx.plan_wt, "status", "--porcelain").stdout:
                 raise PlanError("candidate worktree differs from approved patch")
@@ -1676,7 +1677,7 @@ def _accept_at(ctx, step, sha):
     tmp.parent.mkdir(parents=True, exist_ok=True)
     with ctx.glock, _git_repo_lock(ctx.repo):
         git(ctx.repo, "worktree", "remove", "--force", str(tmp), check=False)
-        git(ctx.repo, "worktree", "add", "-q", "--detach", str(tmp), sha)
+        git(ctx.repo, "worktree", "add", "-q", "--detach", str(tmp), sha, timeout=LONG_GIT_TIMEOUT)
     try:
         return accept(step, str(tmp))
     finally:

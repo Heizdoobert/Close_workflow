@@ -29,8 +29,17 @@ WIN_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), 
 WIN_BAD_CHARS = re.compile(r'[<>:"|?*]')
 
 
-def git(cwd: "str | os.PathLike[str]", *a: str, check: bool = True) -> "subprocess.CompletedProcess[str]":
-    p = subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+GIT_TIMEOUT = 60  # s: a hung git must not hang a plan (same bound as planbase.toplevel)
+LONG_GIT_TIMEOUT = 600  # s: worktree add / merge on a big checkout; still bounded
+
+
+def git(cwd: "str | os.PathLike[str]", *a: str, check: bool = True, timeout: float = GIT_TIMEOUT) -> "subprocess.CompletedProcess[str]":
+    try:
+        p = subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired:  # PlanError for both check modes: a timeout is never a plain returncode
+        raise PlanError(f"git {' '.join(a[:3])}: timed out after {timeout:g}s")
+    except OSError as e:  # git missing or cwd gone: same PlanError contract as a failed command
+        raise PlanError(f"git {' '.join(a[:3])}: {e}")
     if check and p.returncode:
         raise PlanError(f"git {' '.join(a[:3])}: {(p.stderr or p.stdout).strip()[:300]}")
     return p

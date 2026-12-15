@@ -38,10 +38,15 @@ def toplevel(path: Optional[str] = None) -> str:
 
 def no_work_tree(path: str) -> str:
     """Why path is not a git work tree, for the PlanError text. Called after toplevel(path) came back empty."""
-    if not os.path.isdir(path):
+    if not os.path.exists(path):  # exists, not isdir: a gitfile or a regular file is not a "missing" path
         return f"{path} does not exist"
-    if os.path.basename(os.path.normpath(path)) == ".git":
-        return f"{path} is a .git dir: a bare repo has no work tree"
+    real = os.path.realpath(path)  # a symlink to a .git dir names itself by its target
+    if os.path.basename(real) == ".git":
+        if os.path.isfile(real):  # gitfile of a linked worktree or submodule: points at a git dir, is not a work tree
+            return f"{path} is a .git file, not a work tree: pass the directory that holds it"
+        return f"{path} is a .git dir, not a work tree: pass the checkout that holds it"
+    if not os.path.isdir(path):
+        return f"{path} is a file, not a directory"
     try:
         bare = subprocess.run(["git", "-C", path, "rev-parse", "--is-bare-repository"], capture_output=True, text=True, timeout=60).stdout.strip()
     except (OSError, ValueError, subprocess.SubprocessError):

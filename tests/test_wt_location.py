@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from flow_engine import engine, plan, planbase, sandbox
+from flow_engine import engine, plan, planbase, plangit, sandbox
 
 
 def sh(cwd, *a):
@@ -676,7 +676,10 @@ def test_toplevel_timeout_is_a_plan_error_not_a_hang(home, repo, monkeypatch):
 @pytest.mark.parametrize("case, match", [
     ("missing", "does not exist"),
     ("bare", "a bare repo has no work tree"),
-    ("gitdir", "a bare repo has no work tree"),
+    ("gitdir", "is a .git dir, not a work tree"),
+    ("symlink_gitdir", "is a .git dir, not a work tree"),
+    ("gitfile", "is a .git file, not a work tree"),
+    ("file", "is a file, not a directory"),
     ("nogit", "git could not be run"),
     ("plain", "not inside a git work tree"),
 ])
@@ -688,6 +691,16 @@ def test_create_names_the_actual_reason_there_is_no_work_tree(home, repo, tmp_pa
         sh(tmp_path, "git", "clone", "-q", "--bare", str(repo), str(target))
     elif case == "gitdir":
         target = repo / ".git"
+    elif case == "symlink_gitdir":
+        target = tmp_path / "link-to-gitdir"
+        target.symlink_to(repo / ".git", target_is_directory=True)
+    elif case == "gitfile":
+        wt = tmp_path / "linked"
+        sh(repo, "git", "worktree", "add", "-q", "-b", "linked-branch", str(wt))
+        target = wt / ".git"  # a gitfile: a linked worktree's .git is a file, not a dir
+    elif case == "file":
+        target = tmp_path / "plain-file"
+        target.write_text("x", encoding="utf-8")
     elif case == "nogit":
         target = repo
         empty = tmp_path / "empty-bin"
@@ -700,3 +713,44 @@ def test_create_names_the_actual_reason_there_is_no_work_tree(home, repo, tmp_pa
     with pytest.raises(plan.PlanError, match=match):
         _create_with(monkeypatch, target)
     assert not (home / "plans").exists() or not any((home / "plans").iterdir())  # refused before any plan directory is made
+
+
+def test_git_timeout_is_a_plan_error_in_both_check_modes(monkeypatch, tmp_path):
+    """plangit.git must not hang: a timeout is a PlanError (never a plain returncode), with a 60s bound by default."""
+    seen = []
+
+    def hang(args, *a, **k):
+        seen.append(k.get("timeout"))
+        raise subprocess.TimeoutExpired(args, k.get("timeout"))
+
+    monkeypatch.setattr(plangit.subprocess, "run", hang)
+    for check in (True, False):
+        with pytest.raises(plan.PlanError, match="timed out after 60s"):
+            plangit.git(tmp_path, "rev-parse", "HEAD", check=check)
+    with pytest.raises(plan.PlanError, match="timed out after 600s"):
+        plangit.git(tmp_path, "worktree", "add", "-q", "x", timeout=plangit.LONG_GIT_TIMEOUT)
+    assert seen == [60, 60, 600]
+
+
+def test_git_missing_binary_is_a_plan_error(monkeypatch, tmp_path):
+    def gone(args, *a, **k):
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(plangit.subprocess, "run", gone)
+    with pytest.raises(plan.PlanError, match="git rev-parse HEAD"):
+        plangit.git(tmp_path, "rev-parse", "HEAD")
+
+
+def test_create_surfaces_a_hung_git_as_plan_error_and_makes_no_plan_dir(home, repo, monkeypatch):
+    """toplevel() works, then the first plangit.git call in create() hangs: create raises PlanError before any plan dir exists."""
+    real_run = subprocess.run
+
+    def run(args, *a, **k):
+        if "--git-dir" in args:
+            raise subprocess.TimeoutExpired(args, k.get("timeout"))
+        return real_run(args, *a, **k)
+
+    monkeypatch.setattr(plangit.subprocess, "run", run)
+    with pytest.raises(plan.PlanError, match="timed out after 60s"):
+        _create_with(monkeypatch, repo)
+    assert not (home / "plans").exists() or not any((home / "plans").iterdir())
