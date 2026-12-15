@@ -583,3 +583,21 @@ def test_report_does_not_raise_when_every_worktree_root_is_a_symlink(home, repo,
     text = plan.report("pR").read_text(encoding="utf-8")
 
     assert "không có thư mục worktree hợp lệ" in text
+
+
+def test_outer_worktree_under_a_root_survives_when_plan_repo_is_nested(home, repo, xdg):
+    """Fix 2 extended: the listing and the common dir share one repo-root check. With plan.json naming a plain dir inside the outer
+    repo, git worktree list and git worktree remove would both answer for the outer repo, so the outer linked worktree at <root>/s1
+    (registered, metadata intact) was removed. Discard must run no git worktree remove for a repo that is not its own root."""
+    inner = repo / "plainsub"
+    inner.mkdir()
+    root = xdg / plan._engine_tag() / "pW"
+    d = make_plan(home, repo, "pW", "done", root=root)
+    pj = json.loads((d / "plan.json").read_text(encoding="utf-8"))
+    pj["repo"] = str(inner)
+    (d / "plan.json").write_text(json.dumps(pj), encoding="utf-8")
+
+    plan.discard_worktrees(d)
+
+    assert (root / "s1" / ".git").exists()
+    assert str((root / "s1").resolve()) in sh(repo, "git", "worktree", "list", "--porcelain")

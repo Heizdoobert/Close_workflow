@@ -196,9 +196,21 @@ def wt_dirs(d, state=None):
     return sorted(set(_default_roots(d.name) + _legacy_roots(d)) | ({pinned} if pinned else set()))
 
 
+def _own_repo(repo_dir):
+    """True when repo_dir is a git repo root itself (its toplevel is itself). A plain dir inside another repo is not: git answers
+    for the outer repo, so its worktrees and .git must not be taken as the plan's."""
+    try:
+        top = subprocess.run(["git", "-C", repo_dir, "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=60)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return top.returncode == 0 and os.path.realpath(top.stdout.strip()) == os.path.realpath(repo_dir)
+
+
 def _worktrees_listed(repo_dir):
-    """Resolved paths of the repo's linked worktrees; [] when git cannot say (repo gone, not a repo). The first entry is the main
-    checkout, never listed: a repo that sits inside a root must not be taken for one of the plan's worktrees."""
+    """Resolved paths of the repo's linked worktrees; [] when git cannot say (repo gone, not a repo, or not a repo root of its own: see
+    _own_repo). The first entry is the main checkout, never listed: a repo that sits inside a root must not be taken for one of the plan's worktrees."""
+    if not _own_repo(repo_dir):
+        return []
     try:
         out = subprocess.run(["git", "-C", repo_dir, "worktree", "list", "--porcelain"], capture_output=True, text=True, timeout=60).stdout
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -210,14 +222,13 @@ def _worktrees_listed(repo_dir):
 def _git_common_dir(repo_dir):
     """The repo's shared .git dir (the main checkout's .git, also for a linked worktree), resolved; None when git cannot say, or when
     repo_dir is not a repo root itself (a plain dir inside another repo: git would answer with the outer repo's .git)."""
+    if not _own_repo(repo_dir):
+        return None
     try:
-        top = subprocess.run(["git", "-C", repo_dir, "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=60)
         out = subprocess.run(["git", "-C", repo_dir, "rev-parse", "--git-common-dir"], capture_output=True, text=True, timeout=60).stdout.strip()
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
-    if top.returncode != 0 or not out or os.path.realpath(top.stdout.strip()) != os.path.realpath(repo_dir):
-        return None
-    return os.path.realpath(os.path.join(repo_dir, out))
+    return os.path.realpath(os.path.join(repo_dir, out)) if out else None
 
 
 def _own_linked_worktree(child, common):
