@@ -377,3 +377,70 @@ def test_cleanup_archive_also_discards_the_plan_worktrees(home, repo, xdg, monke
 
     assert not (xdg / plan._engine_tag() / "pold").exists()
     assert not (home / "plans" / "pold").exists() and list((home / "plans_archive").glob("plans-*.tar.gz"))
+
+
+def test_pin_through_a_symlinked_root_deletes_nothing(home, repo, xdg, tmp_path):
+    """R2: the allowed root is a symlink on disk to a user dir; a pin <root>/x/.. resolves into that dir. Refused, nothing deleted."""
+    userdir = tmp_path / "userdir"
+    (userdir / "x").mkdir(parents=True)
+    (userdir / "s1").mkdir()
+    (userdir / "s1" / "precious.txt").write_text("keep")
+    link = xdg / plan._engine_tag() / "pL"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(userdir)
+    d = make_plan(home, repo, "pL", "done")
+    st = json.loads((d / "state.json").read_text())
+    st["wt_root"] = str(link / "x" / "..")
+    (d / "state.json").write_text(json.dumps(st))
+
+    assert plan._pinned_root(d, st) is None
+    plan.discard_worktrees(d)
+
+    assert (userdir / "s1" / "precious.txt").read_text() == "keep"
+
+
+def test_symlinked_default_root_is_never_descended(home, repo, xdg, tmp_path):
+    """A symlink where the default root should be (no pin): discard does not follow it into the user dir."""
+    userdir = tmp_path / "userdir"
+    (userdir / "s1").mkdir(parents=True)
+    (userdir / "s1" / "precious.txt").write_text("keep")
+    link = xdg / plan._engine_tag() / "pS"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(userdir)
+    d = make_plan(home, repo, "pS", "done")
+
+    plan.discard_worktrees(d)
+
+    assert (userdir / "s1" / "precious.txt").read_text() == "keep" and link.is_symlink()
+
+
+def test_plain_dir_named_after_a_step_is_left_and_logged(home, repo, xdg):
+    """R4: a real dir named s2 under the root (no .git) is not a worktree of this plan: kept, logged."""
+    root = xdg / plan._engine_tag() / "pR"
+    d = make_plan(home, repo, "pR", "done", root=root)
+    sh(repo, "git", "worktree", "remove", "--force", str(root / "s2"))
+    (root / "s2").mkdir()
+    (root / "s2" / "precious.txt").write_text("user")
+
+    plan.discard_worktrees(d)
+
+    assert (root / "s2" / "precious.txt").read_text() == "user"
+    assert "wt_leftover" in (engine.LOG.read_text() if engine.LOG.exists() else "")
+
+
+def test_user_repo_at_a_step_name_is_left_alone(home, repo, xdg):
+    """R5: the plan's repo is a user repo (.git dir) sitting at <root>/s1. It is never removed."""
+    root = xdg / plan._engine_tag() / "pM"
+    d = make_plan(home, repo, "pM", "done", root=root)
+    sh(repo, "git", "worktree", "remove", "--force", str(root / "s1"))
+    user = root / "s1"
+    user.mkdir()
+    sh(user, "git", "init", "-q")
+    (user / "IMPORTANT.txt").write_text("user work")
+    pj = json.loads((d / "plan.json").read_text())
+    pj["repo"] = str(user)
+    (d / "plan.json").write_text(json.dumps(pj))
+
+    plan.discard_worktrees(d)
+
+    assert (user / "IMPORTANT.txt").read_text() == "user work" and (user / ".git").is_dir()

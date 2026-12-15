@@ -136,8 +136,9 @@ def _legacy_roots(d):
 
 
 def _allowed_roots(d):
-    """The only places a plan's worktrees may be, resolved."""
-    return {os.path.realpath(p) for p in _default_roots(d.name) + _legacy_roots(d)}
+    """The only places a plan's worktrees may be, resolved. A candidate that is itself a symlink is left out: resolving it would make
+    the link's target (possibly a user dir) an allowed root."""
+    return {os.path.realpath(p) for p in _default_roots(d.name) + _legacy_roots(d) if not os.path.islink(p)}
 
 
 def _plan_repo(d):
@@ -150,17 +151,19 @@ def _plan_repo(d):
 
 
 def _pinned_root(d, state):
-    """state.json wt_root when it is one of the allowed places (resolved); anything else (a hand-edited or tampered state) is logged and
-    ignored. A pin is never trusted to choose what gets deleted: discard only removes worktrees git lists under an allowed root."""
+    """state.json wt_root when it is one of the allowed places, returned resolved (every later filesystem call uses that path); anything
+    else (a hand-edited or tampered state, a pin through a symlink) is logged and ignored. A pin is never trusted to choose what gets
+    deleted: discard only removes worktrees git lists under an allowed root."""
     value = state.get("wt_root") if isinstance(state, dict) else None
     if not value:
         return None
     try:
-        ok = os.path.isabs(str(value)) and os.path.realpath(str(value)) in _allowed_roots(d)
+        resolved = os.path.realpath(str(value))
+        ok = os.path.isabs(str(value)) and resolved in _allowed_roots(d)
     except (ValueError, OSError, TypeError):  # NUL byte and friends: not a path
         ok = False
     if ok:
-        return Path(str(value))
+        return Path(resolved)
     engine.log(json.dumps({"ts": engine.now(), "event": "wt_root_ignored", "plan": d.name, "wt_root": str(value)[:200]}))
     return None
 
@@ -201,8 +204,9 @@ def _worktrees_listed(repo_dir):
 def discard_worktrees(d):
     """Remove one plan's step worktrees (selftest's own plan, cleanup). A whole root is never rmtree'd: for each allowed root that exists,
     `git worktree remove --force` every worktree of the plan's repo directly inside it (<root>/<sid> or <root>/_plan). A child git could
-    not remove, or one named after this plan's steps, is removed alone when it is a real dir. Other files in a root are left and logged.
-    An emptied root, then its parent (the engine tag dir), is removed."""
+    not remove is rmtree'd alone only when it is a linked worktree (its .git is a file, not a symlink); a real repo or a plain dir with
+    a step's name is left and logged. Other files in a root are left and logged. An emptied root, then its parent (the engine tag dir),
+    is removed."""
     try:
         pj = json.loads((d / "plan.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -228,8 +232,11 @@ def discard_worktrees(d):
             elif child.name not in names:
                 leftovers.append(child.name)  # a real dir this plan does not own: not deleted
                 continue
-            if child.is_dir() and not child.is_symlink():  # git could not remove it: this child alone, never the root
+            gitfile = (child / ".git").is_file() and not (child / ".git").is_symlink()
+            if gitfile:  # git could not remove it: a linked worktree, this child alone, never the root
                 shutil.rmtree(child, ignore_errors=True)
+            elif child.exists():  # a repo (.git dir) or a plain dir named after a step: not ours
+                leftovers.append(child.name)
         if leftovers:
             engine.log(json.dumps({"ts": engine.now(), "event": "wt_leftover", "plan": d.name, "root": str(root)[:200], "names": leftovers[:20]}))
         try:
