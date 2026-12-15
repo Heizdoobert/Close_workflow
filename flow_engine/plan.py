@@ -149,44 +149,18 @@ def _plan_repo(d):
     return repo_dir if isinstance(repo_dir, str) and repo_dir else None
 
 
-def _git_worktrees_under(d, real):
-    """True when the plan's repo still lists a worktree directly under `real` (its worktrees survived a changed cache dir)."""
-    repo_dir = _plan_repo(d)
-    if not repo_dir:
-        return False
-    try:
-        out = subprocess.run(["git", "-C", repo_dir, "worktree", "list", "--porcelain"], capture_output=True, text=True, timeout=30).stdout
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return False
-    for line in out.splitlines():
-        if line.startswith("worktree ") and Path(os.path.realpath(line[len("worktree "):])).parent == Path(real):
-            return True
-    return False
-
-
-def _accept_pin(d, value):
-    """A pinned root is used when it is one of the allowed places, or when it is this plan's own dir (named by its pid, or plans/<pid>/wt)
-    and its worktrees are still registered in the plan's repo: an XDG_CACHE_HOME or TMPDIR change must not orphan a live plan."""
-    try:
-        if not os.path.isabs(value):
-            return False
-        real = os.path.realpath(value)
-        if real in _allowed_roots(d):
-            return True
-        p = Path(real)
-        own = p.name == d.name or (p.name == "wt" and p.parent.name == d.name)
-        return own and _git_worktrees_under(d, real)
-    except (ValueError, OSError, TypeError):  # NUL byte and friends: not a path
-        return False
-
-
 def _pinned_root(d, state):
-    """state.json wt_root when it names an accepted place; anything else (a hand-edited or tampered state) is logged and ignored."""
+    """state.json wt_root when it is one of the allowed places (resolved); anything else (a hand-edited or tampered state) is logged and
+    ignored. A pin is never trusted to choose what gets deleted: discard only removes worktrees git lists under an allowed root."""
     value = state.get("wt_root") if isinstance(state, dict) else None
     if not value:
         return None
-    if _accept_pin(d, str(value)):
-        return Path(value)
+    try:
+        ok = os.path.isabs(str(value)) and os.path.realpath(str(value)) in _allowed_roots(d)
+    except (ValueError, OSError, TypeError):  # NUL byte and friends: not a path
+        ok = False
+    if ok:
+        return Path(str(value))
     engine.log(json.dumps({"ts": engine.now(), "event": "wt_root_ignored", "plan": d.name, "wt_root": str(value)[:200]}))
     return None
 
@@ -213,16 +187,56 @@ def wt_dirs(d, state=None):
     return sorted(set(_default_roots(d.name) + _legacy_roots(d)) | ({pinned} if pinned else set()))
 
 
+def _worktrees_listed(repo_dir):
+    """Resolved paths of the repo's linked worktrees; [] when git cannot say (repo gone, not a repo). The first entry is the main
+    checkout, never listed: a repo that sits inside a root must not be taken for one of the plan's worktrees."""
+    try:
+        out = subprocess.run(["git", "-C", repo_dir, "worktree", "list", "--porcelain"], capture_output=True, text=True, timeout=60).stdout
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+    paths = [os.path.realpath(line[len("worktree "):]) for line in out.splitlines() if line.startswith("worktree ")]
+    return paths[1:]
+
+
 def discard_worktrees(d):
-    """Delete every worktree directory of a plan (selftest's own plan, cleanup), then prune the plan's repo of the stale entries."""
-    for root in wt_dirs(d, _pinned(d)):
-        shutil.rmtree(root, ignore_errors=True)
+    """Remove one plan's step worktrees (selftest's own plan, cleanup). A whole root is never rmtree'd: for each allowed root that exists,
+    `git worktree remove --force` every worktree of the plan's repo directly inside it (<root>/<sid> or <root>/_plan). A child git could
+    not remove, or one named after this plan's steps, is removed alone when it is a real dir. Other files in a root are left and logged.
+    An emptied root, then its parent (the engine tag dir), is removed."""
+    try:
+        pj = json.loads((d / "plan.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pj = {}
+    steps = pj.get("steps") if isinstance(pj, dict) else None
+    names = {"_plan"} | {s.get("id") for s in (steps if isinstance(steps, list) else []) if isinstance(s, dict)}
     repo_dir = _plan_repo(d)
-    if repo_dir:
+    listed = set(_worktrees_listed(repo_dir)) if repo_dir else set()
+    for root in wt_dirs(d, _pinned(d)):
+        if not root.is_dir() or root.is_symlink():
+            continue
+        leftovers = []
+        for child in sorted(root.iterdir()):
+            if child.is_symlink() or not child.is_dir():
+                leftovers.append(child.name)  # a file or a link is not ours to delete
+                continue
+            real = os.path.realpath(child)
+            if real in listed:
+                try:
+                    subprocess.run(["git", "-C", repo_dir, "worktree", "remove", "--force", str(child)], capture_output=True, timeout=120)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    pass  # git failed or hung: the real-dir fallback below removes this child alone
+            elif child.name not in names:
+                leftovers.append(child.name)  # a real dir this plan does not own: not deleted
+                continue
+            if child.is_dir() and not child.is_symlink():  # git could not remove it: this child alone, never the root
+                shutil.rmtree(child, ignore_errors=True)
+        if leftovers:
+            engine.log(json.dumps({"ts": engine.now(), "event": "wt_leftover", "plan": d.name, "root": str(root)[:200], "names": leftovers[:20]}))
         try:
-            subprocess.run(["git", "-C", repo_dir, "worktree", "prune"], capture_output=True, timeout=60)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass  # the repo may be gone or not a repo any more: nothing to prune
+            root.rmdir()  # only when empty
+            root.parent.rmdir()  # the engine tag dir, only when empty: no data can be in an empty dir
+        except OSError:
+            pass
 
 
 # Audit C3: journal reads the plans dir through this seam (call-time read of the plans_dir global, so

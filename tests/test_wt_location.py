@@ -103,7 +103,7 @@ def test_pinned_and_legacy_roots_win_over_the_default(home, repo, xdg):
     d = home / "plans" / "p1"
     (d / "wt").mkdir(parents=True)
     assert plan.wt_root(d, {}, repo) == d / "wt"  # a legacy plan keeps where its worktrees are
-    assert plan.wt_root(d, {"wt_root": str(xdg / "p1")}, repo) == xdg / "p1"  # pinned in state.json
+    assert plan.wt_root(d, {"wt_root": str(xdg / plan._engine_tag() / "p1")}, repo) == xdg / plan._engine_tag() / "p1"  # pinned in state.json
 
 
 def test_ctx_pins_the_root_once_and_keeps_legacy_plans_in_place(home, repo, xdg):
@@ -121,12 +121,12 @@ def test_ctx_pins_the_root_once_and_keeps_legacy_plans_in_place(home, repo, xdg)
 
 
 def test_clean_removes_the_new_location_and_its_empty_plan_dir(home, repo, xdg):
-    d = make_plan(home, repo, "pdone", "done", root=xdg / "pdone")
+    d = make_plan(home, repo, "pdone", "done", root=xdg / plan._engine_tag() / "pdone")
     (d / "report.md").write_text("report")
 
     out = plan.clean()
 
-    assert not (xdg / "pdone").exists()
+    assert not (xdg / plan._engine_tag() / "pdone").exists()
     assert not has_ref(repo, "refs/heads/flowstep/pdone/s1") and not has_ref(repo, "refs/heads/flowstep/pdone/s2")
     assert has_ref(repo, "refs/heads/flow/pdone")
     assert "pdone: worktree wt/s1" in out
@@ -142,10 +142,10 @@ def test_clean_still_removes_legacy_worktrees(home, repo, xdg):
 
 
 def test_clean_never_touches_a_running_plan_at_the_new_location(home, repo, xdg):
-    make_plan(home, repo, "plive", "running", root=xdg / "plive")
+    make_plan(home, repo, "plive", "running", root=xdg / plan._engine_tag() / "plive")
 
     assert plan.clean() == []
-    assert (xdg / "plive" / "s1").is_dir() and has_ref(repo, "refs/heads/flowstep/plive/s1")
+    assert (xdg / plan._engine_tag() / "plive" / "s1").is_dir() and has_ref(repo, "refs/heads/flowstep/plive/s1")
 
 
 def test_recover_resumes_a_legacy_plan_and_keeps_its_location(home, repo, xdg, monkeypatch):
@@ -163,19 +163,77 @@ def test_recover_resumes_a_legacy_plan_and_keeps_its_location(home, repo, xdg, m
     assert (d / "wt" / "s1").is_dir()  # not moved: the resumed runner pins plans/<pid>/wt
 
 
+def test_abuse_pin_at_a_user_repo_parent_deletes_nothing(home, repo, xdg, tmp_path):
+    """Evaluator scenario: a tampered pin names <X>/<pid> where a user repo lives under <X>/<pid>/myproject."""
+    victim = tmp_path / "ptrap"
+    user = victim / "myproject"
+    user.mkdir(parents=True)
+    sh(user, "git", "init", "-q")
+    sh(user, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "b")
+    (user / "IMPORTANT.txt").write_text("user work")
+    d = make_plan(home, repo, "ptrap", "done")
+    pj = json.loads((d / "plan.json").read_text())
+    pj["repo"] = str(user)
+    (d / "plan.json").write_text(json.dumps(pj))
+    st = json.loads((d / "state.json").read_text())
+    st["wt_root"] = str(victim)
+    (d / "state.json").write_text(json.dumps(st))
+
+    plan.discard_worktrees(d)
+
+    assert (user / "IMPORTANT.txt").read_text() == "user work" and (user / ".git").exists()
+
+
+def test_user_repo_inside_an_allowed_root_survives_discard(home, repo, xdg, tmp_path):
+    root = xdg / plan._engine_tag() / "pinside"
+    d = make_plan(home, repo, "pinside", "done", root=root)
+    user = root / "myproject"  # not a worktree of the plan's repo and not named after a step: not ours
+    user.mkdir()
+    sh(user, "git", "init", "-q")
+    (user / "IMPORTANT.txt").write_text("user work")
+    pj = json.loads((d / "plan.json").read_text())
+    pj["repo"] = str(user)
+    (d / "plan.json").write_text(json.dumps(pj))
+
+    plan.discard_worktrees(d)
+
+    assert (user / "IMPORTANT.txt").read_text() == "user work"
+    assert not (root / "s1").exists() and not (root / "_plan").exists()
+    assert root.is_dir()  # not empty: the root stays, so the parent is kept too
+
+
+def test_stray_file_in_an_allowed_root_is_left_and_logged(home, repo, xdg):
+    root = xdg / plan._engine_tag() / "pstray"
+    d = make_plan(home, repo, "pstray", "done", root=root)
+    (root / "stray.txt").write_text("not a worktree")
+
+    plan.discard_worktrees(d)
+
+    assert (root / "stray.txt").read_text() == "not a worktree"
+    assert "wt_leftover" in (engine.LOG.read_text() if engine.LOG.exists() else "")
+
+
+def test_empty_tag_dir_is_removed_after_discard(home, repo, xdg):
+    d = make_plan(home, repo, "ptag", "done", root=xdg / plan._engine_tag() / "ptag")
+
+    plan.discard_worktrees(d)
+
+    assert not (xdg / plan._engine_tag()).exists()
+
+
 def test_discard_worktrees_removes_both_locations(home, repo, xdg):
-    new = make_plan(home, repo, "pnew", "done", root=xdg / "pnew")
+    new = make_plan(home, repo, "pnew", "done", root=xdg / plan._engine_tag() / "pnew")
     old = make_plan(home, repo, "pold", "done", legacy=True)
 
     plan.discard_worktrees(new)
     plan.discard_worktrees(old)
 
-    assert not (xdg / "pnew").exists() and not (old / "wt").exists()
+    assert not (xdg / plan._engine_tag() / "pnew").exists() and not (old / "wt").exists()
 
 
 @pytest.mark.skipif(shutil.which("bwrap") is None, reason="bwrap not installed")
 def test_sandbox_binds_a_worktree_at_the_new_location_writable(xdg):
-    wt = xdg / "p1" / "s1"
+    wt = xdg / plan._engine_tag() / "p1" / "s1"
     wt.mkdir(parents=True)
     cmd = sandbox.wrap(["true"], str(wt))
     pairs = list(zip(cmd, cmd[1:]))
@@ -184,11 +242,11 @@ def test_sandbox_binds_a_worktree_at_the_new_location_writable(xdg):
 
 
 def test_report_names_the_pinned_worktree_root(home, repo, xdg):
-    make_plan(home, repo, "prep", "done", root=xdg / "prep")
+    make_plan(home, repo, "prep", "done", root=xdg / plan._engine_tag() / "prep")
 
     text = (plan.report("prep")).read_text(encoding="utf-8")
 
-    assert f"git worktree remove {xdg / 'prep' / '_plan'}" in text
+    assert f"git worktree remove {xdg / plan._engine_tag() / 'prep' / '_plan'}" in text
     assert "plans/prep/wt" not in text  # the real root, not the legacy path the report used to print
 
 
@@ -196,9 +254,9 @@ def test_tampered_pinned_root_is_ignored_and_nothing_outside_is_deleted(home, re
     victim = tmp_path / "victim"
     victim.mkdir()
     (victim / "keep.txt").write_text("keep")
-    d = make_plan(home, repo, "ptamper", "done", root=xdg / "ptamper")
+    d = make_plan(home, repo, "ptamper", "done", root=xdg / plan._engine_tag() / "ptamper")
     st = json.loads((d / "state.json").read_text())
-    for bad in ("/", str(victim), str(xdg / "other")):
+    for bad in ("/", str(victim), str(xdg / plan._engine_tag() / "other")):
         st["wt_root"] = bad
         (d / "state.json").write_text(json.dumps(st))
         assert Path(bad) not in plan.wt_dirs(d, st)  # rejected, and never handed to rmtree
@@ -244,14 +302,15 @@ def test_pin_is_persisted_before_any_worktree_is_made(home, repo, xdg):
     assert json.loads((d / "state.json").read_text())["wt_root"] == str(xdg / plan._engine_tag() / "ppin")
 
 
-def test_pinned_root_survives_a_moved_cache_when_its_worktrees_exist(home, repo, xdg, tmp_path, monkeypatch):
-    d = make_plan(home, repo, "pmoved", "done", root=xdg / "pmoved")
+def test_pin_from_a_moved_cache_is_ignored_and_its_old_worktrees_are_not_deleted(home, repo, xdg, tmp_path, monkeypatch):
+    d = make_plan(home, repo, "pmoved", "done", root=xdg / plan._engine_tag() / "pmoved")
     moved = tmp_path / "moved-cache"
-    monkeypatch.setenv("XDG_CACHE_HOME", str(moved))  # XDG changed after the run: the pin is still the real place
+    monkeypatch.setenv("XDG_CACHE_HOME", str(moved))  # XDG changed after the run: the old pin is not an allowed place any more
 
     st = json.loads((d / "state.json").read_text())
-    assert plan.wt_root(d, st, repo) == xdg / "pmoved"
-    assert xdg / "pmoved" in plan.wt_dirs(d, st)
+    assert plan.wt_root(d, st, repo) == moved / "flow" / "wt" / plan._engine_tag() / "pmoved"
+    plan.discard_worktrees(d)
+    assert (xdg / plan._engine_tag() / "pmoved" / "s1").is_dir()  # left alone (orphaned, not deleted): never an unallowed rmtree
 
 
 def test_moved_cache_without_worktrees_under_the_pin_is_still_ignored(home, repo, xdg, tmp_path):
@@ -263,7 +322,7 @@ def test_moved_cache_without_worktrees_under_the_pin_is_still_ignored(home, repo
 
 
 def test_nul_and_relative_pins_are_ignored_not_raised(home, repo, xdg):
-    d = make_plan(home, repo, "pbad", "done", root=xdg / "pbad")
+    d = make_plan(home, repo, "pbad", "done", root=xdg / plan._engine_tag() / "pbad")
 
     for bad in ("\u0000", "rel/pbad", "a\u0000/pbad"):
         st = {"wt_root": bad}
@@ -272,20 +331,20 @@ def test_nul_and_relative_pins_are_ignored_not_raised(home, repo, xdg):
 
 
 def test_non_dict_state_is_treated_as_empty(home, repo, xdg):
-    d = make_plan(home, repo, "plist", "done", root=xdg / "plist")
+    d = make_plan(home, repo, "plist", "done", root=xdg / plan._engine_tag() / "plist")
     (d / "state.json").write_text("[1, 2]")
 
     assert plan.wt_root(d, [1, 2], repo) == xdg / plan._engine_tag() / "plist"
     plan.discard_worktrees(d)  # must not raise
-    assert not (xdg / "plist").exists()
+    assert not (xdg / plan._engine_tag() / "plist").exists()
 
 
 def test_discard_prunes_the_plan_repo(home, repo, xdg):
-    d = make_plan(home, repo, "pprune", "done", root=xdg / "pprune")
+    d = make_plan(home, repo, "pprune", "done", root=xdg / plan._engine_tag() / "pprune")
 
     plan.discard_worktrees(d)
 
-    assert str(xdg / "pprune") not in sh(repo, "git", "worktree", "list", "--porcelain")
+    assert str(xdg / plan._engine_tag() / "pprune") not in sh(repo, "git", "worktree", "list", "--porcelain")
 
 
 def test_cleanup_continues_past_a_plan_whose_pin_cannot_be_used(home, repo, xdg, monkeypatch):
@@ -298,23 +357,23 @@ def test_cleanup_continues_past_a_plan_whose_pin_cannot_be_used(home, repo, xdg,
     (bad / "state.json").write_text(json.dumps(st))
     old = time.time() - 40 * 86400
     os.utime(bad, (old, old))
-    good = make_plan(home, repo, "pgood", "done", root=xdg / "pgood")
+    good = make_plan(home, repo, "pgood", "done", root=xdg / plan._engine_tag() / "pgood")
     os.utime(good, (old, old))
 
     cleanup.run(apply=True)  # must not raise
 
-    assert not (home / "plans" / "pgood").exists() and not (xdg / "pgood").exists()
+    assert not (home / "plans" / "pgood").exists() and not (xdg / plan._engine_tag() / "pgood").exists()
 
 
 def test_cleanup_archive_also_discards_the_plan_worktrees(home, repo, xdg, monkeypatch):
     from flow_engine import cleanup
 
     monkeypatch.setattr(engine, "LOGS", home / "logs")  # never archive the real logs dir
-    d = make_plan(home, repo, "pold", "done", root=xdg / "pold")
+    d = make_plan(home, repo, "pold", "done", root=xdg / plan._engine_tag() / "pold")
     old = time.time() - 40 * 86400
     os.utime(d, (old, old))
 
     cleanup.run(apply=True)
 
-    assert not (xdg / "pold").exists()
+    assert not (xdg / plan._engine_tag() / "pold").exists()
     assert not (home / "plans" / "pold").exists() and list((home / "plans_archive").glob("plans-*.tar.gz"))

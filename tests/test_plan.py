@@ -727,6 +727,22 @@ def test_a_runner_that_cannot_start_fails_the_plan_instead_of_leaving_it_approve
     assert st["status"] == "failed" and "runner could not start" in st["error"]  # not 'approved': recover() would respawn it forever
 
 
+def test_run_pins_wt_root_in_state_before_the_first_worktree(env, monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))  # the default root must not land in the real ~/.cache
+    pid = _approved_not_started(env, monkeypatch)
+    real = plan.git
+
+    def crash_on_add(cwd, *a, **k):
+        if a[:2] == ("worktree", "add"):
+            raise RuntimeError("crash after the worktree dir was made")
+        return real(cwd, *a, **k)
+    monkeypatch.setattr(plan, "git", crash_on_add)
+    plan.run(pid)
+    st = json.loads((env.home / "plans" / pid / "state.json").read_text())
+    assert st["wt_root"] == str(tmp_path / "cache" / "flow" / "wt" / plan._engine_tag() / pid)
+    assert Path(st["wt_root"]).is_dir()  # the pin reached disk, and the dir was made after it
+
+
 def test_retry_after_clean_continues_on_the_kept_result_branch(env, monkeypatch):
     monkeypatch.setenv("FLOW_RETRIES", "0")
     two = [step("a", files=["a.py"], acc="grep -q GOOD a.py"), step("b", files=["b.py"], acc="test -f b.py")]

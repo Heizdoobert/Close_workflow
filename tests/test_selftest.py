@@ -25,7 +25,8 @@ def test_selftest_passes_with_working_agents_and_cleans_up(env, capsys):
     for needle in ("every step merged", "integration re-run", "16-step coverage table", "SHIP ran and decided", "your branch was not touched"):
         assert needle in out, needle
     assert not list((env.home / "plans").glob("*"))  # its own plan is removed; --keep leaves it
-    assert not list(plan.wt_base().glob("*/*"))  # its worktrees (wt_base()/<engine tag>/<pid>) are removed too, not only the plan dir
+    assert not list(plan.wt_base().glob("*"))  # its worktrees are removed too, not only the plan dir
+    assert not (plan.wt_base() / plan._engine_tag()).exists()  # and the engine tag dir goes with its last plan
 
 
 def test_selftest_fails_loudly_when_a_step_cannot_pass(env, capsys, monkeypatch, tmp_path):
