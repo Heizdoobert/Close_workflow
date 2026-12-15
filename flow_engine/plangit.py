@@ -45,21 +45,35 @@ def _own_group() -> dict:
     return {"start_new_session": True}
 
 
+KILL_DRAIN = 5  # s: how long a killed git's pipes may take to reach EOF before the runner stops waiting for them
+
+
 def _kill_tree(p: "subprocess.Popen[str]") -> None:
     """SIGKILL git and every process in its group (pre-commit hooks and their children), then reap it.
-    Local copy on purpose: plangit is a leaf module and must not import agents.kill_group."""
+    Local copy on purpose: plangit is a leaf module and must not import agents.kill_group.
+
+    Never blocks on the pipes: on Windows communicate() reads them in threads, and a file close() waits for a thread that is
+    still inside read(). A grandchild that outlives the kill (taskkill /T can miss one) keeps the pipe open, so a close here
+    would hang the runner until that grandchild exits. Every wait below is bounded instead, and the pipes are left to the GC."""
     if os.name == "nt":
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True, timeout=KILL_DRAIN * 6)
+        except (OSError, subprocess.SubprocessError):
+            pass  # taskkill missing or itself stuck: p.kill() below still kills git
     else:
         try:
             os.killpg(p.pid, signal.SIGKILL)  # session leader: its pid is the group id
         except OSError:
             pass  # group already gone
     p.kill()
-    p.wait()
-    for f in (p.stdout, p.stderr):
-        if f:
-            f.close()
+    try:
+        p.wait(timeout=KILL_DRAIN * 2)
+    except subprocess.TimeoutExpired:
+        return  # git did not die: nothing more this function can do without blocking
+    try:
+        p.communicate(timeout=KILL_DRAIN)  # drain what is left, bounded; reuses the reader threads of an earlier communicate()
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        pass  # a pipe is still held by a surviving grandchild: left open, its reader thread ends at EOF
 
 
 def git(cwd: "str | os.PathLike[str]", *a: str, check: bool = True, timeout: float = GIT_TIMEOUT) -> "subprocess.CompletedProcess[str]":

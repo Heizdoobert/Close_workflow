@@ -351,6 +351,7 @@ def test_exit_class_names_the_outcome(rc, sandboxed, want):
     assert bench.exit_class(rc, sandboxed) == want
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="runs accept.sh via bash; on Windows bash is often WSL, which cannot run the script")
 def test_run_task_records_exit_class_no_sandbox(bench_dir, monkeypatch):
     monkeypatch.setattr(bench.sandbox, 'available', lambda: None)
     r = bench.run_task(bench.BENCH / 't2', 1)

@@ -602,7 +602,8 @@ def test_outer_worktree_under_a_root_survives_when_plan_repo_is_nested(home, rep
     plan.discard_worktrees(d)
 
     assert (root / "s1" / ".git").exists()
-    assert str((root / "s1").resolve()) in sh(repo, "git", "worktree", "list", "--porcelain")
+    listed = [os.path.realpath(x[len("worktree "):]) for x in sh(repo, "git", "worktree", "list", "--porcelain").splitlines() if x.startswith("worktree ")]
+    assert os.path.realpath(root / "s1") in listed  # git prints C:/... on Windows, realpath gives C:\...: compare normalised
 
 
 PLAN_REPLY = json.dumps({"analysis": {}, "steps": [
@@ -724,7 +725,8 @@ def _timing_out_popen(monkeypatch, seen, only=None):
 
     class TimingOut(real):
         def communicate(self, input=None, timeout=None):
-            if only is None or only in self.args:
+            if (only is None or only in self.args) and not getattr(self, "_timed_out", False):
+                self._timed_out = True  # the drain that _kill_tree runs afterwards is the real communicate
                 seen.append(timeout)
                 raise subprocess.TimeoutExpired(self.args, timeout)
             return super().communicate(input, timeout)
@@ -763,7 +765,10 @@ def test_create_surfaces_a_hung_git_as_plan_error_and_makes_no_plan_dir(home, re
 
 def _sleepers(marker):
     """(pid, args) of live processes whose command line holds marker (unique to the test, so only its own sleeps match)."""
-    out = subprocess.run(["ps", "-axo", "pid=,args="], capture_output=True, text=True).stdout
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,args="], capture_output=True, text=True).stdout
+    except FileNotFoundError:  # Windows has no ps: nothing to find (the POSIX process-group test checks the leftovers there)
+        return []
     found = []
     for line in out.splitlines():
         pid, _, args = line.strip().partition(" ")
@@ -799,6 +804,20 @@ def test_git_timeout_kills_the_hook_and_its_children(tmp_path):
                 os.kill(pid, 9)
             except OSError:
                 pass
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX sh and setsid: the grandchild that outlives the kill is made here")
+def test_kill_tree_does_not_wait_for_a_grandchild_that_holds_the_pipe(monkeypatch):
+    """Windows hang: communicate() reads the pipes in threads, and a file close() waits for a thread still inside read(). A grandchild
+    that outlives the kill (setsid) holds the pipe, so _kill_tree must return on its own bound, not when that grandchild ends (4 s here)."""
+    import threading
+    monkeypatch.setattr(plangit, "KILL_DRAIN", 1)
+    p = subprocess.Popen(["sh", "-c", "setsid sleep 4 & sleep 30"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **plangit._own_group())
+    threading.Thread(target=p.stdout.read, daemon=True).start()  # the reader communicate() would have started
+    time.sleep(0.3)
+    t0 = time.time()
+    plangit._kill_tree(p)
+    assert time.time() - t0 < 3
 
 
 def test_merge_timeout_is_a_failed_merge_and_is_aborted(home, monkeypatch, tmp_path):

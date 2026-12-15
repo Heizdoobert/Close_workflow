@@ -123,13 +123,17 @@ CITE_REF = re.compile(r"(?<![\w/.:\\-])((?:[A-Za-z]:)?/?(?:[\w.\\\x00-]+[/\\])*(
 
 
 def _relative(root: str | pathlib.Path, file: str) -> str:
-    """An absolute path under root as a path relative to root (lexically); anything else unchanged, so inside_root decides it."""
-    if not file.startswith("/"):
+    """An absolute path under root (POSIX, or a Windows drive path) as a forward-slash path relative to root (lexically); anything else
+    unchanged, so inside_root decides it. On Windows relpath raises for another drive: that path is simply not under root."""
+    if not os.path.isabs(file):
         return file
     for base in {os.path.abspath(root), os.path.realpath(root)}:
-        rel = os.path.relpath(file, base)
+        try:
+            rel = os.path.relpath(file, base)
+        except ValueError:  # Windows: another drive, or a NUL byte
+            continue
         if not os.path.isabs(rel) and rel != ".." and not rel.startswith(".." + os.sep):
-            return rel
+            return rel.replace(os.sep, "/")
     return file
 
 

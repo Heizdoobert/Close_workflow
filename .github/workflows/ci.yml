@@ -19,6 +19,7 @@ jobs:
           # pyproject requires-python is >=3.9; ubuntu-latest no longer ships 3.9
           - { os: ubuntu-22.04, python: "3.9" }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20  # a hung test (seen once on Windows, >30 min) fails the job instead of sitting silently
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
