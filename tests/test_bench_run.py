@@ -351,7 +351,23 @@ def test_exit_class_names_the_outcome(rc, sandboxed, want):
     assert bench.exit_class(rc, sandboxed) == want
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="runs accept.sh via bash; on Windows bash is often WSL, which cannot run the script")
+def test_pick_bash_prefers_git_bash_over_wsl(monkeypatch):
+    git = r'C:\Program Files\Git\cmd\git.exe'
+    git_bash = r'C:\Program Files\Git\bin\bash.exe'
+    wsl = r'C:\Windows\System32\bash.exe'
+    store = r'C:\Users\x\AppData\Local\Microsoft\WindowsApps\bash.exe'
+    files = {git_bash, wsl, store}
+    is_file = lambda p: p in files  # noqa: E731
+    assert bench.pick_bash([r'C:\Windows\System32', r'C:\Program Files\Git\bin'], git, is_file) == git_bash  # git first
+    assert bench.pick_bash([r'C:\Windows\System32'], None, is_file) == 'bash'  # WSL alone is not used
+    assert bench.pick_bash([r'C:\Windows\System32', r'C:\Users\x\AppData\Local\Microsoft\WindowsApps'], None, is_file) == 'bash'
+    other = r'D:\msys64\usr\bin'
+    files.add(other + '\\bash.exe')
+    assert bench.pick_bash([r'C:\Windows\System32', other], None, is_file) == other + '\\bash.exe'
+    monkeypatch.setenv('FLOW_BASH', '/custom/bash')
+    assert bench._bash() == '/custom/bash'
+
+
 def test_run_task_records_exit_class_no_sandbox(bench_dir, monkeypatch):
     monkeypatch.setattr(bench.sandbox, 'available', lambda: None)
     r = bench.run_task(bench.BENCH / 't2', 1)

@@ -17,6 +17,10 @@ HERE = Path(__file__).parent
 
 def launcher(d, script):
     import stat
+    if os.name == "nt":  # Windows cannot exec a #!/bin/sh file: a .cmd shim runs the same interpreter (CreateProcess runs batch files)
+        w = Path(d) / (Path(script).stem + ".cmd")
+        w.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+        return str(w)
     w = Path(d) / (Path(script).stem + ".sh")
     w.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
     w.chmod(w.stat().st_mode | stat.S_IEXEC)

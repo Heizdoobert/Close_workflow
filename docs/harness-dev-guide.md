@@ -165,6 +165,7 @@ Ghi chú mặc định không an toàn:
 | `FLOW_AGENT_ENV_KEEP` | unset | no | security owner | 2027-06-30 |
 | `FLOW_AGY` | unset (PATH lookup of `agy`) | no | agent backends maintainer | none |
 | `FLOW_AGY_MODEL` | gemini-4-hydrogen-xhigh | no | agent backends maintainer | 2027-06-30 |
+| `FLOW_BASH` | unset (Windows: Git Bash next to git, then a PATH bash.exe outside System32/WindowsApps; elsewhere `bash`) | no | bench maintainer | none |
 | `FLOW_API_BASE_URL` | unset (api.anthropic.com, api.openai.com) | no | API maintainer | none |
 | `FLOW_API_CACHE` | unset (off, opt-in) | no | API maintainer | 2027-06-30 |
 | `FLOW_API_CACHE_MIN_CHARS` | 4000 | no | API maintainer | 2027-06-30 |

@@ -227,10 +227,10 @@ def test_tag_citations_marks_only_unverified(tmp_path):
     assert out == claims.tag_citations(text, str(tmp_path))  # nothing dropped, same tags for free text
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="fake binaries are POSIX scripts (the launcher is a #!/bin/sh file Windows cannot exec)")
-@pytest.mark.skipif(sys.platform == "win32", reason="fake binaries are POSIX scripts (the launcher is a #!/bin/sh file Windows cannot exec)")
 def test_handoff_is_stored_in_state(env):
-    env.script([step("s1", files=["a.py"], acc="test -f a.py")],
+    # acceptance runs under bash on POSIX and under cmd.exe on Windows: only a python one-liner works on both
+    acc = '"%s" -c "import os,sys; sys.exit(0 if os.path.isfile(\'a.py\') else 1)"' % sys.executable
+    env.script([step("s1", files=["a.py"], acc=acc)],
                {"s1": {"files": {"a.py": "x = 1\n"}, "reply": 'REFLECTION: wrote it. a.py:1 "x = 1" and a.py:1 "not here"'}})
     pid = plan.create("g")
     assert plan.approve(pid, wait_for=True) == "done"

@@ -4,6 +4,7 @@ Reward is the exit code of each task's accept.sh (0 = pass). Output goes to harn
 '''
 import json
 import math
+import ntpath
 import os
 import re
 import shutil
@@ -120,10 +121,38 @@ def exit_class(rc, sandboxed=True):
     return 'fail'
 
 
+def pick_bash(path_dirs, git_exe, is_file=os.path.isfile):
+    """Windows: the bash that runs accept.sh. Git Bash first (next to git), then a PATH bash.exe outside System32 and WindowsApps.
+
+    Those two hold WSL's launcher, which cannot run a script given a Windows path. Falls back to plain 'bash'.
+    """
+    if git_exe:
+        cand = ntpath.join(ntpath.dirname(ntpath.dirname(git_exe)), 'bin', 'bash.exe')  # ...\Git\cmd\git.exe -> ...\Git\bin\bash.exe
+        if is_file(cand):
+            return cand
+    for d in path_dirs:
+        low = d.lower()
+        if not d or 'system32' in low or 'windowsapps' in low:
+            continue
+        cand = ntpath.join(d, 'bash.exe')
+        if is_file(cand):
+            return cand
+    return 'bash'
+
+
+def _bash():
+    if os.environ.get('FLOW_BASH'):
+        return os.environ['FLOW_BASH']
+    if os.name != 'nt':
+        return 'bash'
+    return pick_bash(os.environ.get('PATH', '').split(os.pathsep), shutil.which('git'))
+
+
 def _accept(accept_path, repo, home):
     """Run one accept.sh in repo (claude=False sandbox when usable). Returns (rc, output, exit_class); rc -1 = timeout."""
     sandboxed = _sandboxed()
-    argv = sandbox.wrap(['bash', accept_path], str(repo), claude=False) if sandboxed else ['bash', accept_path]
+    bash = _bash()
+    argv = sandbox.wrap([bash, accept_path], str(repo), claude=False) if sandboxed else [bash, accept_path]
     env = {'PATH': os.environ.get('PATH', ''), 'HOME': str(home), 'LANG': 'C.UTF-8'}
     try:
         p = subprocess.run(argv, cwd=str(repo), capture_output=True, text=True, timeout=300, env=env)
