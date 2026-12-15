@@ -725,7 +725,8 @@ def _timing_out_popen(monkeypatch, seen, only=None):
 
     class TimingOut(real):
         def communicate(self, input=None, timeout=None):
-            if (only is None or only in self.args) and not getattr(self, "_timed_out", False):
+            is_git = self.args[0] == "git"  # _kill_tree's taskkill runs through this Popen too: it must not count as a git call
+            if is_git and (only is None or only in self.args) and not getattr(self, "_timed_out", False):
                 self._timed_out = True  # the drain that _kill_tree runs afterwards is the real communicate
                 seen.append(timeout)
                 raise subprocess.TimeoutExpired(self.args, timeout)
@@ -743,7 +744,7 @@ def test_git_timeout_is_a_plan_error_in_both_check_modes(monkeypatch, tmp_path):
             plangit.git(tmp_path, "rev-parse", "HEAD", check=check)
     with pytest.raises(plan.PlanError, match="timed out after 600s"):
         plangit.git(tmp_path, "worktree", "add", "-q", "x", timeout=plangit.LONG_GIT_TIMEOUT)
-    assert seen == [60, 60, 600]
+    assert seen == [60, 60, 600]  # git calls only: taskkill (Windows kill) is not counted
 
 
 def test_git_missing_binary_is_a_plan_error(monkeypatch, tmp_path):

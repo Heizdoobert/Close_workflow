@@ -215,6 +215,7 @@ def test_accept_sh_timeout_is_reward_zero(accept_env, monkeypatch):
 
 
 def test_accept_sh_runs_under_bwrap_when_available(accept_env, monkeypatch):
+    monkeypatch.setenv('FLOW_BASH', 'bash')  # pin the shell: on Windows _bash() picks Git Bash's full path
     monkeypatch.setattr(bench.sandbox, 'available', lambda: 'bwrap')
     argvs = []
 

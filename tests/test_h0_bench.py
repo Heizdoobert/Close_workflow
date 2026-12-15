@@ -25,6 +25,7 @@ def test_cwd_without_flow_engine_is_not_a_mismatch(tmp_path, monkeypatch):
 
 def test_run_task_sandboxes_accept_without_claude(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('FLOW_BASH', 'bash')  # pin the shell: on Windows _bash() picks Git Bash's full path
     monkeypatch.delenv('FLOW_GATE_SANDBOX', raising=False)
     monkeypatch.setattr(bench.sandbox, 'available', lambda: 'bwrap')
     task = tmp_path / 'harness' / 'bench' / 't1'
@@ -67,6 +68,7 @@ def test_run_task_sandboxes_accept_without_claude(tmp_path, monkeypatch):
 
 def test_run_task_skips_wrap_when_gate_sandbox_is_off(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('FLOW_BASH', 'bash')  # pin the shell: on Windows _bash() picks Git Bash's full path
     monkeypatch.setenv('FLOW_GATE_SANDBOX', '0')
     monkeypatch.setattr(bench.sandbox, 'available', lambda: 'bwrap')
     task = tmp_path / 'harness' / 'bench' / 't1'
