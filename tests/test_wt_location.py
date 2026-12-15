@@ -806,6 +806,9 @@ def test_merge_timeout_is_a_failed_merge_and_is_aborted(home, monkeypatch, tmp_p
     calls = []
 
     def fake(wt, *a, **k):  # IDENT puts "-c" first, so look for the verb anywhere in argv
+        if "reset" in a and "--hard" in a:
+            calls.append(("reset", k.get("timeout")))
+            return subprocess.CompletedProcess([], 0, "", "")
         if "merge" not in a:  # the debris probe (rev-parse) is not under test here: it fails, which is fine
             raise plan.PlanError("git rev-parse: not a repo")
         calls.append(("abort" if "--abort" in a else "merge", k.get("timeout")))
@@ -816,7 +819,7 @@ def test_merge_timeout_is_a_failed_merge_and_is_aborted(home, monkeypatch, tmp_p
     monkeypatch.setattr(plan, "git", fake)
     m = plan._merge_step(tmp_path, "s1", "t", "flowstep/p/s1")
     assert m.returncode == 1 and "timed out" in m.stderr
-    assert calls == [("merge", plangit.LONG_GIT_TIMEOUT), ("abort", plangit.LONG_GIT_TIMEOUT)]
+    assert calls == [("merge", plangit.LONG_GIT_TIMEOUT), ("abort", plangit.LONG_GIT_TIMEOUT), ("reset", plangit.LONG_GIT_TIMEOUT)]
     assert "merge_abort_failed" in (engine.LOG.read_text() if engine.LOG.exists() else "")  # an abort failure is logged, not swallowed
 
 
@@ -869,6 +872,58 @@ def test_timed_out_merge_leaves_nothing_behind_and_the_next_merge_works(home, tm
     assert sh(wt, "git", "status", "--porcelain") == ""
 
 
+def test_timed_out_clean_merge_killed_in_pre_merge_commit_hook_is_reset(home, tmp_path, monkeypatch):
+    """Real probe: a non-conflicting merge is killed while a pre-merge-commit hook sleeps. The index holds the step's staged file but
+    there is no MERGE_HEAD, so merge --abort does nothing. The reset must drop the staged file from index and tree, leave no lock,
+    and let the next merge (hook removed) succeed."""
+    wt, _ = _plan_repo(tmp_path, sleep_secs=0)
+    marker = "sleep 30517"  # unique to this test
+    hook = tmp_path / "probe" / ".git" / "hooks" / "pre-merge-commit"
+    hook.write_text(f"#!/bin/sh\n{marker}\n", encoding="utf-8")
+    hook.chmod(0o755)
+    monkeypatch.setattr(plan, "LONG_GIT_TIMEOUT", 2)
+    try:
+        m = plan._merge_step(wt, "s1", "t", "okb")
+        assert m.returncode == 1 and "timed out" in m.stderr
+    finally:
+        for pid, _ in _sleepers(marker):  # leftovers only: never leave a sleep behind
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+    assert subprocess.run(["git", "-C", str(wt), "rev-parse", "-q", "--verify", "MERGE_HEAD"], capture_output=True).returncode != 0
+    lock = wt / sh(wt, "git", "rev-parse", "--git-path", "index.lock")
+    assert not lock.exists(), "index.lock must not survive the killed merge"
+    assert sh(wt, "git", "ls-files", "h.txt") == "", "the killed step's staged file must leave the index"
+    assert not (wt / "h.txt").exists(), "and the worktree"
+    assert sh(wt, "git", "status", "--porcelain") == ""
+    hook.unlink()
+    m2 = plan._merge_step(wt, "s2", "t", "okb")
+    assert m2.returncode == 0, m2.stderr
+    assert (wt / "h.txt").exists()
+
+
+def test_debris_removal_keeps_a_tracked_merge_file_name(home, tmp_path):
+    """A tracked file named like merge debris is repo content: _merge_debris must not unlink it, an untracked one is removed."""
+    wt, _ = _plan_repo(tmp_path, sleep_secs=0)
+    _commit_file(wt, ".merge_file_keep", "tracked\n", "keep")
+    (wt / ".merge_file_junk").write_text("temp", encoding="utf-8")
+    plan._merge_debris(wt)
+    assert (wt / ".merge_file_keep").read_text(encoding="utf-8") == "tracked\n"
+    assert not (wt / ".merge_file_junk").exists()
+
+
+def test_timed_out_merge_restores_a_tracked_merge_file_name(home, tmp_path, monkeypatch):
+    """End to end: a tracked .merge_file_keep survives a timed-out merge with its committed content."""
+    wt, _ = _plan_repo(tmp_path, sleep_secs=47)
+    _commit_file(wt, ".merge_file_keep", "tracked\n", "keep")
+    monkeypatch.setattr(plan, "LONG_GIT_TIMEOUT", 2)
+    m = plan._merge_step(wt, "s1", "t", "br")
+    assert m.returncode == 1 and "timed out" in m.stderr
+    assert (wt / ".merge_file_keep").read_text(encoding="utf-8") == "tracked\n"
+    assert sh(wt, "git", "status", "--porcelain") == ""
+
+
 def test_normal_merge_failure_keeps_a_pre_existing_index_lock(home, tmp_path):
     """A merge that fails without a timeout may have another writer holding index.lock: the lock is not touched."""
     wt, _ = _plan_repo(tmp_path, sleep_secs=0)  # a driver that returns at once: the conflict is a normal nonzero exit, no timeout
@@ -889,13 +944,18 @@ def test_discard_survives_a_timed_out_worktree_remove_and_still_logs_leftovers(h
     (root / "s2" / "precious.txt").write_text("user")
     real = plan.git
 
+    routed = []
+
     def fake(cwd, *a, **k):
+        if a[:2] == ("worktree", "remove"):
+            routed.append(k.get("timeout"))  # the old code did not go through plan.git here at all: nothing recorded
         if a[:2] == ("worktree", "remove") and str(root / "s1") in a:
             raise plangit.GitTimeout("git worktree: timed out after 600s")
         return real(cwd, *a, **k)
 
     monkeypatch.setattr(plan, "git", fake)
     plan.discard_worktrees(d)
+    assert routed and set(routed) == {plangit.LONG_GIT_TIMEOUT}, "worktree remove must run under the long bound, through plan.git"
     assert (root / "s2" / "precious.txt").read_text() == "user"
     assert not (root / "s1").exists(), "the timed-out remove falls back to removing this linked worktree alone"
     log = engine.LOG.read_text() if engine.LOG.exists() else ""

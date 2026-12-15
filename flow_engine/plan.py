@@ -1144,16 +1144,39 @@ def _merge_debris(wt):
         pass
     try:
         with os.scandir(wt) as it:
-            for e in it:
-                if e.name.startswith(".merge_file_") and e.is_file(follow_symlinks=False):
-                    os.unlink(e.path)
+            names = [e.name for e in it if e.name.startswith(".merge_file_") and e.is_file(follow_symlinks=False)]
     except OSError:
-        pass
+        return
+    if not names:
+        return
+    try:  # a tracked file of that name is part of the repo, not debris: never unlink it
+        tracked = set(git(wt, "ls-files", "-z", "--", *(f":(literal){n}" for n in names), check=False).stdout.split("\0"))
+    except PlanError:
+        tracked = set(names)  # cannot tell: keep them all
+    for n in names:
+        if n not in tracked:
+            try:
+                os.unlink(os.path.join(wt, n))
+            except OSError:
+                pass
+
+
+def _merge_reset(wt):
+    """After a timeout, reset the plan worktree to HEAD. A killed pre-merge-commit hook leaves files staged with no MERGE_HEAD, so
+    merge --abort does nothing and the next merge fails on "local changes would be overwritten". reset --hard clears the index, the
+    tracked files and the merge state; the step's staged-added files leave the worktree too. Only merges write this worktree, under mlock.
+    A failure is logged."""
+    try:
+        git(wt, "reset", "--hard", "-q", "HEAD", timeout=LONG_GIT_TIMEOUT)
+        engine.log(json.dumps({"ts": engine.now(), "event": "merge_reset", "wt": str(wt)[:200]}))
+    except PlanError as e:
+        engine.log(json.dumps({"ts": engine.now(), "event": "merge_reset_failed", "wt": str(wt)[:200], "error": str(e)[:200]}))
 
 
 def _merge_abort(wt, timed_out=False):
     """Abort a failed merge. Only after a timeout is the debris removed first: the killed writer is gone and we hold mlock.
-    A normal failure may have another writer holding index.lock, so its lock is never touched. An abort failure is logged."""
+    A normal failure may have another writer holding index.lock, so its lock is never touched. An abort failure is logged.
+    After a timeout the worktree is then reset to HEAD whatever the abort said (see _merge_reset)."""
     if timed_out:
         _merge_debris(wt)
     try:
@@ -1163,6 +1186,8 @@ def _merge_abort(wt, timed_out=False):
         err = str(e)[:200]
     if err and "no merge to abort" not in err:
         engine.log(json.dumps({"ts": engine.now(), "event": "merge_abort_failed", "wt": str(wt)[:200], "error": err}))
+    if timed_out:
+        _merge_reset(wt)
 
 
 def _merge_step(wt, sid, title, br):
