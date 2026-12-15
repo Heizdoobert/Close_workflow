@@ -42,6 +42,7 @@ from flow_engine import (
 from flow_engine.planbase import (  # re-exported: plan.PlanError / plan.extract_json / plan.repo are the de-facto public names (audit F8)
     PlanError,
     extract_json,
+    no_work_tree,
     repo,
     toplevel,
 )
@@ -556,7 +557,7 @@ def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None)
         start = load(previous[0])[1]["repo"]
     wd = toplevel(start)  # plan.json repo is the work-tree root: worktrees, branches and _own_repo all need it (a subdir would be refused)
     if not wd:
-        raise PlanError(f"no git work tree at {start}: a plan needs a checkout (a bare repo has none); run inside it or set FLOW_WORKDIR")
+        raise PlanError(f"{no_work_tree(start)}: a plan needs a checkout; run inside it or set FLOW_WORKDIR")
     if parent_model is None:
         parent_model = payload.get("parent_model")
     git(wd, "rev-parse", "--git-dir")

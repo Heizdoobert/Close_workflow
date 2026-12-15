@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from flow_engine import engine, plan, sandbox
+from flow_engine import engine, plan, planbase, sandbox
 
 
 def sh(cwd, *a):
@@ -654,4 +654,49 @@ def test_bare_repo_is_refused_at_plan_creation(home, tmp_path, monkeypatch):
 
     with pytest.raises(plan.PlanError, match="work tree"):
         _create_with(monkeypatch, bare)
+    assert not (home / "plans").exists() or not any((home / "plans").iterdir())  # refused before any plan directory is made
+
+
+def test_toplevel_timeout_is_a_plan_error_not_a_hang(home, repo, monkeypatch):
+    """git that hangs must not hang create(): toplevel() has a timeout and turns a timeout into "" (no work tree), so create raises PlanError."""
+    seen = []
+
+    def hang(args, *a, **k):
+        seen.append(k.get("timeout"))
+        raise subprocess.TimeoutExpired(args, 60)
+
+    monkeypatch.setattr(planbase.subprocess, "run", hang)
+    assert planbase.toplevel(str(repo)) == ""
+    assert seen == [60]
+    with pytest.raises(plan.PlanError, match="git could not be run"):
+        _create_with(monkeypatch, repo)
+    assert not (home / "plans").exists() or not any((home / "plans").iterdir())
+
+
+@pytest.mark.parametrize("case, match", [
+    ("missing", "does not exist"),
+    ("bare", "a bare repo has no work tree"),
+    ("gitdir", "a bare repo has no work tree"),
+    ("nogit", "git could not be run"),
+    ("plain", "not inside a git work tree"),
+])
+def test_create_names_the_actual_reason_there_is_no_work_tree(home, repo, tmp_path, monkeypatch, case, match):
+    if case == "missing":
+        target = tmp_path / "nope"
+    elif case == "bare":
+        target = tmp_path / "bare.git"
+        sh(tmp_path, "git", "clone", "-q", "--bare", str(repo), str(target))
+    elif case == "gitdir":
+        target = repo / ".git"
+    elif case == "nogit":
+        target = repo
+        empty = tmp_path / "empty-bin"
+        empty.mkdir()
+        monkeypatch.setenv("PATH", str(empty))
+    else:
+        target = tmp_path / "plain"
+        target.mkdir()
+
+    with pytest.raises(plan.PlanError, match=match):
+        _create_with(monkeypatch, target)
     assert not (home / "plans").exists() or not any((home / "plans").iterdir())  # refused before any plan directory is made

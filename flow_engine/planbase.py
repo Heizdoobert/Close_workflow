@@ -31,9 +31,24 @@ def toplevel(path: Optional[str] = None) -> str:
     """The work-tree root git reports for path (default: the cwd). "" when path is not inside a work tree: no repo, a .git dir,
     or a bare repo (it has no work tree to branch worktrees from)."""
     try:
-        return subprocess.run(["git", "-C", path or ".", "rev-parse", "--show-toplevel"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
-    except OSError:
+        return subprocess.run(["git", "-C", path or ".", "rev-parse", "--show-toplevel"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60).stdout.strip()
+    except (OSError, ValueError, subprocess.SubprocessError):
         return ""
+
+
+def no_work_tree(path: str) -> str:
+    """Why path is not a git work tree, for the PlanError text. Called after toplevel(path) came back empty."""
+    if not os.path.isdir(path):
+        return f"{path} does not exist"
+    if os.path.basename(os.path.normpath(path)) == ".git":
+        return f"{path} is a .git dir: a bare repo has no work tree"
+    try:
+        bare = subprocess.run(["git", "-C", path, "rev-parse", "--is-bare-repository"], capture_output=True, text=True, timeout=60).stdout.strip()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return f"git could not be run in {path}"
+    if bare == "true":
+        return f"{path} is a bare repo: a bare repo has no work tree"
+    return f"{path} is not inside a git work tree"
 
 
 def repo() -> str:
