@@ -57,7 +57,7 @@ stateDiagram-v2
 - **Auto-draft sau 5 phút:** plan draft chờ duyệt quá **5 phút** không ai approve → engine **tự động draft lại** (không expire chết task), rồi hỏi owner: mở plan cũ hay tạo plan mới. Plan expired/reopen **giữ hash cũ** (lệnh approve không đổi).
 - **Resume tự diagnose:** `resume <task_id>` luôn chạy bước diagnose trước (đối chiếu Redis/SQLite TTL, budget, CI fail, triage signature) rồi mới quyết định hành động tiếp.
 - **Done:** chỉ tick `done` sau khi owner xác nhận chạy đúng; **plans không bao giờ tự xóa** — engine chỉ được xóa tệp tmp thuộc task sau khi đã giữ bằng chứng.
-- **Cancel (task đang running hoặc waiting_ci):** engine phải **commit trước khi làm** → force-close PR + revert commit local. Task `awaiting_approval` cancel chỉ là hủy local, không có PR để đóng. Chi phí API đã tiêu (attempt đang chạy dở lúc cancel) **vẫn tính vào spend**.
+- **Cancel (task đang running hoặc waiting_ci):** engine **không đụng checkout của người dùng** (không add, commit hay reset); kết quả giữ nguyên trên nhánh `flow/<pid>`; đóng PR là best-effort (gh pr close nếu có PR). Task `awaiting_approval` cancel chỉ là hủy local, không có PR để đóng. Chi phí API đã tiêu (attempt đang chạy dở lúc cancel) **vẫn tính vào spend**.
 
 ## 4. Quy tắc nghiệp vụ và ngoại lệ
 
