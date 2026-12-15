@@ -43,6 +43,7 @@ from flow_engine.planbase import (  # re-exported: plan.PlanError / plan.extract
     PlanError,
     extract_json,
     repo,
+    toplevel,
 )
 
 # Audit R2: cohesive clusters moved to leaf modules; re-exported here so every plan.X name
@@ -550,9 +551,12 @@ def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None)
             raise PlanError("; ".join(bad))
         brief = interview.clean(brief)
     payload, previous = _draft_context(task_id) if task_id else ({}, None)
-    wd = payload.get("workdir") or repo()
+    start = payload.get("workdir") or repo()  # the caller's folder: the planner and map agents read from here
     if previous:
-        wd = load(previous[0])[1]["repo"]
+        start = load(previous[0])[1]["repo"]
+    wd = toplevel(start)  # plan.json repo is the work-tree root: worktrees, branches and _own_repo all need it (a subdir would be refused)
+    if not wd:
+        raise PlanError(f"no git work tree at {start}: a plan needs a checkout (a bare repo has none); run inside it or set FLOW_WORKDIR")
     if parent_model is None:
         parent_model = payload.get("parent_model")
     git(wd, "rev-parse", "--git-dir")
@@ -572,14 +576,14 @@ def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None)
 
     code_chain = agents.chain_from_env(None, parent_model, "code")
     if os.environ.get("FLOW_MAP", "1") == "1" and code_chain[:1] != chain[:1]:  # the hands search the repo, the head plans from their quoted facts
-        res, c, tok = agents.call(code_chain, method.map_prompt(goal), agents.Opts(wd, agents.READ_TOOLS, float(os.environ.get("FLOW_MAP_USD", "0.10")), int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=planning_budget_exhausted, role="code", tag=pid), trace)
+        res, c, tok = agents.call(code_chain, method.map_prompt(goal), agents.Opts(start, agents.READ_TOOLS, float(os.environ.get("FLOW_MAP_USD", "0.10")), int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=planning_budget_exhausted, role="code", tag=pid), trace)
         cost += c
         unknown += res.unknown_cost
         calls.append({"role": "map", "backend": res.backend, **_unknown_row(res.unknown_cost), **tok})
         if not res.ok:  # Gemini must get its hands from GPT-OSS: no GPT-OSS, no plan
             raise PlanError(f"GPT-OSS map call failed: {redact(res.error)[:200]}")
         try:
-            ctx += method.scout_text(method.parse_scout(extract_json(res.text), wd).get("facts"), 5000).replace("read the merged result", "searched the repository for this goal")
+            ctx += method.scout_text(method.parse_scout(extract_json(res.text), start).get("facts"), 5000).replace("read the merged result", "searched the repository for this goal")
         except PlanError:
             pass  # unusable reply: the planner explores by itself
     base = PLAN_PROMPT.format(max=os.environ.get("FLOW_MAX_STEPS", "8"), shape=method.SHAPE, rules=method.RULES, ctx=ctx, goal=goal)
@@ -587,7 +591,7 @@ def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None)
     why = ""
     for _ in range(max(1, int(os.environ.get("FLOW_PLAN_ROUNDS", "4")))):  # repair rounds when the reply is not a valid plan (weaker models need more than one)
         prompt = base + (f"\n\nYour previous reply was rejected ({why}). Reply with ONLY the corrected JSON object." if why else "")
-        res, c, tok = agents.call(chain, prompt, agents.Opts(wd, agents.READ_TOOLS, float(os.environ.get("FLOW_PLAN_USD", "0.30")), int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=planning_budget_exhausted, role="general", tag=pid), trace)
+        res, c, tok = agents.call(chain, prompt, agents.Opts(start, agents.READ_TOOLS, float(os.environ.get("FLOW_PLAN_USD", "0.30")), int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=planning_budget_exhausted, role="general", tag=pid), trace)
         cost += c
         unknown += res.unknown_cost
         calls.append({"role": "planner", "backend": res.backend, **_unknown_row(res.unknown_cost), **tok})
@@ -2057,7 +2061,7 @@ def where_text(pid, plan_, state, d, limit=WHERE_LIMIT):
 
 def latest_here():
     """Newest plan of the caller's repo. Plan ids start with a timestamp, so reverse name order is newest first."""
-    here = os.path.realpath(repo())
+    here = os.path.realpath(toplevel(repo()) or repo())  # plan.json repo is the work-tree root (create), so compare roots
     for sf in sorted(plans_dir().glob("*/state.json"), reverse=True):
         try:
             p = json.loads((sf.parent / "plan.json").read_text(encoding="utf-8"))

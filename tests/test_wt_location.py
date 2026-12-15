@@ -601,3 +601,57 @@ def test_outer_worktree_under_a_root_survives_when_plan_repo_is_nested(home, rep
 
     assert (root / "s1" / ".git").exists()
     assert str((root / "s1").resolve()) in sh(repo, "git", "worktree", "list", "--porcelain")
+
+
+PLAN_REPLY = json.dumps({"analysis": {}, "steps": [
+    {"id": "s1", "title": "t", "reason": "r", "prompt": "p", "deps": [], "files": ["s1.py"], "acceptance": "test -f s1.py"}]})
+
+
+def _create_with(monkeypatch, workdir, home_dir=None):
+    """plan.create with the planner stubbed: the real plan.json is written from the repo state the caller's folder resolves to."""
+    monkeypatch.setenv("FLOW_WORKDIR", str(workdir))
+    monkeypatch.setenv("FLOW_MAP", "0")
+    monkeypatch.setattr(plan.bridge, "recall", lambda *a, **k: "")
+    monkeypatch.setattr(plan.method, "problems", lambda *a, **k: [])  # the analysis content is not what these tests check
+    monkeypatch.setattr(plan.method, "clean", lambda a: a)
+    monkeypatch.setattr(plan.agents, "call", lambda *a, **k: (type("R", (), {"ok": True, "text": PLAN_REPLY, "unknown_cost": 0, "backend": "fake", "error": ""})(), 0.0, {}))
+    return plan.create("g")
+
+
+def test_plan_created_from_a_subdir_records_the_toplevel_and_discard_cleans_it(home, repo, xdg, monkeypatch):
+    sub = repo / "service"
+    sub.mkdir()
+    sh(repo, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "sub")
+    logged = []
+    monkeypatch.setattr(engine, "log", lambda line: logged.append(line))
+
+    pid = _create_with(monkeypatch, sub)
+    d = home / "plans" / pid
+    pj = json.loads((d / "plan.json").read_text(encoding="utf-8"))
+    assert os.path.realpath(pj["repo"]) == os.path.realpath(repo)  # the toplevel, not the subdir the caller ran from
+    assert plan.latest_here() == pid  # `flow-task where` from the same subdir still finds its plan
+
+    root = plan.wt_root(d, {}, pj["repo"])
+    (d / "state.json").write_text(json.dumps({"id": pid, "status": "done", "goal": "g", "steps": {"s1": {"status": "done"}},
+                                              "finished": "2020-01-01T00:00:00+00:00", "wt_root": str(root)}))
+    for name in ("s1", "_plan"):
+        sh(repo, "git", "worktree", "add", "-q", "-b", f"flowstep/{pid}/{name}" if name != "_plan" else f"flow/{pid}", str(root / name), pj["base"])
+
+    plan.discard_worktrees(d)
+
+    assert not (root / "s1").exists() and not (root / "_plan").exists()
+    assert sh(repo, "git", "worktree", "list", "--porcelain").count("worktree ") == 1  # only the main checkout is left
+    assert not any("wt_leftover" in line for line in logged)
+
+
+def test_bare_repo_is_refused_at_plan_creation(home, tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    work.mkdir()
+    sh(work, "git", "init", "-q")
+    sh(work, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "b")
+    bare = tmp_path / "bare.git"
+    sh(tmp_path, "git", "clone", "-q", "--bare", str(work), str(bare))
+
+    with pytest.raises(plan.PlanError, match="work tree"):
+        _create_with(monkeypatch, bare)
+    assert not (home / "plans").exists() or not any((home / "plans").iterdir())  # refused before any plan directory is made

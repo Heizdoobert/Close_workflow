@@ -9,7 +9,7 @@ import json
 import os
 import re
 import subprocess
-from typing import Any, cast
+from typing import Any, Optional, cast
 
 
 class PlanError(Exception):
@@ -27,14 +27,20 @@ def extract_json(text: str) -> dict[str, Any]:
         raise PlanError(f"invalid JSON: {e}")
 
 
+def toplevel(path: Optional[str] = None) -> str:
+    """The work-tree root git reports for path (default: the cwd). "" when path is not inside a work tree: no repo, a .git dir,
+    or a bare repo (it has no work tree to branch worktrees from)."""
+    try:
+        return subprocess.run(["git", "-C", path or ".", "rev-parse", "--show-toplevel"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
+    except OSError:
+        return ""
+
+
 def repo() -> str:
     """The project a plan targets: $FLOW_WORKDIR, else the git repo of the caller's cwd (never silently FLOW_SKILL itself)."""
     if os.environ.get("FLOW_WORKDIR"):
         return os.environ["FLOW_WORKDIR"]
-    try:
-        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
-    except OSError:
-        top = ""
+    top = toplevel()
     if not top:
         raise PlanError("run inside the project's git repo (or set FLOW_WORKDIR)")
     return top
