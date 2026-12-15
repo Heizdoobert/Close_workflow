@@ -6,8 +6,10 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -715,15 +717,25 @@ def test_create_names_the_actual_reason_there_is_no_work_tree(home, repo, tmp_pa
     assert not (home / "plans").exists() or not any((home / "plans").iterdir())  # refused before any plan directory is made
 
 
+def _timing_out_popen(monkeypatch, seen, only=None):
+    """A real Popen whose communicate() times out for argv containing `only` (or always): git() must report it and kill the group.
+    Records the timeout each call was given in `seen`."""
+    real = subprocess.Popen
+
+    class TimingOut(real):
+        def communicate(self, input=None, timeout=None):
+            if only is None or only in self.args:
+                seen.append(timeout)
+                raise subprocess.TimeoutExpired(self.args, timeout)
+            return super().communicate(input, timeout)
+
+    monkeypatch.setattr(plangit.subprocess, "Popen", TimingOut)
+
+
 def test_git_timeout_is_a_plan_error_in_both_check_modes(monkeypatch, tmp_path):
     """plangit.git must not hang: a timeout is a PlanError (never a plain returncode), with a 60s bound by default."""
     seen = []
-
-    def hang(args, *a, **k):
-        seen.append(k.get("timeout"))
-        raise subprocess.TimeoutExpired(args, k.get("timeout"))
-
-    monkeypatch.setattr(plangit.subprocess, "run", hang)
+    _timing_out_popen(monkeypatch, seen)
     for check in (True, False):
         with pytest.raises(plan.PlanError, match="timed out after 60s"):
             plangit.git(tmp_path, "rev-parse", "HEAD", check=check)
@@ -736,21 +748,93 @@ def test_git_missing_binary_is_a_plan_error(monkeypatch, tmp_path):
     def gone(args, *a, **k):
         raise FileNotFoundError("git")
 
-    monkeypatch.setattr(plangit.subprocess, "run", gone)
+    monkeypatch.setattr(plangit.subprocess, "Popen", gone)
     with pytest.raises(plan.PlanError, match="git rev-parse HEAD"):
         plangit.git(tmp_path, "rev-parse", "HEAD")
 
 
 def test_create_surfaces_a_hung_git_as_plan_error_and_makes_no_plan_dir(home, repo, monkeypatch):
     """toplevel() works, then the first plangit.git call in create() hangs: create raises PlanError before any plan dir exists."""
-    real_run = subprocess.run
-
-    def run(args, *a, **k):
-        if "--git-dir" in args:
-            raise subprocess.TimeoutExpired(args, k.get("timeout"))
-        return real_run(args, *a, **k)
-
-    monkeypatch.setattr(plangit.subprocess, "run", run)
+    _timing_out_popen(monkeypatch, [], only="--git-dir")
     with pytest.raises(plan.PlanError, match="timed out after 60s"):
         _create_with(monkeypatch, repo)
     assert not (home / "plans").exists() or not any((home / "plans").iterdir())
+
+
+def _sleepers(marker):
+    """(pid, args) of live processes whose command line holds marker (unique to the test, so only its own sleeps match)."""
+    out = subprocess.run(["ps", "-axo", "pid=,args="], capture_output=True, text=True).stdout
+    found = []
+    for line in out.splitlines():
+        pid, _, args = line.strip().partition(" ")
+        if marker in args and pid.isdigit():
+            found.append((int(pid), args))
+    return found
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+def test_git_timeout_kills_the_hook_and_its_children(tmp_path):
+    """A pre-commit hook that sleeps, foreground and in the background: git() times out, and no sleep from the hook survives."""
+    repo_dir = tmp_path / "hookrepo"
+    repo_dir.mkdir()
+    sh(repo_dir, "git", "init", "-q")
+    marker = "sleep 30171"  # unique to this test
+    started = tmp_path / "hook-started"
+    hook = repo_dir / ".git" / "hooks" / "pre-commit"
+    hook.write_text(f"#!/bin/sh\ntouch {started}\n{marker} &\n{marker}\n", encoding="utf-8")
+    hook.chmod(0o755)
+    (repo_dir / "f.txt").write_text("x", encoding="utf-8")
+    sh(repo_dir, "git", "add", "f.txt")
+    try:
+        with pytest.raises(plan.PlanError, match="timed out after 2s"):
+            plangit.git(repo_dir, *plangit.IDENT, "commit", "-q", "-m", "x", timeout=2)
+        assert started.exists(), "the hook must have run, or the test proves nothing"
+        deadline = time.time() + 3
+        while _sleepers(marker) and time.time() < deadline:
+            time.sleep(0.1)
+        assert _sleepers(marker) == []
+    finally:
+        for pid, _ in _sleepers(marker):  # leftovers only: never leave a sleep behind
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+
+
+def test_merge_timeout_is_a_failed_merge_and_is_aborted(monkeypatch, tmp_path):
+    """A merge that times out counts as a failed merge (returncode 1) and runs merge --abort, itself bounded."""
+    calls = []
+
+    def fake(wt, *a, **k):  # IDENT puts "-c" first, so look for the verb anywhere in argv
+        calls.append(("abort" if "--abort" in a else "merge", k.get("timeout")))
+        raise plan.PlanError(f"git {'merge --abort' if '--abort' in a else 'merge'}: timed out")  # the abort may hang too: must not escape
+
+    monkeypatch.setattr(plan, "git", fake)
+    m = plan._merge_step(tmp_path, "s1", "t", "flowstep/p/s1")
+    assert m.returncode == 1 and "timed out" in m.stderr
+    assert calls == [("merge", plangit.LONG_GIT_TIMEOUT), ("abort", None)]  # the merge, then the abort at git()'s default bound
+
+
+def test_accept_at_removes_the_tmp_checkout_even_when_the_remove_times_out(monkeypatch, tmp_path):
+    """_accept_at: a remove that times out still lets rmtree clear the claims checkout."""
+    repo_dir = tmp_path / "accrepo"
+    repo_dir.mkdir()
+    sh(repo_dir, "git", "init", "-q")
+    sh(repo_dir, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base")
+    sha = sh(repo_dir, "git", "rev-parse", "HEAD")
+    ctx = SimpleNamespace(d=tmp_path / "ctxd", repo=repo_dir, glock=threading.Lock())
+    real = plan.git
+    removes = []
+
+    def fake(cwd, *a, **k):
+        if a[:2] == ("worktree", "remove"):
+            removes.append(a)
+            if len(removes) > 1:  # the first remove (before add) is real; the cleanup one times out
+                raise plan.PlanError("git worktree: timed out after 600s")
+        return real(cwd, *a, **k)
+
+    monkeypatch.setattr(plan, "git", fake)
+    monkeypatch.setattr(plan, "accept", lambda step, wt: {"ok": True, "wt": wt})
+    with pytest.raises(plan.PlanError, match="timed out"):
+        plan._accept_at(ctx, {"id": "s1", "acceptance": "true"}, sha)
+    assert not (ctx.d / "claims-wt" / "s1").exists()

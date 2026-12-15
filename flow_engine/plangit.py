@@ -8,6 +8,7 @@ exactly as before.
 import hashlib
 import os
 import re
+import signal
 import subprocess
 import tempfile
 import threading
@@ -30,19 +31,52 @@ WIN_BAD_CHARS = re.compile(r'[<>:"|?*]')
 
 
 GIT_TIMEOUT = 60  # s: a hung git must not hang a plan (same bound as planbase.toplevel)
-LONG_GIT_TIMEOUT = 600  # s: worktree add / merge on a big checkout; still bounded
+LONG_GIT_TIMEOUT = 600  # s: worktree add / merge / commit (runs hooks) / add on a big checkout; still bounded
+
+
+def _own_group() -> dict:
+    """Popen kwargs that give git its own process group, so a timeout can kill the hooks it started too."""
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def _kill_tree(p: "subprocess.Popen[str]") -> None:
+    """SIGKILL git and every process in its group (pre-commit hooks and their children), then reap it.
+    Local copy on purpose: plangit is a leaf module and must not import agents.kill_group."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+    else:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)  # session leader: its pid is the group id
+        except OSError:
+            pass  # group already gone
+    p.kill()
+    p.wait()
+    for f in (p.stdout, p.stderr):
+        if f:
+            f.close()
 
 
 def git(cwd: "str | os.PathLike[str]", *a: str, check: bool = True, timeout: float = GIT_TIMEOUT) -> "subprocess.CompletedProcess[str]":
+    """Run git. A timeout is a PlanError in both check modes; the whole process group is killed, not only git.
+    Same result as subprocess.run(capture_output=True, text=True): the group is started with start_new_session on POSIX."""
     try:
-        p = subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
-    except subprocess.TimeoutExpired:  # PlanError for both check modes: a timeout is never a plain returncode
-        raise PlanError(f"git {' '.join(a[:3])}: timed out after {timeout:g}s")
+        p = subprocess.Popen(["git", *a], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", **_own_group())
     except OSError as e:  # git missing or cwd gone: same PlanError contract as a failed command
         raise PlanError(f"git {' '.join(a[:3])}: {e}")
-    if check and p.returncode:
-        raise PlanError(f"git {' '.join(a[:3])}: {(p.stderr or p.stdout).strip()[:300]}")
-    return p
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:  # PlanError for both check modes: a timeout is never a plain returncode
+        _kill_tree(p)
+        raise PlanError(f"git {' '.join(a[:3])}: timed out after {timeout:g}s")
+    except BaseException:  # Ctrl-C in the runner: the group is ours, so it must not outlive the runner's error
+        _kill_tree(p)
+        raise
+    res = subprocess.CompletedProcess(["git", *a], p.returncode, out, err)
+    if check and res.returncode:
+        raise PlanError(f"git {' '.join(a[:3])}: {(res.stderr or res.stdout).strip()[:300]}")
+    return res
 
 
 def _atomic(path: "str | os.PathLike[str]", data: str) -> None:

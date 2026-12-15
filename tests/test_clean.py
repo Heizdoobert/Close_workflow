@@ -1,6 +1,7 @@
 import datetime
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -180,3 +181,25 @@ def test_clean_keeps_the_result_branch_of_a_plan_that_is_not_done(home, repo, st
 
     assert has_ref(repo, "refs/heads/flow/pkeep")
     assert any("kept branch flow/pkeep" in line for line in out)
+
+
+def test_clean_goes_on_past_a_timed_out_remove_and_still_prunes(home, repo, monkeypatch):
+    """A worktree remove that times out is one line; the next plan is still cleaned and the prune still runs."""
+    make_plan(home, repo, "pa", "done", {"s1": ["a.py"]}, finished=ago(0), wt=True)
+    make_plan(home, repo, "pb", "done", {"s1": ["b.py"]}, finished=ago(0), wt=True)
+    real, pruned = plan.git, []
+
+    def fake(cwd, *a, **k):
+        if a[:2] == ("worktree", "remove") and Path(a[-1]).parent.name == "pa":
+            raise plan.PlanError("git worktree: timed out after 600s")
+        if a[:2] == ("worktree", "prune"):
+            pruned.append(cwd)
+        return real(cwd, *a, **k)
+
+    monkeypatch.setattr(plan, "git", fake)
+    out = plan.clean()
+
+    assert any(line.startswith("pa: worktree wt/s1 NOT removed") and "timed out" in line for line in out)
+    assert "pb: branch flowstep/pb/s1" in out  # the next plan went on
+    assert not has_ref(repo, "refs/heads/flowstep/pb/s1")
+    assert pruned, "the worktree prune loop must run after a timeout"

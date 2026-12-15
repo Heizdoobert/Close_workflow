@@ -52,6 +52,7 @@ from flow_engine.planbase import (  # re-exported: plan.PlanError / plan.extract
 from flow_engine.plangit import (  # noqa: F401  (re-export: WIN_RESERVED/WIN_BAD_CHARS/_REPO_LOCKS/_REPO_LOCKS_GUARD/_RepoGitLock have no in-plan use after the move)
     _REPO_LOCKS,
     _REPO_LOCKS_GUARD,
+    GIT_TIMEOUT,
     IDENT,
     JUNK,
     LONG_GIT_TIMEOUT,
@@ -798,12 +799,12 @@ def _cancel_remote(plan, state, pid):
         return
     try:
         # Owner: "commit first before working" — never let reset --hard destroy uncommitted work.
-        git(repo, "add", "-A", check=False)
+        git(repo, "add", "-A", check=False, timeout=LONG_GIT_TIMEOUT)
         git(repo, "-c", "user.name=flow-engine", "-c", "user.email=flow@engine.local",
-            "commit", "-q", "-m", f"flow cancel: WIP before revert ({pid})", check=False)
+            "commit", "-q", "-m", f"flow cancel: WIP before revert ({pid})", check=False, timeout=LONG_GIT_TIMEOUT)
         base = plan.get("base") or ""
         if base:
-            git(repo, "reset", "--hard", base, check=False)  # revert local commits back to the plan base
+            git(repo, "reset", "--hard", base, check=False, timeout=LONG_GIT_TIMEOUT)  # revert local commits back to the plan base
         gh = shutil.which("gh")
         pr = state.get("pr") or plan.get("pr") or ""
         if gh and pr:
@@ -936,16 +937,19 @@ def _clean_plan(d, plan_, result_branches):
     out = []
     pinned = _pinned(d)
 
-    def drop(args, what):
-        if git(rp, *args, check=False).returncode == 0:
-            out.append(f"{pid}: {what}")
+    def drop(args, what, timeout=GIT_TIMEOUT):
+        try:
+            if git(rp, *args, check=False, timeout=timeout).returncode == 0:
+                out.append(f"{pid}: {what}")
+        except PlanError as e:  # a timed-out remove is one line; the next item and the prune still run
+            out.append(f"{pid}: {what} NOT removed ({e})")
 
     roots = wt_dirs(d, pinned)  # the pinned root, the legacy plans/<pid>/wt and the default: whichever holds this plan's worktrees
     names = set()
     for root in roots:
         for wt in sorted(root.iterdir()) if root.is_dir() else []:
             names.add(wt.name)  # step worktrees and the plan worktree (_plan); the branch flow/<pid> survives the worktree
-            drop(["worktree", "remove", "--force", str(wt)], f"worktree wt/{wt.name}")
+            drop(["worktree", "remove", "--force", str(wt)], f"worktree wt/{wt.name}", LONG_GIT_TIMEOUT)
     step_ids = {s["id"] for s in plan_["steps"]} | (names - {"_plan"})
     for sid in sorted(step_ids):
         drop(["branch", "-D", f"flowstep/{pid}/{sid}"], f"branch flowstep/{pid}/{sid}")
@@ -991,7 +995,10 @@ def clean(older_than_days=None, result_branches=False):
             lk.close()
     for rp in sorted(repos):
         if Path(rp).is_dir():
-            git(rp, "worktree", "prune", check=False)
+            try:
+                git(rp, "worktree", "prune", check=False)
+            except PlanError as e:
+                out.append(f"{rp}: worktree prune NOT run ({e})")
     return out
 
 
@@ -1125,9 +1132,28 @@ def _gate_line(g):
     return " ".join(f"{n}:{'skipped' if x.get('skipped') else ('ok' if x['ok'] else 'FAIL')}" for n, x in g["gates"].items())
 
 
+def _merge_abort(wt):
+    """Best effort: a merge that timed out may have left MERGE_HEAD behind. Its own timeout must not escape either."""
+    try:
+        git(wt, "merge", "--abort", check=False)
+    except PlanError:
+        pass
+
+
+def _merge_step(wt, sid, title, br):
+    """Merge step branch br into the plan worktree. A timeout or git error counts as a failed merge (returncode 1), and it is aborted."""
+    try:
+        m = git(wt, *IDENT, "merge", "--no-ff", "-q", "-m", f"merge step {sid}: {title}", br, check=False, timeout=LONG_GIT_TIMEOUT)
+    except PlanError as e:
+        m = subprocess.CompletedProcess([], 1, "", str(e))
+    if m.returncode:
+        _merge_abort(wt)
+    return m
+
+
 def _cleanup(ctx, sid):
     wt = ctx.wt / sid
-    git(ctx.repo, "worktree", "remove", "--force", str(wt), check=False)
+    git(ctx.repo, "worktree", "remove", "--force", str(wt), check=False, timeout=LONG_GIT_TIMEOUT)
     git(ctx.repo, "branch", "-D", f"flowstep/{ctx.pid}/{sid}", check=False)
 
 
@@ -1361,7 +1387,7 @@ def do_step(ctx, step, rescues_used=0):
         ctx.save()
         return False
     # plain `add -A` (honours .gitignore); an exclude-pathspec makes git fail when .gitignore also lists the excluded path
-    git(str(wt), "add", "-A")
+    git(str(wt), "add", "-A", timeout=LONG_GIT_TIMEOUT)
     git(str(wt), "rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", *JUNK)
     changed = git(str(wt), "diff", "--cached", "--name-only").stdout.strip()
     if not changed and not step["acceptance"]:
@@ -1369,7 +1395,7 @@ def do_step(ctx, step, rescues_used=0):
         ctx.save()
         return False
     if changed:
-        git(str(wt), *IDENT, "commit", "-q", "-m", f"step {sid}: {step['title']}")
+        git(str(wt), *IDENT, "commit", "-q", "-m", f"step {sid}: {step['title']}", timeout=LONG_GIT_TIMEOUT)  # runs pre-commit hooks
     sha = git(str(wt), "rev-parse", "HEAD").stdout.strip()
     ns = git(str(wt), "diff", "--name-status", f"{base_sha}..{sha}").stdout.strip().splitlines()
     num = {line.split("\t")[2]: (line.split("\t")[0], line.split("\t")[1]) for line in git(str(wt), "diff", "--numstat", f"{base_sha}..{sha}").stdout.strip().splitlines()}
@@ -1388,9 +1414,7 @@ def do_step(ctx, step, rescues_used=0):
     if ev["drift"]:
         journal.append(ctx.pid, sid, {"n": len(ev["attempts"]), "status": "drift", "drift": ev["drift"]})
     with ctx.mlock:
-        m = git(ctx.plan_wt, *IDENT, "merge", "--no-ff", "-q", "-m", f"merge step {sid}: {step['title']}", br, check=False, timeout=LONG_GIT_TIMEOUT)
-        if m.returncode:
-            git(ctx.plan_wt, "merge", "--abort", check=False)
+        m = _merge_step(ctx.plan_wt, sid, step["title"], br)
     if m.returncode:
         _cleanup(ctx, sid)
         if decide_rescue(ctx, sid, ev, rescues_used):
@@ -1675,15 +1699,17 @@ def _accept_at(ctx, step, sha):
         return {"cmd": step["acceptance"], "ok": False, "rc": None, "tail": "no commit to check"}
     tmp = ctx.d / "claims-wt" / step["id"]
     tmp.parent.mkdir(parents=True, exist_ok=True)
-    with ctx.glock, _git_repo_lock(ctx.repo):
-        git(ctx.repo, "worktree", "remove", "--force", str(tmp), check=False)
-        git(ctx.repo, "worktree", "add", "-q", "--detach", str(tmp), sha, timeout=LONG_GIT_TIMEOUT)
     try:
+        with ctx.glock, _git_repo_lock(ctx.repo):
+            git(ctx.repo, "worktree", "remove", "--force", str(tmp), check=False, timeout=LONG_GIT_TIMEOUT)
+            git(ctx.repo, "worktree", "add", "-q", "--detach", str(tmp), sha, timeout=LONG_GIT_TIMEOUT)
         return accept(step, str(tmp))
     finally:
-        with ctx.glock, _git_repo_lock(ctx.repo):
-            git(ctx.repo, "worktree", "remove", "--force", str(tmp), check=False)
-        shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            with ctx.glock, _git_repo_lock(ctx.repo):
+                git(ctx.repo, "worktree", "remove", "--force", str(tmp), check=False, timeout=LONG_GIT_TIMEOUT)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)  # runs even when the remove timed out
 
 
 def run_claims(ctx):
