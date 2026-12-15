@@ -764,11 +764,22 @@ def test_create_surfaces_a_hung_git_as_plan_error_and_makes_no_plan_dir(home, re
 
 
 def _sleepers(marker):
-    """(pid, args) of live processes whose command line holds marker (unique to the test, so only its own sleeps match)."""
+    """(pid, args) of live processes whose command line holds marker (unique to the test, so only its own sleeps match).
+
+    POSIX: ps. Windows: PowerShell Win32_Process (no extra package). No query tool at all fails the test: an empty list would
+    make every leftover check pass vacuously."""
+    if os.name == "nt":
+        script = 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }'
+        cmd = ["powershell", "-NoProfile", "-Command", script]
+    else:
+        cmd = ["ps", "-axo", "pid=,args="]
     try:
-        out = subprocess.run(["ps", "-axo", "pid=,args="], capture_output=True, text=True).stdout
-    except FileNotFoundError:  # Windows has no ps: nothing to find (the POSIX process-group test checks the leftovers there)
-        return []
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+    except OSError as e:
+        pytest.fail(f"cannot list processes with {cmd[0]!r} ({e}): the leftover check would be vacuous")
+    if os.name == "nt" and proc.returncode != 0:
+        pytest.fail(f"powershell process query failed (rc {proc.returncode}): {proc.stderr.strip()[:200]}")
+    out = proc.stdout
     found = []
     for line in out.splitlines():
         pid, _, args = line.strip().partition(" ")

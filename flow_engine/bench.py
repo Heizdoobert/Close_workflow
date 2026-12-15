@@ -121,18 +121,24 @@ def exit_class(rc, sandboxed=True):
     return 'fail'
 
 
+def _abs_win(p):
+    """True for a drive-qualified or UNC absolute Windows path (rejects 'bash.exe', '.\\x', '\\x')."""
+    return bool(ntpath.splitdrive(p)[0]) and ntpath.isabs(p)
+
+
 def pick_bash(path_dirs, git_exe, is_file=os.path.isfile):
     """Windows: the bash that runs accept.sh. Git Bash first (next to git), then a PATH bash.exe outside System32 and WindowsApps.
 
     Those two hold WSL's launcher, which cannot run a script given a Windows path. Falls back to plain 'bash'.
+    Only absolute candidates count: shutil.which can return a path relative to cwd, and PATH may hold '.' or a relative entry.
     """
-    if git_exe:
+    if git_exe and _abs_win(git_exe):
         cand = ntpath.join(ntpath.dirname(ntpath.dirname(git_exe)), 'bin', 'bash.exe')  # ...\Git\cmd\git.exe -> ...\Git\bin\bash.exe
         if is_file(cand):
             return cand
     for d in path_dirs:
         low = d.lower()
-        if not d or 'system32' in low or 'windowsapps' in low:
+        if not d or not _abs_win(d) or 'system32' in low or 'windowsapps' in low:
             continue
         cand = ntpath.join(d, 'bash.exe')
         if is_file(cand):

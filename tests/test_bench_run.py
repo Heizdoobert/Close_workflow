@@ -356,16 +356,31 @@ def test_pick_bash_prefers_git_bash_over_wsl(monkeypatch):
     git_bash = r'C:\Program Files\Git\bin\bash.exe'
     wsl = r'C:\Windows\System32\bash.exe'
     store = r'C:\Users\x\AppData\Local\Microsoft\WindowsApps\bash.exe'
-    files = {git_bash, wsl, store}
+    other = r'D:\msys64\usr\bin'
+    files = {git_bash, wsl, store, other + '\\bash.exe'}
     is_file = lambda p: p in files  # noqa: E731
+    # PATH lists another bash.exe BEFORE the Git dir: the git-derived one must still win (a PATH-first order picks D:)
+    assert bench.pick_bash([r'C:\Windows\System32', other, r'C:\Program Files\Git\bin'], git, is_file) == git_bash
+    assert bench.pick_bash([r'C:\Windows\System32', other], git, is_file) == git_bash  # no Git dir on PATH, git still wins
     assert bench.pick_bash([r'C:\Windows\System32', r'C:\Program Files\Git\bin'], git, is_file) == git_bash  # git first
     assert bench.pick_bash([r'C:\Windows\System32'], None, is_file) == 'bash'  # WSL alone is not used
     assert bench.pick_bash([r'C:\Windows\System32', r'C:\Users\x\AppData\Local\Microsoft\WindowsApps'], None, is_file) == 'bash'
-    other = r'D:\msys64\usr\bin'
-    files.add(other + '\\bash.exe')
     assert bench.pick_bash([r'C:\Windows\System32', other], None, is_file) == other + '\\bash.exe'
     monkeypatch.setenv('FLOW_BASH', '/custom/bash')
     assert bench._bash() == '/custom/bash'
+
+
+def test_pick_bash_skips_relative_path_entries_and_git():
+    """shutil.which can return a cwd-relative git, and PATH can hold '.' or a relative dir: only absolute candidates are used (ntpath, runs on Linux)."""
+    other = r'D:\msys64\usr\bin'
+    rel_git_bash = r'.\Git\bin\bash.exe'  # what a relative git.exe would point at
+    files = {other + '\\bash.exe', '.\\bash.exe', r'rel\bin\bash.exe', rel_git_bash}
+    is_file = lambda p: p in files  # noqa: E731
+    # '.' and 'rel\bin' come first on PATH but are relative: skipped, the absolute D: bash wins
+    assert bench.pick_bash(['.', r'rel\bin', other], None, is_file) == other + '\\bash.exe'
+    # a relative git.exe must not seed a git-derived bash
+    assert bench.pick_bash(['.', other], r'.\Git\cmd\git.exe', is_file) == other + '\\bash.exe'
+    assert bench.pick_bash(['.', r'rel\bin'], r'.\Git\cmd\git.exe', is_file) == 'bash'
 
 
 def test_run_task_records_exit_class_no_sandbox(bench_dir, monkeypatch):
