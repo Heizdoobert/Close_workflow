@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -818,18 +819,52 @@ def test_git_timeout_kills_the_hook_and_its_children(tmp_path):
                 pass
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX sh and setsid: the grandchild that outlives the kill is made here")
-def test_kill_tree_does_not_wait_for_a_grandchild_that_holds_the_pipe(monkeypatch):
+# The child spawns a grandchild that inherits its stdout/stderr (the pipe) and detaches from the child's group/tree, then sleeps.
+# POSIX: start_new_session, so killpg misses it. Windows: DETACHED_PROCESS in a new group; taskkill /T may still reach it [UNVERIFIED].
+_PIPE_HOLDER = """
+import os, subprocess, sys, time
+if os.name == "nt":
+    kw = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+else:
+    kw = {"start_new_session": True}
+g = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdout=sys.stdout, stderr=sys.stderr, **kw)
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    f.write(str(g.pid))
+time.sleep(30)
+"""
+
+
+def test_kill_tree_does_not_wait_for_a_grandchild_that_holds_the_pipe(monkeypatch, tmp_path):
     """Windows hang: communicate() reads the pipes in threads, and a file close() waits for a thread still inside read(). A grandchild
-    that outlives the kill (setsid) holds the pipe, so _kill_tree must return on its own bound, not when that grandchild ends (4 s here)."""
+    that outlives the kill holds the pipe, so _kill_tree must return on its own bound, not when that grandchild ends (30 s here).
+    Spawned with plangit._own_group(), the same flags plangit.git uses."""
     import threading
     monkeypatch.setattr(plangit, "KILL_DRAIN", 1)
-    p = subprocess.Popen(["sh", "-c", "setsid sleep 4 & sleep 30"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **plangit._own_group())
+    bound = 5 if os.name == "nt" else 3  # s: Windows adds process start-up for taskkill [UNVERIFIED timing]
+    pidfile = tmp_path / "grandchild.pid"
+    p = subprocess.Popen([sys.executable, "-c", _PIPE_HOLDER, str(pidfile)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         **plangit._own_group())
     threading.Thread(target=p.stdout.read, daemon=True).start()  # the reader communicate() would have started
-    time.sleep(0.3)
-    t0 = time.time()
-    plangit._kill_tree(p)
-    assert time.time() - t0 < 3
+    grandchild = None
+    try:
+        deadline = time.time() + 15
+        while time.time() < deadline and not (pidfile.exists() and pidfile.read_text(encoding="utf-8").strip()):
+            time.sleep(0.05)
+        grandchild = int(pidfile.read_text(encoding="utf-8"))  # fails loudly if the child never spawned it
+        t0 = time.time()
+        plangit._kill_tree(p)
+        elapsed = time.time() - t0
+        assert elapsed < bound, f"_kill_tree took {elapsed:.1f}s: it waited for the grandchild that holds the pipe"
+        if os.name != "nt":  # on POSIX the grandchild must still hold the pipe, or the test proves nothing
+            os.kill(grandchild, 0)
+    finally:
+        if grandchild is not None:
+            try:
+                os.kill(grandchild, 9)
+            except OSError:
+                pass
+        if p.poll() is None:
+            p.kill()
 
 
 def test_merge_timeout_is_a_failed_merge_and_is_aborted(home, monkeypatch, tmp_path):
