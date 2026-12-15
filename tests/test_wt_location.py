@@ -924,6 +924,54 @@ def test_timed_out_merge_restores_a_tracked_merge_file_name(home, tmp_path, monk
     assert sh(wt, "git", "status", "--porcelain") == ""
 
 
+def test_debris_removal_keeps_everything_when_the_index_is_corrupt(home, tmp_path):
+    """ls-files fails on a corrupt index: nothing can be shown to be untracked, so the committed file and the debris are both kept."""
+    wt, _ = _plan_repo(tmp_path, sleep_secs=0)
+    _commit_file(wt, ".merge_file_keep", "tracked\n", "keep")
+    (wt / ".merge_file_junk").write_text("temp", encoding="utf-8")
+    index = wt / sh(wt, "git", "rev-parse", "--git-path", "index")
+    index.write_bytes(b"DIRC corrupt")
+    plan._merge_debris(wt)
+    assert (wt / ".merge_file_keep").read_text(encoding="utf-8") == "tracked\n"
+    assert (wt / ".merge_file_junk").exists(), "a failed ls-files keeps every file"
+
+
+def test_debris_removal_keeps_everything_when_the_index_is_missing(home, tmp_path):
+    """No index: a file that is in HEAD would look untracked, so nothing is unlinked."""
+    wt, _ = _plan_repo(tmp_path, sleep_secs=0)
+    _commit_file(wt, ".merge_file_keep", "tracked\n", "keep")
+    (wt / ".merge_file_junk").write_text("temp", encoding="utf-8")
+    (wt / sh(wt, "git", "rev-parse", "--git-path", "index")).unlink()
+    plan._merge_debris(wt)
+    assert (wt / ".merge_file_keep").read_text(encoding="utf-8") == "tracked\n"
+    assert (wt / ".merge_file_junk").exists()
+
+
+def test_reset_after_a_timeout_logs_the_uncommitted_edits_it_discards(home, tmp_path):
+    """reset --hard drops tracked edits from any writer. The status is logged in the merge_reset event before the reset runs."""
+    wt, _ = _plan_repo(tmp_path, sleep_secs=0)
+    (wt / "f.txt").write_text("edited by a pass\n", encoding="utf-8")
+    plan._merge_reset(wt)
+    line = [ln for ln in (engine.LOG.read_text() if engine.LOG.exists() else "").splitlines() if '"merge_reset"' in ln]
+    assert line and "f.txt" in line[0], "the discarded edit must be visible in the log"
+    assert (wt / "f.txt").read_text() == "plan side\n", "the reset still runs"
+
+
+def test_failed_reset_after_a_timed_out_merge_is_logged_not_raised(home, tmp_path, monkeypatch):
+    """A reset that fails is logged as merge_reset_failed; no exception leaves _merge_step."""
+    def fake(wt, *a, **k):
+        if "reset" in a and "--hard" in a:
+            raise plan.PlanError("git reset: index.lock exists")
+        if "--abort" in a or "merge" not in a:  # abort and the debris/status probes succeed with no output
+            return subprocess.CompletedProcess([], 0, "", "")
+        raise plangit.GitTimeout("git merge: timed out after 600s")
+
+    monkeypatch.setattr(plan, "git", fake)
+    m = plan._merge_step(tmp_path, "s1", "t", "br")
+    assert m.returncode == 1
+    assert "merge_reset_failed" in (engine.LOG.read_text() if engine.LOG.exists() else "")
+
+
 def test_normal_merge_failure_keeps_a_pre_existing_index_lock(home, tmp_path):
     """A merge that fails without a timeout may have another writer holding index.lock: the lock is not touched."""
     wt, _ = _plan_repo(tmp_path, sleep_secs=0)  # a driver that returns at once: the conflict is a normal nonzero exit, no timeout
@@ -948,7 +996,7 @@ def test_discard_survives_a_timed_out_worktree_remove_and_still_logs_leftovers(h
 
     def fake(cwd, *a, **k):
         if a[:2] == ("worktree", "remove"):
-            routed.append(k.get("timeout"))  # the old code did not go through plan.git here at all: nothing recorded
+            routed.append(k.get("timeout"))
         if a[:2] == ("worktree", "remove") and str(root / "s1") in a:
             raise plangit.GitTimeout("git worktree: timed out after 600s")
         return real(cwd, *a, **k)

@@ -1149,10 +1149,13 @@ def _merge_debris(wt):
         return
     if not names:
         return
-    try:  # a tracked file of that name is part of the repo, not debris: never unlink it
-        tracked = set(git(wt, "ls-files", "-z", "--", *(f":(literal){n}" for n in names), check=False).stdout.split("\0"))
+    try:  # a tracked file of that name is part of the repo, not debris: never unlink it. No index, or ls-files fails: cannot tell, keep all
+        index = git(wt, "rev-parse", "--git-path", "index").stdout.strip()
+        if not index or not os.path.isfile(os.path.join(wt, index)):
+            return
+        tracked = set(git(wt, "ls-files", "-z", "--", *(f":(literal){n}" for n in names)).stdout.split("\0"))
     except PlanError:
-        tracked = set(names)  # cannot tell: keep them all
+        return
     for n in names:
         if n not in tracked:
             try:
@@ -1164,11 +1167,16 @@ def _merge_debris(wt):
 def _merge_reset(wt):
     """After a timeout, reset the plan worktree to HEAD. A killed pre-merge-commit hook leaves files staged with no MERGE_HEAD, so
     merge --abort does nothing and the next merge fails on "local changes would be overwritten". reset --hard clears the index, the
-    tracked files and the merge state; the step's staged-added files leave the worktree too. Only merges write this worktree, under mlock.
-    A failure is logged."""
+    tracked files and the merge state; the step's staged-added files leave the worktree too. Merges, the integrate() acceptance and the
+    agy/opencode passes can all write this worktree, so reset --hard may discard uncommitted tracked edits: the status is logged first
+    (merge_reset, field discarded). A failure is logged."""
+    try:  # bounded and never raises: the log is best effort, the reset still runs
+        dirty = git(wt, "status", "--porcelain", check=False).stdout[:2000]
+    except PlanError:
+        dirty = "(status unavailable)"
     try:
         git(wt, "reset", "--hard", "-q", "HEAD", timeout=LONG_GIT_TIMEOUT)
-        engine.log(json.dumps({"ts": engine.now(), "event": "merge_reset", "wt": str(wt)[:200]}))
+        engine.log(json.dumps({"ts": engine.now(), "event": "merge_reset", "wt": str(wt)[:200], "discarded": dirty}))
     except PlanError as e:
         engine.log(json.dumps({"ts": engine.now(), "event": "merge_reset_failed", "wt": str(wt)[:200], "error": str(e)[:200]}))
 
