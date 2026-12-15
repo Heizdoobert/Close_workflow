@@ -514,13 +514,72 @@ def test_every_default_root_a_symlink_is_a_plan_error(home, repo, xdg, tmp_path,
         plan.wt_root(home / "plans" / "pK", {}, repo)
 
 
-def test_orphan_linked_worktree_with_pruned_metadata_is_still_removed(home, repo, xdg):
-    """Guard for fix 1: a real linked worktree git no longer lists (its .git/worktrees entry is gone) is still removed,
-    because its .git file points at a direct child of the repo's worktrees dir."""
+def test_orphan_linked_worktree_with_pruned_metadata_is_left_alone(home, repo, xdg):
+    """Fix 1: a linked worktree git no longer lists (its .git/worktrees entry is gone, so no back-pointer) is left, not rmtree'd.
+    Its .git file alone cannot prove it is ours, and a leftover is safer than deleting on a forged or stale pointer."""
     root = xdg / plan._engine_tag() / "pO"
     d = make_plan(home, repo, "pO", "done", root=root)
     shutil.rmtree(repo / ".git" / "worktrees" / "s1")
 
     plan.discard_worktrees(d)
 
-    assert not (root / "s1").exists()
+    assert (root / "s1" / ".git").exists()
+
+
+def test_sibling_worktree_gitdir_is_left_alone(home, repo, xdg, monkeypatch):
+    """E8, fix 1: a dir at <root>/s1 whose .git names a live sibling's metadata (worktrees/s2) has no matching back-pointer
+    from that metadata to this dir, so it is not rmtree'd; it is left and logged."""
+    root = xdg / plan._engine_tag() / "pS"
+    d = make_plan(home, repo, "pS", "done", root=root)
+    common = plan._git_common_dir(str(repo))
+    sh(repo, "git", "worktree", "remove", "--force", str(root / "s1"))
+    _forged(root / "s1", f"gitdir: {common}/worktrees/s2\n")
+    logged = []
+    monkeypatch.setattr(engine, "log", lambda line: logged.append(line))
+
+    plan.discard_worktrees(d)
+
+    assert (root / "s1" / "precious.txt").exists()
+    assert any("wt_leftover" in line for line in logged)
+
+
+def test_plan_repo_nested_in_another_repo_is_not_the_owner_of_its_worktrees(home, repo, xdg):
+    """E9, fix 2: plan.json names a plain dir inside another git repo. rev-parse answers for the outer repo, so the outer
+    .git was taken as the plan's common dir and an outer worktree at <root>/s1 (metadata pruned) was rmtree'd."""
+    inner = repo / "plainsub"
+    inner.mkdir()
+    root = xdg / plan._engine_tag() / "pN"
+    d = make_plan(home, repo, "pN", "done", root=root)
+    pj = json.loads((d / "plan.json").read_text(encoding="utf-8"))
+    pj["repo"] = str(inner)
+    (d / "plan.json").write_text(json.dumps(pj), encoding="utf-8")
+    assert plan._git_common_dir(str(inner)) is None
+    shutil.rmtree(repo / ".git" / "worktrees" / "s1")
+
+    plan.discard_worktrees(d)
+
+    assert (root / "s1" / ".git").exists()
+
+
+def test_plan_repo_that_is_a_linked_worktree_still_resolves_its_common_dir(repo, tmp_path):
+    """E4 guard, fix 2: a plan repo that is itself a linked worktree is its own toplevel, so its common dir is still the main .git."""
+    linked = tmp_path / "linked"
+    sh(repo, "git", "worktree", "add", "-q", "-b", "side", str(linked), "HEAD")
+
+    assert plan._git_common_dir(str(linked)) == os.path.realpath(repo / ".git")
+
+
+def test_report_does_not_raise_when_every_worktree_root_is_a_symlink(home, repo, xdg, tmp_path, monkeypatch):
+    """Fix 3: report() asks wt_root for its last line. With every candidate a symlink and nothing pinned, that raised PlanError
+    and lost the whole report; it now writes a placeholder instead."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
+    target = tmp_path / "tgt"
+    target.mkdir()
+    for base in (xdg, tmp_path / "tmp" / "flow-wt"):
+        (base / plan._engine_tag()).mkdir(parents=True)
+        (base / plan._engine_tag() / "pR").symlink_to(target)
+    make_plan(home, repo, "pR", "done")
+
+    text = plan.report("pR").read_text(encoding="utf-8")
+
+    assert "không có thư mục worktree hợp lệ" in text

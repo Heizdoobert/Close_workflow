@@ -208,17 +208,22 @@ def _worktrees_listed(repo_dir):
 
 
 def _git_common_dir(repo_dir):
-    """The repo's shared .git dir (the main checkout's .git, also for a linked worktree), resolved; None when git cannot say."""
+    """The repo's shared .git dir (the main checkout's .git, also for a linked worktree), resolved; None when git cannot say, or when
+    repo_dir is not a repo root itself (a plain dir inside another repo: git would answer with the outer repo's .git)."""
     try:
+        top = subprocess.run(["git", "-C", repo_dir, "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=60)
         out = subprocess.run(["git", "-C", repo_dir, "rev-parse", "--git-common-dir"], capture_output=True, text=True, timeout=60).stdout.strip()
-        return os.path.realpath(os.path.join(repo_dir, out)) if out else None
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
+    if top.returncode != 0 or not out or os.path.realpath(top.stdout.strip()) != os.path.realpath(repo_dir):
+        return None
+    return os.path.realpath(os.path.join(repo_dir, out))
 
 
 def _own_linked_worktree(child, common):
-    """True when the child's .git file is `gitdir: <common>/worktrees/<name>`, the metadata git writes for a linked worktree of this repo.
-    A forged file (gitdir: /nowhere, another repo) is not, so its dir is left alone."""
+    """True when the child's .git file is `gitdir: <common>/worktrees/<name>` AND git's back-pointer <common>/worktrees/<name>/gitdir names
+    this child's .git. Git writes both for a linked worktree of this repo. A forged file (gitdir: /nowhere, another repo), a sibling's
+    metadata, or pruned metadata (no back-pointer) is not, so its dir is left alone."""
     if common is None:
         return False
     try:
@@ -228,7 +233,11 @@ def _own_linked_worktree(child, common):
         target = line[len("gitdir:"):].strip()
         if not os.path.isabs(target):
             target = os.path.join(child, target)
-        return os.path.dirname(os.path.realpath(target)) == os.path.realpath(os.path.join(common, "worktrees"))
+        target = os.path.realpath(target)
+        if os.path.dirname(target) != os.path.realpath(os.path.join(common, "worktrees")):
+            return False
+        back = Path(target, "gitdir").read_text(encoding="utf-8")[:4096].strip()
+        return os.path.realpath(os.path.join(target, back)) == os.path.realpath(os.path.join(child, ".git"))
     except (OSError, ValueError):
         return False
 
@@ -1961,7 +1970,11 @@ def report(pid):
         L += ["", "## Token theo vai trò", "", "| Vai trò | Backend | Lượt | Input | Cache đọc | Output | Suy nghĩ |", "|---|---|---|---|---|---|---|"]
         L += [f"| {r} | {b} | {a[0]} | {a[1]} | {a[2]} | {a[3]} | {a[4]} |" for (r, b), a in agg.items()]
     L += _token_md(st)
-    L += ["", "## Cách review", f"- `git diff {plan['base'][:10]}..flow/{pid}` xem toàn bộ thay đổi", f"- `git merge flow/{pid}` khi đồng ý; `git worktree remove {wt_root(d, st, plan.get('repo')) / '_plan'}` để dọn"]
+    try:
+        cleanup = f"`git worktree remove {wt_root(d, st, plan.get('repo')) / '_plan'}` để dọn"
+    except PlanError:  # every candidate is a symlink and nothing is pinned: no path to show; the rest of the report still writes
+        cleanup = "không có thư mục worktree hợp lệ để dọn (mọi ứng viên là symlink, không có đường dẫn đã ghim)"
+    L += ["", "## Cách review", f"- `git diff {plan['base'][:10]}..flow/{pid}` xem toàn bộ thay đổi", f"- `git merge flow/{pid}` khi đồng ý; {cleanup}"]
     (d / "report.md").write_text(redact("\n".join(L) + "\n"), encoding="utf-8")
     _atomic(d / "report.json", json.dumps(redact_obj({"plan": plan, "state": st}), indent=2, ensure_ascii=False))
     return d / "report.md"
