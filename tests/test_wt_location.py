@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -198,7 +199,9 @@ def test_user_repo_inside_an_allowed_root_survives_discard(home, repo, xdg, tmp_
     plan.discard_worktrees(d)
 
     assert (user / "IMPORTANT.txt").read_text() == "user work"
-    assert not (root / "s1").exists() and not (root / "_plan").exists()
+    # the step worktrees belong to the original repo, not to the repo now named in plan.json: their .git files name another
+    # repo's worktrees dir, so they are left and logged rather than rmtree'd
+    assert (root / "s1").exists() and (root / "_plan").exists()
     assert root.is_dir()  # not empty: the root stays, so the parent is kept too
 
 
@@ -444,3 +447,80 @@ def test_user_repo_at_a_step_name_is_left_alone(home, repo, xdg):
     plan.discard_worktrees(d)
 
     assert (user / "IMPORTANT.txt").read_text() == "user work" and (user / ".git").is_dir()
+
+
+def _forged(child, git_text):
+    """A dir a user (or an attacker) put where a step worktree would be: a .git file that git never wrote, plus a file to keep."""
+    child.mkdir(parents=True)
+    (child / ".git").write_text(git_text)
+    (child / "precious.txt").write_text("keep")
+
+
+def test_forged_git_file_under_root_is_left_and_logged(home, repo, xdg, monkeypatch):
+    """A1: an unlisted dir at <root>/s1 whose .git file points at nowhere is not rmtree'd; it is logged as a leftover."""
+    root = xdg / plan._engine_tag() / "pF"
+    d = make_plan(home, repo, "pF", "done", root=root)
+    sh(repo, "git", "worktree", "remove", "--force", str(root / "s1"))
+    _forged(root / "s1", "gitdir: /nowhere\n")
+    logged = []
+    monkeypatch.setattr(engine, "log", lambda line: logged.append(line))
+
+    plan.discard_worktrees(d)
+
+    assert (root / "s1" / "precious.txt").exists()
+    assert any("wt_leftover" in line for line in logged)
+
+
+def test_forged_git_file_under_a_symlinked_tag_dir_deletes_nothing(home, repo, xdg, tmp_path):
+    """A2b, fix 3: the tag dir is a symlink to a user dir (the check is leaf-only, so the parent link is followed),
+    and a step-named dir in it has a forged .git file. The forged .git must not let discard rmtree it."""
+    user = tmp_path / "userdir"
+    xdg.mkdir(parents=True)
+    user.mkdir()
+    (xdg / plan._engine_tag()).symlink_to(user)
+    d = make_plan(home, repo, "pT", "done")  # no pin, no real worktrees: only the forged dir is there
+    _forged(user / "pT" / "s1", "gitdir: /x\n")
+
+    plan.discard_worktrees(d)
+
+    assert (user / "pT" / "s1" / "precious.txt").exists()
+
+
+def test_symlinked_default_root_is_skipped_and_the_next_candidate_wins(home, repo, xdg, tmp_path, monkeypatch):
+    """A4, fix 2: a symlink at the default root is not chosen; wt_root falls to the temp dir candidate."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
+    target = tmp_path / "tgt"
+    target.mkdir()
+    link = xdg / plan._engine_tag() / "pK"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(target)
+
+    root = plan.wt_root(home / "plans" / "pK", {}, repo)
+
+    assert root == tmp_path / "tmp" / "flow-wt" / plan._engine_tag() / "pK"
+    assert not root.is_symlink()
+
+
+def test_every_default_root_a_symlink_is_a_plan_error(home, repo, xdg, tmp_path, monkeypatch):
+    """fix 2 decision: when every candidate is a symlink, wt_root raises a PlanError instead of returning one."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
+    target = tmp_path / "tgt"
+    target.mkdir()
+    for base in (xdg, tmp_path / "tmp" / "flow-wt"):
+        (base / plan._engine_tag()).mkdir(parents=True)
+        (base / plan._engine_tag() / "pK").symlink_to(target)
+
+    with pytest.raises(plan.PlanError):
+        plan.wt_root(home / "plans" / "pK", {}, repo)
+
+
+def test_orphan_linked_worktree_with_pruned_metadata_is_still_removed(home, repo, xdg):
+    """Guard for fix 1: a real linked worktree git no longer lists (its .git/worktrees entry is gone) is still removed,
+    because its .git file points at a direct child of the repo's worktrees dir."""
+    root = xdg / plan._engine_tag() / "pO"
+    d = make_plan(home, repo, "pO", "done", root=root)
+    shutil.rmtree(repo / ".git" / "worktrees" / "s1")
+
+    plan.discard_worktrees(d)
+
+    assert not (root / "s1").exists()

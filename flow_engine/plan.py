@@ -135,10 +135,16 @@ def _legacy_roots(d):
     return [d / "wt", wt_base() / d.name, Path(tempfile.gettempdir()) / "flow-wt" / d.name]
 
 
+def _usable_root(p):
+    """A candidate root is used only when it is not itself a symlink: resolving it would make the link's target (possibly a user dir) an
+    allowed root. The check is leaf-only on purpose: a symlinked HOME or XDG_CACHE_HOME (a parent) keeps working, and discard_worktrees
+    deletes a child only when its .git file names this repo's worktree metadata, so a symlinked parent cannot lead it to a non-worktree."""
+    return not os.path.islink(p)
+
+
 def _allowed_roots(d):
-    """The only places a plan's worktrees may be, resolved. A candidate that is itself a symlink is left out: resolving it would make
-    the link's target (possibly a user dir) an allowed root."""
-    return {os.path.realpath(p) for p in _default_roots(d.name) + _legacy_roots(d) if not os.path.islink(p)}
+    """The only places a plan's worktrees may be, resolved. A candidate that is itself a symlink is left out (see _usable_root)."""
+    return {os.path.realpath(p) for p in _default_roots(d.name) + _legacy_roots(d) if _usable_root(p)}
 
 
 def _plan_repo(d):
@@ -179,9 +185,9 @@ def wt_root(d, state=None, repo=None):
         return d / "wt"
     bad = [engine.ROOT] + ([Path(repo)] if repo else [])
     for root in _default_roots(d.name):
-        if not any(_inside(root, b) for b in bad):
+        if _usable_root(root) and not any(_inside(root, b) for b in bad):
             return root
-    raise PlanError("worktree root would sit inside the engine or the target repo")
+    raise PlanError("no usable worktree root: every default candidate is a symlink or would sit inside the engine or the target repo")
 
 
 def wt_dirs(d, state=None):
@@ -201,11 +207,37 @@ def _worktrees_listed(repo_dir):
     return paths[1:]
 
 
+def _git_common_dir(repo_dir):
+    """The repo's shared .git dir (the main checkout's .git, also for a linked worktree), resolved; None when git cannot say."""
+    try:
+        out = subprocess.run(["git", "-C", repo_dir, "rev-parse", "--git-common-dir"], capture_output=True, text=True, timeout=60).stdout.strip()
+        return os.path.realpath(os.path.join(repo_dir, out)) if out else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _own_linked_worktree(child, common):
+    """True when the child's .git file is `gitdir: <common>/worktrees/<name>`, the metadata git writes for a linked worktree of this repo.
+    A forged file (gitdir: /nowhere, another repo) is not, so its dir is left alone."""
+    if common is None:
+        return False
+    try:
+        line = (child / ".git").read_text(encoding="utf-8")[:4096].strip().partition("\n")[0].strip()
+        if not line.startswith("gitdir:"):
+            return False
+        target = line[len("gitdir:"):].strip()
+        if not os.path.isabs(target):
+            target = os.path.join(child, target)
+        return os.path.dirname(os.path.realpath(target)) == os.path.realpath(os.path.join(common, "worktrees"))
+    except (OSError, ValueError):
+        return False
+
+
 def discard_worktrees(d):
     """Remove one plan's step worktrees (selftest's own plan, cleanup). A whole root is never rmtree'd: for each allowed root that exists,
     `git worktree remove --force` every worktree of the plan's repo directly inside it (<root>/<sid> or <root>/_plan). A child git could
-    not remove is rmtree'd alone only when it is a linked worktree (its .git is a file, not a symlink); a real repo or a plain dir with
-    a step's name is left and logged. Other files in a root are left and logged. An emptied root, then its parent (the engine tag dir),
+    not remove is rmtree'd alone only when it is a linked worktree of this repo (its .git is a file that names <common>/worktrees/<name>,
+    see _own_linked_worktree); a real repo, a forged .git file, or a plain dir with a step's name is left and logged. Other files in a root are left and logged. An emptied root, then its parent (the engine tag dir),
     is removed."""
     try:
         pj = json.loads((d / "plan.json").read_text(encoding="utf-8"))
@@ -215,6 +247,7 @@ def discard_worktrees(d):
     names = {"_plan"} | {s.get("id") for s in (steps if isinstance(steps, list) else []) if isinstance(s, dict)}
     repo_dir = _plan_repo(d)
     listed = set(_worktrees_listed(repo_dir)) if repo_dir else set()
+    common = _git_common_dir(repo_dir) if repo_dir else None
     for root in wt_dirs(d, _pinned(d)):
         if not root.is_dir() or root.is_symlink():
             continue
@@ -233,7 +266,7 @@ def discard_worktrees(d):
                 leftovers.append(child.name)  # a real dir this plan does not own: not deleted
                 continue
             gitfile = (child / ".git").is_file() and not (child / ".git").is_symlink()
-            if gitfile:  # git could not remove it: a linked worktree, this child alone, never the root
+            if gitfile and _own_linked_worktree(child, common):  # git could not remove it: this child alone, never the root
                 shutil.rmtree(child, ignore_errors=True)
             elif child.exists():  # a repo (.git dir) or a plain dir named after a step: not ours
                 leftovers.append(child.name)
