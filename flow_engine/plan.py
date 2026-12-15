@@ -58,6 +58,7 @@ from flow_engine.plangit import (  # noqa: F401  (re-export: WIN_RESERVED/WIN_BA
     LONG_GIT_TIMEOUT,
     WIN_BAD_CHARS,
     WIN_RESERVED,
+    GitTimeout,
     _atomic,
     _git_repo_lock,
     _RepoGitLock,
@@ -283,9 +284,9 @@ def discard_worktrees(d):
             real = os.path.realpath(child)
             if real in listed:
                 try:
-                    subprocess.run(["git", "-C", repo_dir, "worktree", "remove", "--force", str(child)], capture_output=True, timeout=120)
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    pass  # git failed or hung: the real-dir fallback below removes this child alone
+                    git(repo_dir, "worktree", "remove", "--force", str(child), check=False, timeout=LONG_GIT_TIMEOUT)
+                except PlanError:
+                    pass  # git failed or hung (group killed): the real-dir fallback below removes this child alone
             elif child.name not in names:
                 leftovers.append(child.name)  # a real dir this plan does not own: not deleted
                 continue
@@ -1132,22 +1133,48 @@ def _gate_line(g):
     return " ".join(f"{n}:{'skipped' if x.get('skipped') else ('ok' if x['ok'] else 'FAIL')}" for n, x in g["gates"].items())
 
 
-def _merge_abort(wt):
-    """Best effort: a merge that timed out may have left MERGE_HEAD behind. Its own timeout must not escape either."""
+def _merge_debris(wt):
+    """What a killed merge leaves: index.lock in this worktree's git dir and top-level .merge_file_* temp files. Both make the abort fail."""
     try:
-        git(wt, "merge", "--abort", check=False)
-    except PlanError:
+        p = git(wt, "rev-parse", "--git-path", "index.lock", check=False).stdout.strip()
+        lock = os.path.join(wt, p) if p else ""
+        if lock and os.path.isfile(lock) and not os.path.islink(lock):
+            os.unlink(lock)
+    except (PlanError, OSError):
         pass
+    try:
+        with os.scandir(wt) as it:
+            for e in it:
+                if e.name.startswith(".merge_file_") and e.is_file(follow_symlinks=False):
+                    os.unlink(e.path)
+    except OSError:
+        pass
+
+
+def _merge_abort(wt, timed_out=False):
+    """Abort a failed merge. Only after a timeout is the debris removed first: the killed writer is gone and we hold mlock.
+    A normal failure may have another writer holding index.lock, so its lock is never touched. An abort failure is logged."""
+    if timed_out:
+        _merge_debris(wt)
+    try:
+        r = git(wt, "merge", "--abort", check=False, timeout=LONG_GIT_TIMEOUT)
+        err = (r.stderr or r.stdout).strip()[:200] if r.returncode else ""
+    except PlanError as e:
+        err = str(e)[:200]
+    if err and "no merge to abort" not in err:
+        engine.log(json.dumps({"ts": engine.now(), "event": "merge_abort_failed", "wt": str(wt)[:200], "error": err}))
 
 
 def _merge_step(wt, sid, title, br):
     """Merge step branch br into the plan worktree. A timeout or git error counts as a failed merge (returncode 1), and it is aborted."""
+    timed_out = False
     try:
         m = git(wt, *IDENT, "merge", "--no-ff", "-q", "-m", f"merge step {sid}: {title}", br, check=False, timeout=LONG_GIT_TIMEOUT)
     except PlanError as e:
+        timed_out = isinstance(e, GitTimeout)
         m = subprocess.CompletedProcess([], 1, "", str(e))
     if m.returncode:
-        _merge_abort(wt)
+        _merge_abort(wt, timed_out)
     return m
 
 

@@ -801,18 +801,105 @@ def test_git_timeout_kills_the_hook_and_its_children(tmp_path):
                 pass
 
 
-def test_merge_timeout_is_a_failed_merge_and_is_aborted(monkeypatch, tmp_path):
-    """A merge that times out counts as a failed merge (returncode 1) and runs merge --abort, itself bounded."""
+def test_merge_timeout_is_a_failed_merge_and_is_aborted(home, monkeypatch, tmp_path):
+    """A merge that times out counts as a failed merge (returncode 1) and runs merge --abort under the long bound, not git()'s default."""
     calls = []
 
     def fake(wt, *a, **k):  # IDENT puts "-c" first, so look for the verb anywhere in argv
+        if "merge" not in a:  # the debris probe (rev-parse) is not under test here: it fails, which is fine
+            raise plan.PlanError("git rev-parse: not a repo")
         calls.append(("abort" if "--abort" in a else "merge", k.get("timeout")))
-        raise plan.PlanError(f"git {'merge --abort' if '--abort' in a else 'merge'}: timed out")  # the abort may hang too: must not escape
+        if "--abort" in a:
+            raise plan.PlanError("git merge --abort: timed out")  # the abort may hang too: must not escape
+        raise plangit.GitTimeout("git merge: timed out after 600s")
 
     monkeypatch.setattr(plan, "git", fake)
     m = plan._merge_step(tmp_path, "s1", "t", "flowstep/p/s1")
     assert m.returncode == 1 and "timed out" in m.stderr
-    assert calls == [("merge", plangit.LONG_GIT_TIMEOUT), ("abort", None)]  # the merge, then the abort at git()'s default bound
+    assert calls == [("merge", plangit.LONG_GIT_TIMEOUT), ("abort", plangit.LONG_GIT_TIMEOUT)]
+    assert "merge_abort_failed" in (engine.LOG.read_text() if engine.LOG.exists() else "")  # an abort failure is logged, not swallowed
+
+
+def _git_id(cwd, *a):
+    return sh(cwd, "git", "-c", "user.name=t", "-c", "user.email=t@t", *a)
+
+
+def _commit_file(wt, name, text, msg):
+    (wt / name).write_text(text)
+    _git_id(wt, "add", name)
+    _git_id(wt, "commit", "-q", "-m", msg)
+
+
+def _plan_repo(tmp_path, sleep_secs):
+    """Repo + one plan worktree on flow/probe. Branch br changes f.txt (the merge driver sleeps there: a real hang), okb changes h.txt only.
+    The plan side also changes f.txt, so merging br conflicts. Returns (plan worktree, base sha)."""
+    repo_dir = tmp_path / "probe"
+    repo_dir.mkdir()
+    sh(repo_dir, "git", "init", "-q", "-b", "main")
+    sh(repo_dir, "git", "config", "merge.sleeper.driver", f"sleep {sleep_secs}")
+    (repo_dir / ".gitattributes").write_text("f.txt merge=sleeper\n")
+    _git_id(repo_dir, "add", ".gitattributes")
+    _commit_file(repo_dir, "f.txt", "base\n", "base")
+    base = sh(repo_dir, "git", "rev-parse", "HEAD")
+    sh(repo_dir, "git", "worktree", "add", "-q", "-b", "flow/probe", str(tmp_path / "plan_wt"), base)
+    wt = tmp_path / "plan_wt"
+    _git_id(wt, "checkout", "-q", "-b", "br", base)
+    _commit_file(wt, "f.txt", "branch side\n", "branch side")
+    _git_id(wt, "checkout", "-q", "-b", "okb", base)
+    _commit_file(wt, "h.txt", "h\n", "h")
+    _git_id(wt, "checkout", "-q", "flow/probe")
+    _commit_file(wt, "f.txt", "plan side\n", "plan side")
+    return wt, base
+
+
+def test_timed_out_merge_leaves_nothing_behind_and_the_next_merge_works(home, tmp_path, monkeypatch):
+    """Real probe, no monkeypatched git: a merge driver that sleeps is killed at the 2 s bound. The abort must leave no index.lock,
+    no .merge_file_* temp, no MERGE_HEAD and a clean tree, so a later merge into the same plan worktree still succeeds."""
+    wt, _ = _plan_repo(tmp_path, sleep_secs=47)
+    monkeypatch.setattr(plan, "LONG_GIT_TIMEOUT", 2)
+    m = plan._merge_step(wt, "s1", "t", "br")
+    assert m.returncode == 1 and "timed out" in m.stderr
+    assert subprocess.run(["git", "-C", str(wt), "rev-parse", "-q", "--verify", "MERGE_HEAD"], capture_output=True).returncode != 0
+    lock = wt / sh(wt, "git", "rev-parse", "--git-path", "index.lock")
+    assert not lock.exists(), "index.lock must not survive the killed merge"
+    assert not list(wt.glob(".merge_file_*"))
+    assert sh(wt, "git", "status", "--porcelain") == ""
+    m2 = plan._merge_step(wt, "s2", "t", "okb")
+    assert m2.returncode == 0, m2.stderr
+    assert sh(wt, "git", "status", "--porcelain") == ""
+
+
+def test_normal_merge_failure_keeps_a_pre_existing_index_lock(home, tmp_path):
+    """A merge that fails without a timeout may have another writer holding index.lock: the lock is not touched."""
+    wt, _ = _plan_repo(tmp_path, sleep_secs=0)  # a driver that returns at once: the conflict is a normal nonzero exit, no timeout
+    lock = wt / sh(wt, "git", "rev-parse", "--git-path", "index.lock")
+    lock.write_text("someone else")
+    m = plan._merge_step(wt, "s1", "t", "br")
+    assert m.returncode != 0 and "timed out" not in m.stderr
+    assert lock.read_text() == "someone else", "a normal failure must never delete another writer's lock"
+
+
+def test_discard_survives_a_timed_out_worktree_remove_and_still_logs_leftovers(home, xdg, repo, monkeypatch):
+    """Item 3: git worktree remove now goes through the group-kill wrapper. A timeout there is a failed remove (the real-dir fallback
+    runs) and a stray dir is still logged as wt_leftover."""
+    root = xdg / plan._engine_tag() / "pT"
+    d = make_plan(home, repo, "pT", "done", root=root)
+    sh(repo, "git", "worktree", "remove", "--force", str(root / "s2"))
+    (root / "s2").mkdir()
+    (root / "s2" / "precious.txt").write_text("user")
+    real = plan.git
+
+    def fake(cwd, *a, **k):
+        if a[:2] == ("worktree", "remove") and str(root / "s1") in a:
+            raise plangit.GitTimeout("git worktree: timed out after 600s")
+        return real(cwd, *a, **k)
+
+    monkeypatch.setattr(plan, "git", fake)
+    plan.discard_worktrees(d)
+    assert (root / "s2" / "precious.txt").read_text() == "user"
+    assert not (root / "s1").exists(), "the timed-out remove falls back to removing this linked worktree alone"
+    log = engine.LOG.read_text() if engine.LOG.exists() else ""
+    assert "wt_leftover" in log and '"s2"' in log
 
 
 def test_accept_at_removes_the_tmp_checkout_even_when_the_remove_times_out(monkeypatch, tmp_path):

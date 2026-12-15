@@ -34,6 +34,10 @@ GIT_TIMEOUT = 60  # s: a hung git must not hang a plan (same bound as planbase.t
 LONG_GIT_TIMEOUT = 600  # s: worktree add / merge / commit (runs hooks) / add on a big checkout; still bounded
 
 
+class GitTimeout(PlanError):
+    """git ran past its timeout and its process group was killed (a PlanError, so every caller that catches PlanError still does)."""
+
+
 def _own_group() -> dict:
     """Popen kwargs that give git its own process group, so a timeout can kill the hooks it started too."""
     if os.name == "nt":
@@ -69,7 +73,7 @@ def git(cwd: "str | os.PathLike[str]", *a: str, check: bool = True, timeout: flo
         out, err = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:  # PlanError for both check modes: a timeout is never a plain returncode
         _kill_tree(p)
-        raise PlanError(f"git {' '.join(a[:3])}: timed out after {timeout:g}s")
+        raise GitTimeout(f"git {' '.join(a[:3])}: timed out after {timeout:g}s")
     except BaseException:  # Ctrl-C in the runner: the group is ours, so it must not outlive the runner's error
         _kill_tree(p)
         raise
