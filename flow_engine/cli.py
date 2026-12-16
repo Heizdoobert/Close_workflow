@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 
-from flow_engine import __version__, agents, bench, bridge, doctor_api, engine, gate, interview, orchestrator, plan, sandbox, selftest
+from flow_engine import __version__, agents, bench, bridge, doctor_api, engine, gate, human, interview, orchestrator, plan, sandbox, selftest
 from flow_engine.resp import RedisError
 
 USAGE = ('usage: flow-task "<task message>"      store a task (with FLOW_EXEC=1 also run it)\n'
@@ -82,7 +82,7 @@ def doctor():
     print(f"models task={env('FLOW_MODEL', 'haiku')} default={env('FLOW_DEFAULT_BACKEND', 'claude:haiku')} bench={env('FLOW_BENCH_BACKENDS', 'claude:haiku')}"
           f" backends={env('FLOW_BACKENDS') or '-'} parent={env('FLOW_PARENT_MODEL') or '-'} (config.toml: {'yes' if (engine.ROOT / 'config.toml').is_file() else 'no'})")
     print(f"models code={env('FLOW_CODE_MODEL') or agents.code_model()} general={env('FLOW_GENERAL_MODEL') or agents.general_model()} agy={env('FLOW_AGY_MODEL') or agents.agy_default_model()}"
-          f" policy={'off' if (env('FLOW_POLICY') or '').strip().lower() in ('off', '0', 'false') else 'on'} ask_user={env('FLOW_ASK_USER') or 'on (confirm required)'}")
+          f" policy={'off' if (env('FLOW_POLICY') or '').strip().lower() in ('off', '0', 'false') else 'on'} ask_user=ignored (a human must always confirm)")
     return 0 if all(ok for _, ok, _, req in checks if req) else 1
 
 
@@ -134,7 +134,9 @@ def main(argv=None):
             print(plan.show(pid))
             return 0
         if cmd == "selftest" and all(r.startswith("--") or rest[i - 1] == "--model" for i, r in enumerate(rest)):
-            return selftest.run(_opt(rest, "--model"), "--keep" in rest)
+            agents.require_confirm("selftest", rest)
+            with human.grant():
+                return selftest.run(_opt(rest, "--model"), "--keep" in rest)
         if cmd == "interview" and rest:
             if not interview.tty():
                 raise plan.PlanError("interview needs a terminal; an agent uses `flow-task interview-step` and asks the user itself")
@@ -151,13 +153,16 @@ def main(argv=None):
             return 0
         if cmd == "approve" and rest:
             agents.require_confirm("approve", rest)
-            out = plan.approve(rest[0], "--wait" in rest, allow_dirty="--allow-dirty" in rest)
+            with human.grant():
+                out = plan.approve(rest[0], "--wait" in rest, allow_dirty="--allow-dirty" in rest)
             for o in plan.load(rest[0])[2].get("overlap", []):
                 print(f"warning: plan {rest[0]} shares files with plan {o['plan']}: {', '.join(o['files'])} (merging both may conflict)", file=sys.stderr)
             print(out if out != "started" else f"approved: running in the background. Check: flow-task status {rest[0]}")
             return 0 if out in ("started", "done") else 1
         if cmd == "retry" and rest:
-            plan.retry(rest[0])
+            agents.require_confirm("retry", rest)
+            with human.grant():
+                plan.retry(rest[0])
             print(f"retrying the failed steps in the background. Check: flow-task status {rest[0]}")
             return 0
         if cmd == "reject" and rest:
@@ -198,7 +203,9 @@ def main(argv=None):
         if cmd == "enqueue" and rest:
             agents.require_model(_opt(rest, "--model"))
             agents.require_confirm("enqueue", rest)
-            print(engine.enqueue(_goal(rest), _opt(rest, "--model"), _caller_dir()))
+            with human.grant():
+                tid = engine.enqueue(_goal(rest), _opt(rest, "--model"), _caller_dir())
+            print(tid)
             return 0
         if cmd == "exec" and len(rest) == 2:
             agents.require_confirm("exec", rest)
