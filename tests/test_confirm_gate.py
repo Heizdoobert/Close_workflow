@@ -1,6 +1,6 @@
 """Human-confirmation gate (flow-task refuses to act without the user's OK) and flexible model config.
 
-The gate is the default: enqueue/approve/exec/submit are refused without --confirm or FLOW_ASK_USER=0.
+The gate is the default: enqueue/approve/exec/submit are refused without --confirm or a typed yes; FLOW_ASK_USER is ignored.
 The model defaults are env-overridable (FLOW_CODE_MODEL / FLOW_GENERAL_MODEL / FLOW_AGY_MODEL / FLOW_POLICY).
 """
 import os
@@ -26,8 +26,21 @@ def test_require_confirm_passes_with_flag(monkeypatch):
 
 
 def test_require_confirm_automation_escape(monkeypatch):
+    # FLOW_ASK_USER=0 is no longer an escape: human approval is not skipped
+    test_ask_user_zero_does_not_skip_human_approval(monkeypatch)
+
+
+def test_ask_user_zero_does_not_skip_human_approval(monkeypatch):
     monkeypatch.setenv("FLOW_ASK_USER", "0")
-    agents.require_confirm("enqueue", [])  # listener/cron: no per-call confirmation needed
+    with pytest.raises(ValueError, match="not confirmed"):
+        agents.require_confirm("enqueue", [])
+
+
+@pytest.mark.parametrize("value", ["off", "false"])
+def test_ask_user_off_and_false_are_refused(monkeypatch, value):
+    monkeypatch.setenv("FLOW_ASK_USER", value)
+    with pytest.raises(ValueError, match="not confirmed"):
+        agents.require_confirm("enqueue", [])
 
 
 def test_cli_enqueue_refused_without_confirm(fake_redis, capsys, monkeypatch):
