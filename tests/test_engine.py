@@ -78,17 +78,15 @@ def test_execute_missing_claude_is_recorded(fake_redis, monkeypatch):
 
 
 def test_listener_moves_files_by_outcome(fake_redis, monkeypatch):
-    engine.INCOMING.mkdir()
-    (engine.INCOMING / "a.txt").write_text("good task", encoding="utf-8")
-    (engine.INCOMING / "b.txt").write_text("   ", encoding="utf-8")
-    (engine.INCOMING / "c.txt").write_bytes("hi".encode("utf-16"))
+    ta, tb, tc = engine.enqueue("good task"), engine.enqueue("   "), engine.enqueue("c")
+    (engine.INCOMING / f"{tc}.txt").write_bytes("hi".encode("utf-16"))
     seen = []
     monkeypatch.setattr(engine, "execute", lambda tid, m: (seen.append(m) or True, {"attempts": 1, "cost_usd": 0}))
     for p in sorted(engine.INCOMING.glob("*.txt")):
         engine._process(p, engine.redis())
     assert seen == ["good task", "hi"]
-    assert len(list((engine.INCOMING / "processed").glob("*_a.txt"))) == 1
-    assert len(list((engine.INCOMING / "failed").glob("*_b.txt"))) == 1  # blank task is parked, not run
+    assert len(list((engine.INCOMING / "processed").glob(f"*_{ta}.txt"))) == 1
+    assert len(list((engine.INCOMING / "failed").glob(f"*_{tb}.txt"))) == 1  # blank task is parked, not run
 
 
 def test_listener_reuses_enqueued_id(fake_redis, monkeypatch):
@@ -145,14 +143,14 @@ def test_recall_drops_insights_that_name_another_repo(monkeypatch, tmp_path):
 def test_listener_keeps_a_task_queued_while_redis_is_down(fake_redis, monkeypatch):
     from flow_engine.resp import RedisError
     engine.INCOMING.mkdir()
-    path = engine.INCOMING / "a.txt"
+    path = engine.INCOMING / "123.txt"
     path.write_text("a task", encoding="utf-8")
 
-    def down(message):
-        raise RedisError("connection refused")
-    monkeypatch.setattr(engine, "submit", down)
+    class Down:
+        def call(self, *a):
+            raise RedisError("connection refused")
     monkeypatch.setattr(engine, "execute", lambda *a: pytest.fail("a task that was never stored must not run"))
-    engine._process(path, engine.redis())
+    engine._process(path, Down())
     assert path.exists() and not list((engine.INCOMING / "failed").glob("*"))  # still queued, retried on the next poll
 
 
