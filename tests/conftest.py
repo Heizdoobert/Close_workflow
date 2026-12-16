@@ -8,7 +8,7 @@ import threading
 
 import pytest
 
-from flow_engine import engine
+from flow_engine import engine, human
 
 # flowexec and agentbridge are Linux-only by design (uid split, bwrap sandbox, fcntl/termios):
 # their tests cannot even import elsewhere, so do not collect them off Linux.
@@ -37,6 +37,19 @@ def isolated_config_env(monkeypatch):
     """
     for k in [k for k in os.environ if _CONFIG_ENV.match(k) and k != "FLOW_SLOT_DIR"]:
         monkeypatch.delenv(k, raising=False)
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "no_human: run the test without the default human grant")
+
+
+@pytest.fixture(autouse=True)
+def _human_grant(request):
+    if request.node.get_closest_marker("no_human"):
+        yield
+        return
+    with human.grant():
+        yield
 
 
 class _Handler(socketserver.StreamRequestHandler):
