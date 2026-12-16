@@ -101,7 +101,7 @@ Commands you will use: `flow-task where` (state and next action), `show <plan>`,
 - Security hardening scans for dangerous code patterns only: auth, rate limits, SSRF and resource ownership are not checked automatically. Review and SHIP are advisory and use the same model family that wrote the code.
 - The blast-radius gate sees paths and top-level Python functions and classes, not methods or signatures.
 - MCP `flow_plan_create` has no `brief` argument: after an interview use the CLI.
-- Sub-agents see committed code only. The Claude sandbox needs bwrap (Linux); without it one warning is logged. agy is not sandboxed. Not yet tested on this OS if it is Windows or macOS: say so.
+- Sub-agents see committed code only. The Claude sandbox needs bwrap (Linux); without it one warning is logged. agy is not wrapped by bwrap; agy runs in its own sandbox (the Docker `agent-sandbox`, observed 2026-11-09 to mount only `/mnt/second_drive` and `/tmp`). Not yet tested on this OS if it is Windows or macOS: say so.
 
 ## 8. Report to the user (short)
 - Checks run and their result (paste the `flow-task doctor` lines and the test ladder results: pytest count, the level 1 cost, the `selftest` lines, the interview-step check; say which level you skipped and why).
