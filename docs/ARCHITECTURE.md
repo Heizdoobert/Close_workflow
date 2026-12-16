@@ -53,7 +53,7 @@ flowchart LR
    - Orchestrator (`orchestrator.py`): giữ routing table, nhưng **CLI phải hỏi owner "dùng model nào cho orchestrator?" trước khi bắt đầu làm việc** — đáp án lưu session-only, không sửa `.env`/config.toml.
    - Adapter interface mở: người dùng ngoài tự thêm/đổi backend của họ.
 
-7. **Cancel:** engine **commit trước khi làm** → force-close PR + revert commit local. Task `awaiting_approval` cancel chỉ hủy local. Spend đã tiêu không hoàn.
+7. **Cancel:** engine **không đụng checkout của người dùng**; kết quả giữ trên `flow/<pid>`, đóng PR là best-effort. Task `awaiting_approval` cancel chỉ hủy local. Spend đã tiêu không hoàn.
 
 8. **Xóa:** plans/ không bao giờ tự xóa. Engine chỉ xóa tmp task sau khi giữ evidence + kiểm tra thay đổi chưa lưu. Dữ liệu người dùng/DB cần approval riêng (BR-2).
 

@@ -770,9 +770,9 @@ def reject(pid):
 
 
 def cancel(pid):
-    """Cancel a running plan (SRS §3.2): kill its agent process groups, mark it cancelled, keep the flow/<pid> branch.
-    SRS v3.0 Part 4 Q3 (owner): cancel of a task that already opened a PR force-closes it and reverts the
-    local commits — but only after committing the work in progress, so nothing is lost silently."""
+    """Cancel a running plan (SRS §3.2): kill its agent process groups, mark it cancelled, keep the results on flow/<pid>.
+    The user's checkout (plan["repo"]) is never touched: no add, commit or reset there. The PR close
+    is best-effort (see _cancel_remote)."""
     d, plan, state = load(pid)
     if state["status"] not in ("running", "approved"):
         raise PlanError(f"plan is {state['status']}; only a running or approved plan can be cancelled")
@@ -790,29 +790,21 @@ def cancel(pid):
 
 
 def _cancel_remote(plan, state, pid):
-    """Owner decision (Part 4 Q3): commit first, then force-close the PR and revert the local commits.
-    repo/base live in plan.json (not state.json — EVAL #1 BLOCKER); the PR number lives in state.json
-    under "pr" whenever a PR was opened for the plan (F8: written by the PR-opening path; absent
-    today, so the close step is a no-op by design, not dead code). Best-effort: a remote failure
-    is recorded in the audit log."""
+    """Remote side of cancel. The user's checkout (plan["repo"]) is never touched: no git call runs there,
+    so a user's staged, dirty or committed work survives. Results stay on flow/<pid>. The PR is
+    force-closed with gh when the PR number is in state.json "pr" (F8: written by the PR-opening path;
+    absent today, so the close is a no-op). Best-effort: a failure is recorded in the audit log, never raised."""
     repo = plan.get("repo") or ""
     if not repo:
         return
     try:
-        # Owner: "commit first before working" — never let reset --hard destroy uncommitted work.
-        git(repo, "add", "-A", check=False, timeout=LONG_GIT_TIMEOUT)
-        git(repo, "-c", "user.name=flow-engine", "-c", "user.email=flow@engine.local",
-            "commit", "-q", "-m", f"flow cancel: WIP before revert ({pid})", check=False, timeout=LONG_GIT_TIMEOUT)
-        base = plan.get("base") or ""
-        if base:
-            git(repo, "reset", "--hard", base, check=False, timeout=LONG_GIT_TIMEOUT)  # revert local commits back to the plan base
         gh = shutil.which("gh")
         pr = state.get("pr") or plan.get("pr") or ""
         if gh and pr:
             subprocess.run([gh, "pr", "close", str(pr), "--repo", repo],
                            capture_output=True, text=True, timeout=60, check=False)
-        auditlog.audit("plan.cancel_remote", pid, result=f"base={base[:10]} pr={pr}")
-    except (OSError, subprocess.SubprocessError) as e:
+        auditlog.audit("plan.cancel_remote", pid, result=f"pr={pr}")
+    except (PlanError, OSError, subprocess.SubprocessError) as e:
         auditlog.audit("plan.cancel_remote_failed", pid, result=str(e)[:200])
 
 
@@ -1147,16 +1139,25 @@ def _merge_debris(wt):
             names = [e.name for e in it if e.name.startswith(".merge_file_") and e.is_file(follow_symlinks=False)]
     except OSError:
         return
-    if not names:
+    checkable = []
+    for n in names:  # git() decodes listings with errors=replace, so a name that is not valid UTF-8 can never match: keep it
+        try:
+            n.encode("utf-8")
+        except UnicodeEncodeError:
+            continue
+        checkable.append(n)
+    if not checkable:
         return
-    try:  # a tracked file of that name is part of the repo, not debris: never unlink it. No index, or ls-files fails: cannot tell, keep all
+    try:  # a tracked file of that name is part of the repo, not debris: never unlink it. No index, or a listing fails: cannot tell, keep all
         index = git(wt, "rev-parse", "--git-path", "index").stdout.strip()
         if not index or not os.path.isfile(os.path.join(wt, index)):
             return
-        tracked = set(git(wt, "ls-files", "-z", "--", *(f":(literal){n}" for n in names)).stdout.split("\0"))
+        tracked = set(git(wt, "ls-files", "-z", "--", *(f":(literal){n}" for n in checkable)).stdout.split("\0"))
+        # HEAD too: a `git rm --cached` name is out of the index but still in the repo. Top-level only, debris lives there.
+        tracked |= set(git(wt, "ls-tree", "-z", "--name-only", "HEAD").stdout.split("\0"))
     except PlanError:
         return
-    for n in names:
+    for n in checkable:
         if n not in tracked:
             try:
                 os.unlink(os.path.join(wt, n))
@@ -1170,13 +1171,19 @@ def _merge_reset(wt):
     tracked files and the merge state; the step's staged-added files leave the worktree too. Merges, the integrate() acceptance and the
     agy/opencode passes can all write this worktree, so reset --hard may discard uncommitted tracked edits: the status is logged first
     (merge_reset, field discarded). A failure is logged."""
-    try:  # bounded and never raises: the log is best effort, the reset still runs
-        dirty = git(wt, "status", "--porcelain", check=False).stdout[:2000]
+    try:  # bounded and never raises: the log is best effort, the reset still runs. Untracked entries are kept by reset --hard, so they are logged apart.
+        st = git(wt, "status", "--porcelain", check=False)
+        if st.returncode:
+            discarded = kept = "(status unavailable)"
+        else:
+            lines = st.stdout.splitlines()
+            discarded = "\n".join(ln for ln in lines if not ln.startswith("?? "))[:2000]
+            kept = "\n".join(ln for ln in lines if ln.startswith("?? "))[:2000]
     except PlanError:
-        dirty = "(status unavailable)"
+        discarded = kept = "(status unavailable)"
     try:
         git(wt, "reset", "--hard", "-q", "HEAD", timeout=LONG_GIT_TIMEOUT)
-        engine.log(json.dumps({"ts": engine.now(), "event": "merge_reset", "wt": str(wt)[:200], "discarded": dirty}))
+        engine.log(json.dumps({"ts": engine.now(), "event": "merge_reset", "wt": str(wt)[:200], "discarded": discarded, "kept_untracked": kept}))
     except PlanError as e:
         engine.log(json.dumps({"ts": engine.now(), "event": "merge_reset_failed", "wt": str(wt)[:200], "error": str(e)[:200]}))
 

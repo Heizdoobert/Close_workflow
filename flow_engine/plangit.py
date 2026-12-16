@@ -12,6 +12,7 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 from collections.abc import Iterable
 from pathlib import Path
 from typing import IO, Literal
@@ -133,6 +134,31 @@ def escaping_paths(wt: "str | os.PathLike[str]", rels: Iterable[str]) -> list[st
     return bad
 
 
+# How long a Windows runner waits for the repo lock. A holder runs several bounded git calls under it
+# (plan.py: rev-parse 60 s + cleanup remove 600 s + branch -D 60 s + worktree add 600 s, about 1320 s worst case),
+# so a waiter must outlast two long git calls and two short ones plus margin.
+LOCK_WAIT = 2 * LONG_GIT_TIMEOUT + 2 * GIT_TIMEOUT + 60
+
+
+def _lock_nt(fh: IO[str], wait_s: float, *, msvcrt, clock=time.monotonic, sleep=time.sleep) -> None:
+    """Take byte 0 of fh with LK_NBLCK, polling every 0.05 s until wait_s seconds have passed, then raise PlanError.
+
+    LK_LOCK is not used: it retries only ~10 times, 1 s apart, then raises OSError, which escaped run() as a
+    non-PlanError. Any OSError counts as "busy" here, so a non-lock error (EBADF, disk) is retried until the deadline too.
+    """
+    fh.seek(0)
+    deadline = clock() + wait_s
+    while True:
+        try:
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            return
+        except OSError as e:
+            last = e
+        if clock() >= deadline:
+            raise PlanError(f"repo git lock {fh.name} still held after {wait_s:.0f} s: {last}")
+        sleep(0.05)
+
+
 _REPO_LOCKS: dict[str, "_RepoGitLock"] = {}
 _REPO_LOCKS_GUARD = threading.Lock()
 
@@ -160,8 +186,7 @@ class _RepoGitLock:
             self.fh = open(self.path, "a+")
             if os.name == "nt":
                 import msvcrt
-                self.fh.seek(0)
-                msvcrt.locking(self.fh.fileno(), msvcrt.LK_LOCK, 1)  # LK_LOCK blocks
+                _lock_nt(self.fh, LOCK_WAIT, msvcrt=msvcrt, clock=time.monotonic, sleep=time.sleep)
             else:
                 import fcntl
                 fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX)

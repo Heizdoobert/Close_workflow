@@ -3,6 +3,7 @@ finds them there, or at the legacy plans/<pid>/wt of plans created before the mo
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -776,7 +777,7 @@ def _sleepers(marker):
     else:
         cmd = ["ps", "-axo", "pid=,args="]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     except OSError as e:
         pytest.fail(f"cannot list processes with {cmd[0]!r} ({e}): the leftover check would be vacuous")
     if os.name == "nt" and proc.returncode != 0:
@@ -790,29 +791,108 @@ def _sleepers(marker):
     return found
 
 
+def _kill_leftovers(marker, known=()):
+    """finally-block cleanup: kill the sleeps in known plus a fresh query's. A failing query does not skip the kill; its failure is re-raised after."""
+    failure = None
+    pids = {pid for pid, _ in known}
+    try:
+        pids |= {pid for pid, _ in _sleepers(marker)}
+    except BaseException as e:  # pytest.fail raises a BaseException subclass
+        failure = e
+    for pid in pids:
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+    if failure is not None:
+        raise failure
+
+
+def test_sleepers_reads_output_that_is_not_utf8(monkeypatch):
+    """A process line with bytes that are not UTF-8 must not stop the leftover check: the output is decoded with errors=replace."""
+    real_run = subprocess.run
+    marker = "sleep 30733"  # unique to this test
+    out = b"99 \xff\xfe junk\n4242 " + marker.encode() + b"\n"
+    script = f"import sys; sys.stdout.buffer.write({out!r})"
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: real_run([sys.executable, "-c", script], **kw))
+    assert _sleepers(marker) == [(4242, marker)]
+
+
+def test_kill_leftovers_still_kills_when_the_query_fails(monkeypatch):
+    """_sleepers fails in the finally: the known sleep is still killed, and the failure is re-raised afterwards."""
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30747)"])  # unique to this test, runs on every OS
+    try:
+        def broken(_marker):
+            pytest.fail("cannot list processes")
+
+        monkeypatch.setattr(sys.modules[__name__], "_sleepers", broken)
+        with pytest.raises(pytest.fail.Exception, match="cannot list"):
+            _kill_leftovers("sleep 30747", [(child.pid, "sleep 30747")])
+        assert child.wait(timeout=5) in (-9, 9)  # SIGKILL on POSIX; Windows os.kill ends the process with the signal number
+    finally:
+        child.kill()
+        child.wait()
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
-def test_git_timeout_kills_the_hook_and_its_children(tmp_path):
-    """A pre-commit hook that sleeps, foreground and in the background: git() times out, and no sleep from the hook survives."""
+@pytest.mark.parametrize("survivor", [False, True])
+def test_git_timeout_kills_the_hook_and_its_children(tmp_path, monkeypatch, survivor):
+    """A pre-commit hook that sleeps, foreground and in the background: git() times out, and no sleep from the hook survives.
+    survivor=True also starts a detached sleep that outlives the kill, and every process query after the first one fails.
+    The cleanup must still kill the sleep that the first query saw. An inline kill loop (no fresh query, no kill after a failed
+    query) leaves that sleep alive and fails this case."""
     repo_dir = tmp_path / "hookrepo"
     repo_dir.mkdir()
     sh(repo_dir, "git", "init", "-q")
     marker = "sleep 30171"  # unique to this test
     started = tmp_path / "hook-started"
     hook = repo_dir / ".git" / "hooks" / "pre-commit"
-    hook.write_text(f"#!/bin/sh\ntouch {started}\n{marker} &\n{marker}\n", encoding="utf-8")
+    detached = ""
+    if survivor:  # a new session: the timeout's kill of the hook's group misses it
+        detached = f"{shlex.quote(sys.executable)} -c \"import subprocess; subprocess.Popen(['sh', '-c', '{marker}'], start_new_session=True)\"\n"
+    hook.write_text(f"#!/bin/sh\ntouch {started}\n{detached}{marker} &\n{marker}\n", encoding="utf-8")
     hook.chmod(0o755)
     (repo_dir / "f.txt").write_text("x", encoding="utf-8")
     sh(repo_dir, "git", "add", "f.txt")
+    real = _sleepers
+    queries = []
+    if survivor:
+        def flaky(m):
+            queries.append(m)
+            if len(queries) > 1:
+                pytest.fail("cannot list processes")
+            return real(m)
+
+        monkeypatch.setattr(sys.modules[__name__], "_sleepers", flaky)
+    seen = []
+
+    def run():
+        try:
+            with pytest.raises(plan.PlanError, match="timed out after 2s"):
+                plangit.git(repo_dir, *plangit.IDENT, "commit", "-q", "-m", "x", timeout=2)
+            assert started.exists(), "the hook must have run, or the test proves nothing"
+            deadline = time.time() + 3
+            while time.time() < deadline:
+                seen[:] = _sleepers(marker)
+                if not seen:
+                    break
+                time.sleep(0.1)
+            assert _sleepers(marker) == []
+        finally:
+            _kill_leftovers(marker, seen)  # leftovers only: never leave a sleep behind, even if a query fails
+
+    if not survivor:
+        run()
+        return
+    with pytest.raises(pytest.fail.Exception, match="cannot list"):
+        run()
     try:
-        with pytest.raises(plan.PlanError, match="timed out after 2s"):
-            plangit.git(repo_dir, *plangit.IDENT, "commit", "-q", "-m", "x", timeout=2)
-        assert started.exists(), "the hook must have run, or the test proves nothing"
         deadline = time.time() + 3
-        while _sleepers(marker) and time.time() < deadline:
+        while real(marker) and time.time() < deadline:
             time.sleep(0.1)
-        assert _sleepers(marker) == []
+        assert real(marker) == [], "the sleep the first query saw must be killed although the later query failed"
     finally:
-        for pid, _ in _sleepers(marker):  # leftovers only: never leave a sleep behind
+        for pid, _ in real(marker):  # never leave the survivor behind, even when the check above fails
             try:
                 os.kill(pid, 9)
             except OSError:
@@ -855,6 +935,8 @@ def test_kill_tree_does_not_wait_for_a_grandchild_that_holds_the_pipe(monkeypatc
         plangit._kill_tree(p)
         elapsed = time.time() - t0
         assert elapsed < bound, f"_kill_tree took {elapsed:.1f}s: it waited for the grandchild that holds the pipe"
+        # nt arm is smoke-only: nothing here proves the grandchild survived taskkill /T on Windows, so only the bound is checked there.
+        # test_kill_tree_returns_bounded_with_a_pipe_holding_fake_on_every_os is the deterministic guard on nt.
         if os.name != "nt":  # on POSIX the grandchild must still hold the pipe, or the test proves nothing
             os.kill(grandchild, 0)
     finally:
@@ -865,6 +947,75 @@ def test_kill_tree_does_not_wait_for_a_grandchild_that_holds_the_pipe(monkeypatc
                 pass
         if p.poll() is None:
             p.kill()
+
+
+def test_kill_tree_returns_bounded_with_a_pipe_holding_fake_on_every_os(monkeypatch):
+    """Deterministic on every OS, no real process, signal or taskkill. The fake pipe blocks in read() the way a surviving grandchild
+    would, so any wait on it that is not bounded hangs. The thread join turns a hang into a failure. Guards against a blocking
+    p.stdout.close(), an unbounded communicate() and an unbounded wait().
+    Not a real Windows pipe: the reader-thread timing on nt is unverified here, only the call pattern is checked."""
+    monkeypatch.setattr(plangit, "KILL_DRAIN", 1)
+    monkeypatch.setattr(plangit.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr=""))  # nt taskkill
+    monkeypatch.setattr(plangit.os, "killpg", lambda *a, **k: None, raising=False)  # POSIX: never signal a real group
+    gate = threading.Event()  # set in teardown: unblocks the fake reader
+    wait_gate = threading.Event()  # set in teardown: unblocks a wait() with no timeout
+
+    class _BlockingPipe:
+        def __init__(self, calls):
+            self.calls = calls
+            self.lock = threading.Lock()  # the reader holds it in read(), as CPython's buffered reader does
+
+        def read(self):
+            with self.lock:
+                gate.wait()
+            return ""
+
+        def close(self):
+            self.calls["close"] += 1
+            with self.lock:  # blocks while the reader is inside read(), like a real buffered close()
+                pass
+
+    class _FakePopen:
+        def __init__(self):
+            self.pid = 999999  # fake: never signalled, the os.killpg and subprocess.run patches above take the kill
+            self.calls = {"close": 0, "wait_timeout": [], "communicate_timeout": []}
+            self.stdout = _BlockingPipe(self.calls)
+            self._reader = threading.Thread(target=self.stdout.read, daemon=True)
+            self._reader.start()
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            self.calls["wait_timeout"].append(timeout)
+            if timeout is None:
+                wait_gate.wait()  # unbounded wait: blocks until teardown, so the join below fails
+            return 0
+
+        def communicate(self, timeout=None):
+            self.calls["communicate_timeout"].append(timeout)
+            self._reader.join(timeout)  # timeout None: blocks with the reader, as a real unbounded communicate would
+            if self._reader.is_alive():
+                raise subprocess.TimeoutExpired(cmd="git", timeout=timeout)
+            return ("", "")
+
+    p = _FakePopen()
+    done = threading.Thread(target=plangit._kill_tree, args=(p,), daemon=True)
+    try:
+        t0 = time.time()
+        done.start()
+        done.join(plangit.KILL_DRAIN * 3 + 2)  # slack so a healthy run is never cut short; a blocking mutation fails here
+        elapsed = time.time() - t0
+        assert not done.is_alive(), "_kill_tree did not return: it blocked on the pipe or on an unbounded wait"
+        assert elapsed < plangit.KILL_DRAIN * 3, f"_kill_tree took {elapsed:.1f}s"
+        assert p.calls["close"] == 0, "_kill_tree closed stdout: a close() waits on the reader thread"
+        assert p.calls["communicate_timeout"] and all(t is not None for t in p.calls["communicate_timeout"]), p.calls
+        assert p.calls["wait_timeout"] and all(t is not None for t in p.calls["wait_timeout"]), p.calls
+    finally:
+        gate.set()
+        wait_gate.set()
+        done.join(5)
+        p._reader.join(5)
 
 
 def test_merge_timeout_is_a_failed_merge_and_is_aborted(home, monkeypatch, tmp_path):
@@ -952,11 +1103,7 @@ def test_timed_out_clean_merge_killed_in_pre_merge_commit_hook_is_reset(home, tm
         m = plan._merge_step(wt, "s1", "t", "okb")
         assert m.returncode == 1 and "timed out" in m.stderr
     finally:
-        for pid, _ in _sleepers(marker):  # leftovers only: never leave a sleep behind
-            try:
-                os.kill(pid, 9)
-            except OSError:
-                pass
+        _kill_leftovers(marker)  # leftovers only: never leave a sleep behind, even if a query fails
     assert subprocess.run(["git", "-C", str(wt), "rev-parse", "-q", "--verify", "MERGE_HEAD"], capture_output=True).returncode != 0
     lock = wt / sh(wt, "git", "rev-parse", "--git-path", "index.lock")
     assert not lock.exists(), "index.lock must not survive the killed merge"
@@ -1011,6 +1158,80 @@ def test_debris_removal_keeps_everything_when_the_index_is_missing(home, tmp_pat
     plan._merge_debris(wt)
     assert (wt / ".merge_file_keep").read_text(encoding="utf-8") == "tracked\n"
     assert (wt / ".merge_file_junk").exists()
+
+
+def test_debris_removal_keeps_a_staged_deleted_tracked_name(home, tmp_path):
+    """git rm --cached: the name is still in HEAD and on disk, only the index lost it. It is repo content, not debris."""
+    wt, _ = _plan_repo(tmp_path, sleep_secs=0)
+    _commit_file(wt, ".merge_file_keep", "tracked\n", "keep")
+    _git_id(wt, "rm", "-q", "--cached", ".merge_file_keep")
+    plan._merge_debris(wt)
+    assert (wt / ".merge_file_keep").read_text(encoding="utf-8") == "tracked\n"
+
+
+def test_debris_removal_keeps_a_name_that_is_not_utf8(home, tmp_path, monkeypatch):
+    """A candidate whose name is not valid UTF-8 cannot be matched against git's list: fail closed and keep it.
+    The name is a lone surrogate, which is what os.fsdecode gives such a byte name. Using it runs on every OS (no skip, no
+    file with non-UTF-8 bytes). The directory listing is faked to add the entry; unlink is recorded, never run."""
+    wt, _ = _plan_repo(tmp_path, sleep_secs=0)
+
+    class Entry:
+        name = ".merge_file_\udcff"
+
+        def is_file(self, follow_symlinks=True):
+            return True
+
+    class Listing:
+        def __init__(self, real):
+            self.real = real
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.real.close()
+
+        def __iter__(self):
+            return iter([*self.real, Entry()])
+
+    real_scandir = os.scandir
+    unlinked = []
+    monkeypatch.setattr(plan.os, "scandir", lambda p: Listing(real_scandir(p)))
+    monkeypatch.setattr(plan.os, "unlink", unlinked.append)
+    plan._merge_debris(wt)
+    assert unlinked == [], "a name that is not valid UTF-8 must never be unlinked"
+
+
+def _merge_reset_record():
+    lines = [ln for ln in (engine.LOG.read_text() if engine.LOG.exists() else "").splitlines() if '"event": "merge_reset"' in ln]
+    assert lines, "a merge_reset event must be logged"
+    return json.loads(lines[0])
+
+
+def test_reset_log_keeps_untracked_entries_apart_from_discarded_edits(home, tmp_path):
+    """reset --hard leaves untracked files alone: they go under kept_untracked, only tracked edits under discarded."""
+    wt, _ = _plan_repo(tmp_path, sleep_secs=0)
+    (wt / "f.txt").write_text("edited by a pass\n", encoding="utf-8")
+    (wt / "new_untracked.txt").write_text("new", encoding="utf-8")
+    plan._merge_reset(wt)
+    rec = _merge_reset_record()
+    assert "f.txt" in rec["discarded"] and "new_untracked.txt" not in rec["discarded"]
+    assert "new_untracked.txt" in rec["kept_untracked"] and "f.txt" not in rec["kept_untracked"]
+    assert (wt / "new_untracked.txt").exists()
+
+
+def test_reset_log_says_status_unavailable_when_status_fails(home, tmp_path, monkeypatch):
+    """git status that exits non-zero (no output) must log the unavailable marker, not an empty discarded field."""
+    def fake(wt, *a, **k):
+        if "status" in a:
+            return subprocess.CompletedProcess([], 128, "", "fatal: index")
+        return subprocess.CompletedProcess([], 0, "", "")
+
+    monkeypatch.setattr(plan, "git", fake)
+    plan._merge_reset(tmp_path)
+    rec = _merge_reset_record()
+    assert rec["discarded"] == "(status unavailable)"
+    assert rec["kept_untracked"] == "(status unavailable)"
 
 
 def test_reset_after_a_timeout_logs_the_uncommitted_edits_it_discards(home, tmp_path):
