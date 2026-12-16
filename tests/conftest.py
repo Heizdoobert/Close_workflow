@@ -7,7 +7,7 @@ import threading
 
 import pytest
 
-from flow_engine import engine
+from flow_engine import engine, human
 
 # The developer's real .env / config.toml leak into os.environ at import time
 # (engine.load_env / load_config): FLOW_BACKENDS then points every test at a
@@ -26,6 +26,19 @@ def isolated_config_env(monkeypatch):
     """
     for k in [k for k in os.environ if _CONFIG_ENV.match(k) and k != "FLOW_SLOT_DIR"]:
         monkeypatch.delenv(k, raising=False)
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "no_human: run the test without the default human grant")
+
+
+@pytest.fixture(autouse=True)
+def _human_grant(request):
+    if request.node.get_closest_marker("no_human"):
+        yield
+        return
+    with human.grant():
+        yield
 
 
 class _Handler(socketserver.StreamRequestHandler):
