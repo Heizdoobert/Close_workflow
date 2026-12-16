@@ -45,14 +45,21 @@ def test_gitleaks_runs_with_a_pinned_config_and_without_allow_comments(repo, mon
 @pytest.mark.skipif(not shutil.which("gitleaks"), reason="needs the gitleaks binary")
 def test_a_repo_allowlist_and_an_allow_comment_do_not_hide_a_key(repo):
     (repo / ".gitleaks.toml").write_text("[allowlist]\npaths = ['''leak\\.txt''']\n")
-    (repo / "leak.txt").write_text(f"KEY = {token()}\n")
-    git(repo, "add", "-A")
-    git(repo, "commit", "-q", "-m", "x")
+    (repo / "leak.txt").write_text(f"KEY = {token()}\n")  # the step's own change, not committed
     assert gate.run_gates(str(repo))["gates"]["secrets"]["ok"] is False
     (repo / ".gitleaks.toml").unlink()
     (repo / "leak.txt").write_text(f"KEY = {token()}  # gitleaks:" + "allow\n")
+    assert gate.run_gates(str(repo))["gates"]["secrets"]["ok"] is False
+
+
+@pytest.mark.skipif(not shutil.which("gitleaks"), reason="needs the gitleaks binary")
+def test_gitleaks_scans_the_step_diff_not_a_pre_existing_key(repo):
+    (repo / "fixture.txt").write_text(f"KEY = {token()}\n")  # already in the base commit: not the step's doing
     git(repo, "add", "-A")
-    git(repo, "commit", "-q", "-m", "y")
+    git(repo, "commit", "-q", "-m", "fixture")
+    (repo / "a.py").write_text("A = 2\n")
+    assert gate.run_gates(str(repo))["gates"]["secrets"]["ok"] is True
+    (repo / "leak.txt").write_text(f"KEY = {token()}\n")  # added by the step: must fail
     assert gate.run_gates(str(repo))["gates"]["secrets"]["ok"] is False
 
 
