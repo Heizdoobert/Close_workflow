@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-from flow_engine import agents, bridge, claims, cost, engine, interview, method
+from flow_engine import agents, bridge, claims, cost, engine, human, interview, method
 from flow_engine.cost import TokenCounter
 from flow_engine.secrets import redact, redact_obj
 
@@ -370,6 +370,7 @@ def overlaps(pid, plan):
 
 def approve(pid, wait_for=False, allow_dirty=False):
     """Freeze the (possibly hand-edited) plan by hash and start the runner in the background."""
+    human.require("approve")
     from .execute import run
     d, plan, state = load(pid)
     if state["status"] not in ("awaiting_approval",):
@@ -393,6 +394,7 @@ def approve(pid, wait_for=False, allow_dirty=False):
 
 def retry(pid):
     """Re-run a failed/partial plan: steps already merged stay, every other step starts again in a fresh worktree."""
+    human.require("retry")
     d, plan, state = load(pid)
     if state["status"] not in ("failed", "partial"):
         raise PlanError(f"plan is {state['status']}; only a failed or partial plan can be retried")
