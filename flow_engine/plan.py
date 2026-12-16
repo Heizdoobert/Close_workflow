@@ -1139,16 +1139,25 @@ def _merge_debris(wt):
             names = [e.name for e in it if e.name.startswith(".merge_file_") and e.is_file(follow_symlinks=False)]
     except OSError:
         return
-    if not names:
+    checkable = []
+    for n in names:  # git() decodes listings with errors=replace, so a name that is not valid UTF-8 can never match: keep it
+        try:
+            n.encode("utf-8")
+        except UnicodeEncodeError:
+            continue
+        checkable.append(n)
+    if not checkable:
         return
-    try:  # a tracked file of that name is part of the repo, not debris: never unlink it. No index, or ls-files fails: cannot tell, keep all
+    try:  # a tracked file of that name is part of the repo, not debris: never unlink it. No index, or a listing fails: cannot tell, keep all
         index = git(wt, "rev-parse", "--git-path", "index").stdout.strip()
         if not index or not os.path.isfile(os.path.join(wt, index)):
             return
-        tracked = set(git(wt, "ls-files", "-z", "--", *(f":(literal){n}" for n in names)).stdout.split("\0"))
+        tracked = set(git(wt, "ls-files", "-z", "--", *(f":(literal){n}" for n in checkable)).stdout.split("\0"))
+        # HEAD too: a `git rm --cached` name is out of the index but still in the repo. Top-level only, debris lives there.
+        tracked |= set(git(wt, "ls-tree", "-z", "--name-only", "HEAD").stdout.split("\0"))
     except PlanError:
         return
-    for n in names:
+    for n in checkable:
         if n not in tracked:
             try:
                 os.unlink(os.path.join(wt, n))
@@ -1162,13 +1171,19 @@ def _merge_reset(wt):
     tracked files and the merge state; the step's staged-added files leave the worktree too. Merges, the integrate() acceptance and the
     agy/opencode passes can all write this worktree, so reset --hard may discard uncommitted tracked edits: the status is logged first
     (merge_reset, field discarded). A failure is logged."""
-    try:  # bounded and never raises: the log is best effort, the reset still runs
-        dirty = git(wt, "status", "--porcelain", check=False).stdout[:2000]
+    try:  # bounded and never raises: the log is best effort, the reset still runs. Untracked entries are kept by reset --hard, so they are logged apart.
+        st = git(wt, "status", "--porcelain", check=False)
+        if st.returncode:
+            discarded = kept = "(status unavailable)"
+        else:
+            lines = st.stdout.splitlines()
+            discarded = "\n".join(ln for ln in lines if not ln.startswith("?? "))[:2000]
+            kept = "\n".join(ln for ln in lines if ln.startswith("?? "))[:2000]
     except PlanError:
-        dirty = "(status unavailable)"
+        discarded = kept = "(status unavailable)"
     try:
         git(wt, "reset", "--hard", "-q", "HEAD", timeout=LONG_GIT_TIMEOUT)
-        engine.log(json.dumps({"ts": engine.now(), "event": "merge_reset", "wt": str(wt)[:200], "discarded": dirty}))
+        engine.log(json.dumps({"ts": engine.now(), "event": "merge_reset", "wt": str(wt)[:200], "discarded": discarded, "kept_untracked": kept}))
     except PlanError as e:
         engine.log(json.dumps({"ts": engine.now(), "event": "merge_reset_failed", "wt": str(wt)[:200], "error": str(e)[:200]}))
 
