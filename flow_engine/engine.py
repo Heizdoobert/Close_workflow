@@ -9,7 +9,7 @@ import shutil
 import time
 from pathlib import Path
 
-from flow_engine import agents, bridge, gate
+from flow_engine import agents, bridge, gate, human
 from flow_engine.cost import CostEstimator
 from flow_engine.resp import Redis, RedisError
 
@@ -75,11 +75,13 @@ def log(line):
         f.write(line + "\n")
 
 
-def submit(message, parent_model=None, workdir=None):
+def submit(message, parent_model=None, workdir=None, approved=False):
     """Store a queued task; returns its id. `parent_model` = the caller's own model id: execute() picks the backend from it (agents.policy_chain).
     `workdir` = the folder the task runs in (the caller's cwd); without it execute() falls back to FLOW_WORKDIR, then ROOT."""
     tid = str(time.time_ns())
     extra = {k: v for k, v in (("parent_model", parent_model), ("workdir", workdir)) if v}
+    if approved:
+        extra["approved_by_human"] = True
     payload = json.dumps({"task_id": tid, "message": message, "status": "queued", "timestamp": now(), **extra}, ensure_ascii=False)
     redis().call("SET", f"task:{tid}", payload, "EX", TTL)
     log(f"[{now()}] [TASK:{tid}] {message} -> stored")
@@ -88,7 +90,8 @@ def submit(message, parent_model=None, workdir=None):
 
 def enqueue(message, parent_model=None, workdir=None):
     """Store a task and drop it in incoming_tasks/ for the listener to execute."""
-    tid = submit(message, parent_model, workdir)
+    human.require("enqueue")
+    tid = submit(message, parent_model, workdir, approved=True)
     INCOMING.mkdir(parents=True, exist_ok=True)
     tmp = INCOMING / f"{tid}.tmp"  # rename so the listener never reads a half-written file
     tmp.write_text(message, encoding="utf-8")
@@ -261,6 +264,26 @@ def listener_running():
 _WARNED = set()
 
 
+class _Refused(Exception):
+    pass
+
+
+def _human_approved(stem, redis_):
+    """True only if the file stem is a task id whose stored record carries approved_by_human (set by enqueue under a human grant)."""
+    if not stem.isdigit():
+        return False
+    raw = redis_.call("GET", f"task:{stem}")
+    if not raw:
+        return False
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", "replace")
+    try:
+        rec = json.loads(raw)
+    except ValueError:
+        return False
+    return isinstance(rec, dict) and rec.get("approved_by_human") is True
+
+
 def _process(path, redis_):
     stamp = time.strftime("%Y%m%d_%H%M%S")
     dest = INCOMING / "failed"
@@ -268,7 +291,12 @@ def _process(path, redis_):
     if message:
         tid = None
         try:
-            tid = path.stem if path.stem.isdigit() and redis_.call("EXISTS", f"task:{path.stem}") else submit(message)
+            if not _human_approved(path.stem, redis_):
+                text = f"refused {path.name}: not human-approved"
+                print(text, flush=True)
+                log(f"[{now()}] {text}")
+                raise _Refused(text)
+            tid = path.stem
             ok, rec = execute(tid, message)
             dest = INCOMING / ("processed" if ok else "failed")
             (LOGS / f"{path.stem}_{stamp}.log").write_text(json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -280,6 +308,8 @@ def _process(path, redis_):
                     print(f"redis unavailable, {path.name} stays queued: {type(e).__name__}: {e}", flush=True)
                 return
             print(f"error on {path.name}: {type(e).__name__}: {e}", flush=True)
+        except _Refused:
+            pass
         except Exception as e:
             print(f"error on {path.name}: {type(e).__name__}: {e}", flush=True)
     dest.mkdir(parents=True, exist_ok=True)
