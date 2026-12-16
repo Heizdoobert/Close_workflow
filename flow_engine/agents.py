@@ -573,18 +573,18 @@ def policy_chain(parent_model, role="code"):
 def require_confirm(action: str, rest) -> None:
     """Mandatory human gate before flow-task acts: refuse unless the user confirmed.
 
-    `rest` is the raw argv after the command word. Confirmed by any of: `--confirm`,
-    or env FLOW_ASK_USER=0 (automation escape, e.g. the listener), or a yes typed here.
+    `rest` is the raw argv after the command word. Confirmed only by `--confirm` or a yes
+    typed at a terminal; env FLOW_ASK_USER is ignored.
     Without a terminal and without a confirmation it raises ValueError (clean CLI error)
     instead of silently spending tokens. `action` names what was about to run (enqueue/approve).
     """
-    if os.environ.get("FLOW_ASK_USER", "1") not in ("0", "off", "false") and "--confirm" not in rest:
+    if "--confirm" not in rest:
         isatty = getattr(sys.stdin, "isatty", None)
         if not (isatty is not None and isatty() and getattr(sys.stdout, "isatty", lambda: False)()):
             raise ValueError(
                 f"flow-task {action} is refused: a human has not confirmed this run.\n"
                 f"  confirm now:        flow-task {action} ... --confirm\n"
-                f"  or ask the user and re-run; automation may set FLOW_ASK_USER=0"
+                f"  or ask the user and re-run"
             )
         print(f"flow-task {action}: which model should run this, and do you approve? (y/n) ")
         answer = sys.stdin.readline().strip().lower()
