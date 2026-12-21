@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import stat
 import time
@@ -174,7 +175,51 @@ def status(
         except GrantError as e:
             state = e.code
         L.append(f"{name} {state} {safe(plan.plan_id)} {safe(plan.title)}")
+    L += _refusals(bridge)
     return "\n".join(L)
+
+
+REFUSALS_TAIL = 20
+REFUSALS_CAP = 256 * 1024
+
+
+def _refusal_row(line: bytes) -> str:
+    try:
+        o = json.loads(line.decode("utf-8"))
+        ts, sha, code = o["ts"], o["sha"], o["code"]
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return "BAD_LINE"
+    if (
+        type(ts) not in (int, float)
+        or not math.isfinite(ts)
+        or not isinstance(sha, str)
+        or not isinstance(code, str)
+    ):
+        return "BAD_LINE"
+    return safe(f"{ts} {sha} {code}")
+
+
+def _refusals(bridge: Path) -> List[str]:
+    """Header plus the last 20 lines of reports/refusals.jsonl (flowexec-written); [] if none."""
+    try:
+        fd = os.open(bridge / "reports" / "refusals.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return []
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return []
+        off = max(0, st.st_size - REFUSALS_CAP)
+        data = os.pread(fd, REFUSALS_CAP, off)
+    except OSError:
+        return []
+    finally:
+        os.close(fd)
+    lines = data.split(b"\n")
+    if off:
+        lines = lines[1:]  # the first line of a tail read is cut
+    rows = [_refusal_row(x) for x in lines if x][-REFUSALS_TAIL:]
+    return ["REFUSALS", *rows] if rows else []
 
 
 def sensitive_paths(paths: Iterable[str]) -> List[str]:

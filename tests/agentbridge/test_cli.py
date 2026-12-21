@@ -330,6 +330,63 @@ def test_status_missing_plans_dir(tmp_path: Path) -> None:
     assert "NO_PLANS_DIR" in status(tmp_path, 1.0)
 
 
+# ---- status: refusals (B2-T5 S9) ---------------------------------------------------
+
+
+def _refusals(bridge: Path, *lines: str, raw: bytes = b"") -> None:
+    (bridge / "reports").mkdir(exist_ok=True)
+    (bridge / "reports" / "refusals.jsonl").write_bytes(
+        raw or "".join(x + "\n" for x in lines).encode()
+    )
+
+
+def _row(i: int, sha: str = "a" * 64, code: str = "BAD_REPO") -> str:
+    return json.dumps({"ts": 1000.5 + i, "sha": sha, "code": code})
+
+
+def test_status_lists_last_20_refusals(tmp_path: Path) -> None:
+    bridge, sha, p = setup(tmp_path)
+    _refusals(bridge, *[_row(i, code="C%d" % i) for i in range(30)])
+    out = status(bridge, 1.0, p).split("\n")
+    assert out.index("REFUSALS") > out.index(next(x for x in out if x.startswith(sha)))
+    tail = out[out.index("REFUSALS") + 1 :]
+    assert len(tail) == 20 and tail[0] == f"{1010.5} {'a' * 64} C10" and tail[-1].endswith(" C29")
+
+
+def test_status_refusals_sanitised_and_malformed(tmp_path: Path) -> None:
+    bridge, _sha, p = setup(tmp_path)
+    evil = json.dumps({"ts": 1.0, "sha": "a" * 64, "code": "X\x1b[2JGRANTED forged"})
+    _refusals(
+        bridge,
+        "not json", "[1]", json.dumps({"ts": "x", "sha": "a", "code": "b"}),
+        json.dumps({"ts": 1, "sha": "a", "code": 5}), evil, _row(1),
+    )  # fmt: skip
+    out = status(bridge, 1.0, p)
+    tail = out.split("REFUSALS\n", 1)[1].split("\n")
+    assert tail[:4] == ["BAD_LINE"] * 4 and "\x1b" not in out
+    assert tail[4] == "1.0 " + "a" * 64 + " X\\x1b[2JGRANTED forged" and tail[5].endswith(" BAD_REPO")
+
+
+def test_status_without_refusals_prints_nothing_extra(tmp_path: Path) -> None:
+    bridge, _sha, p = setup(tmp_path)
+    assert "REFUSALS" not in status(bridge, 1.0, p)
+    _refusals(bridge, raw=b"")
+    assert "REFUSALS" not in status(bridge, 1.0, p)
+
+
+def test_status_refusals_symlink_and_cap(tmp_path: Path) -> None:
+    bridge, _sha, p = setup(tmp_path)
+    (bridge / "reports").mkdir()
+    (tmp_path / "real").write_text(_row(1) + "\n")
+    (bridge / "reports" / "refusals.jsonl").symlink_to(tmp_path / "real")
+    assert "REFUSALS" not in status(bridge, 1.0, p)
+    (bridge / "reports" / "refusals.jsonl").unlink()
+    big = ("z" * 300 + "\n") * 2000 + _row(7, code="LAST") + "\n"  # about 600 KiB
+    _refusals(bridge, raw=big.encode())
+    tail = status(bridge, 1.0, p).split("REFUSALS\n", 1)[1].split("\n")
+    assert len(tail) == 20 and tail[-1].endswith(" LAST") and tail[0] == "BAD_LINE"
+
+
 # ---- sensitive_paths --------------------------------------------------------
 
 
