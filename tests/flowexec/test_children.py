@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import time
 from pathlib import Path
 from typing import Dict
 
 import pytest
 from fakeflow import (
     TOKEN,
+    FakeClock,
     FakeProc,
     FakeSpawner,
     agent_refs,
     approved,
+    ledger_text,
     step,
     worker,
 )
@@ -227,3 +231,56 @@ def test_child_report_with_token_fails_the_step(tmp_path: Path) -> None:
     assert not (cfg.bridge / "reports" / "demo" / "jobs" / "a.1").exists()
     assert not (sp.started[0].ctl / "children" / "1").exists()
     assert agent_refs(cfg) == []
+
+
+# ---- review r1 F1: a child waiting for a slot can never hang the step ----------------
+
+
+def _run_in_thread(cfg, sha):  # type: ignore[no-untyped-def]
+    res: Dict[str, str] = {}
+    t = threading.Thread(target=lambda: res.update(go(cfg, sha)), daemon=True)
+    t.start()
+    return t, res
+
+
+def test_child_waiting_for_a_slot_is_cancelled_when_the_parent_ends(tmp_path: Path) -> None:
+    sp = FakeSpawner({"a": worker(requests={1: body()})})
+    cfg, sha = approved(tmp_path, {"steps": [step("a")]}, spawner=sp)
+    cfg.caps["haiku"] = 0  # the child can never get a slot
+    t, res = _run_in_thread(cfg, sha)
+    t.join(10)
+    assert not t.is_alive(), "run_plan hung on a child waiting for a slot"
+    assert res == {"a": "DONE"}
+    assert [j.job_id for j in sp.started] == ["a"]
+    assert "CHILD_CANCELLED" in ledger_text(cfg)
+
+
+def test_child_slot_wait_respects_wall_time(tmp_path: Path) -> None:
+    clk = FakeClock()
+    holder: Dict[str, FakeProc] = {}
+    seen: Dict[str, bool] = {}
+
+    def stall() -> str:  # the parent stays quiet until the child's wait kills it
+        end = time.time() + 3
+        while not holder["a"].killed and time.time() < end:
+            time.sleep(0.005)
+        seen["killed"] = holder["a"].killed
+        return ""
+
+    holder["a"] = worker(requests={1: body()}, lines=[stall])
+    sp = FakeSpawner({"a": holder["a"]})
+    cfg, sha = approved(
+        tmp_path, {"steps": [step("a", wall_time=60)]}, spawner=sp, clock=clk
+    )
+    cfg.caps["haiku"] = 0
+
+    def later() -> None:
+        while not clk.sleeps:  # the child is polling for a slot
+            time.sleep(0.005)
+        clk.advance(100)
+
+    threading.Thread(target=later, daemon=True).start()
+    t, res = _run_in_thread(cfg, sha)
+    t.join(10)
+    assert not t.is_alive() and res == {"a": "FAILED_BUDGET"}
+    assert seen["killed"] is True  # the child's wait set the abort, not the parent's own tick

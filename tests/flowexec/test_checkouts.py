@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -213,7 +214,7 @@ def test_argv_and_env_hardening(
     pushes = [a for a, _ in calls if "push" in a]
     assert pushes and all(
         "--receive-pack=git -c core.hooksPath=/dev/null receive-pack" in p
-        and p[-1] == "HEAD:refs/heads/agent/p/s"
+        and re.fullmatch(r"[0-9a-f]{40}:refs/heads/agent/p/s", p[-1]) is not None
         for p in pushes
     )
 
@@ -360,17 +361,21 @@ def test_scan_runs_after_commit_and_before_push(
 ) -> None:
     bare, sha, ws = repo
     seen: List[Tuple[str, str]] = []
+    heads: List[str] = []
     real = checkouts.scan_push
 
-    def spy(workspace: Path, base: str, secrets: Any) -> None:
-        seen.append((base, git("log", "--format=%s", "-1", cwd=workspace)))
+    def spy(workspace: Path, base: str, head: str, secrets: Any) -> None:
+        seen.append((base, git("log", "--format=%s", "-1", head, cwd=workspace)))
+        heads.append(head)
         assert agent_refs(bare) == []  # nothing is pushed yet
-        real(workspace, base, secrets)
+        real(workspace, base, head, secrets)
 
     monkeypatch.setattr(checkouts, "scan_push", spy)
     (ws / "new.txt").write_text("x\n")
-    assert push_branch(ws, bare, "p", "s", "the msg", base=sha, secrets={}) is not None
-    assert seen == [(sha, "the msg")]
+    got = push_branch(ws, bare, "p", "s", "the msg", base=sha, secrets={})
+    assert got is not None and seen == [(sha, "the msg")]
+    # F2: the pushed object set is exactly the scanned one
+    assert heads == [got] and git("rev-parse", "refs/heads/agent/p/s", cwd=bare) == got
 
 
 def test_scan_failure_pushes_nothing(

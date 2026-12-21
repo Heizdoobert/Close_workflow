@@ -279,6 +279,7 @@ class _Ctx:
         self.quota_retries = 0
         self.quota_paused_s = 0.0
         self.held = False
+        self.parent_done = threading.Event()  # set while the top-level job's children are only being joined
 
     def fresh_budget(self) -> StepBudget:
         s = self.step
@@ -444,8 +445,19 @@ def _run_child(ctx: _Ctx, parent: Job, req: ch.ChildRequest) -> None:
             if ctx.abort:
                 return
             held = ctx.slots.try_acquire(req.tier)
-            if not held:
-                ctx.cfg.sleep(SLOT_POLL)
+            if held:
+                break
+            if ctx.parent_done.is_set():  # nobody is waiting for this child any more
+                ctx.ev("job_failed", cid, "CHILD_CANCELLED: parent ended")
+                return
+            with ctx.lock:  # a slot wait must not outlive wall_time
+                over = ctx.budget.exceeded(ctx.cfg.clock()) if ctx.abort is None else None
+                if over:
+                    ctx.abort, ctx.abort_why = "budget", over
+            if ctx.abort:
+                ctx.kill_all()
+                return
+            ctx.cfg.sleep(SLOT_POLL)
         ws = _clone(ctx, cid)
         job = _mkjob(ctx, cid, 1, req.tier, ws, req.brief, None)
         ctx.ev("job_start", cid, "child of %s tier=%s" % (parent.job_id, req.tier))
@@ -553,6 +565,7 @@ def _top(ctx: _Ctx, ws: Path) -> str:
     step, cfg = ctx.step, ctx.cfg
     job_id, brief, resume_of, k = step.id, step.brief, None, 0
     while True:
+        ctx.parent_done.clear()
         job = _mkjob(ctx, job_id, 0, step.model, ws, brief, resume_of)
         ctx.ev("job_start", job_id, "tier=%s resume_of=%s" % (step.model, resume_of))
         ctx.run.live[step.id] = "RUNNING"
@@ -565,6 +578,7 @@ def _top(ctx: _Ctx, ws: Path) -> str:
             ctx.ev("job_failed", job_id, "FAILED_WORKER: spawn: " + type(e).__name__)
             return "FAILED_WORKER"
         reason, rc, tail = _drive(ctx, job, proc)
+        ctx.parent_done.set()
         for t in list(ctx.threads):
             t.join()
         fail, names, dest = _copy_reports(ctx, job)

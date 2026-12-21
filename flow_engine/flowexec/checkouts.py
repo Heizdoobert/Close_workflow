@@ -113,17 +113,17 @@ def _bounded(f: IO[bytes], size: int) -> Callable[[int], bytes]:
     return read
 
 
-def scan_push(workspace: Path, base: str, secrets: Mapping[str, bytes]) -> None:
-    """Raise ``SecretHit`` (names only) if any object new since ``base`` holds a secret value.
+def scan_push(workspace: Path, base: str, head: str, secrets: Mapping[str, bytes]) -> None:
+    """Raise ``SecretHit`` (names only) if any object in ``base..head`` holds a secret value.
 
     Scans the path names and the raw content of every object in ``base..HEAD`` (blobs,
-    trees, commits, so intermediate commits and commit messages too), one at a time in
+    trees, commits, so intermediate commits and commit messages too; ``head`` is the commit id to be pushed), one at a time in
     ``SCAN_CHUNK`` pieces. Any git error or short read raises OSError/CalledProcessError.
     """
-    if not SHA_RE.fullmatch(base):
+    if not SHA_RE.fullmatch(base) or not SHA_RE.fullmatch(head):
         raise ValueError("bad_sha")
     listing = subprocess.run(
-        _argv(["rev-list", "--objects", base + "..HEAD"], [workspace]),
+        _argv(["rev-list", "--objects", base + ".." + head], [workspace]),
         cwd=str(workspace), env=_env(), check=True,
         capture_output=True, stdin=subprocess.DEVNULL,
     ).stdout  # fmt: skip
@@ -143,10 +143,10 @@ def scan_push(workspace: Path, base: str, secrets: Mapping[str, bytes]) -> None:
         for oid in oids:
             proc.stdin.write(oid + b"\n")
             proc.stdin.flush()
-            head = proc.stdout.readline().split()
-            if len(head) != 3 or head[0] != oid:
+            hdr = proc.stdout.readline().split()
+            if len(hdr) != 3 or hdr[0] != oid:
                 raise OSError("cat-file: no such object")
-            hits |= scan_stream(_bounded(proc.stdout, int(head[2])), secrets)
+            hits |= scan_stream(_bounded(proc.stdout, int(hdr[2])), secrets)
             if proc.stdout.read(1) != b"\n":
                 raise OSError("cat-file: bad framing")
         proc.stdin.close()
@@ -193,11 +193,11 @@ def push_branch(
         ws, cwd=workspace,
     )  # fmt: skip
     sha = _git(["rev-parse", "HEAD"], ws, cwd=workspace).stdout.strip()
-    scan_push(workspace, base, secrets)  # a hit or a git error raises: nothing is pushed
+    scan_push(workspace, base, sha, secrets)  # a hit or a git error raises: nothing is pushed
     _git(
         ["push", "--no-verify",
          "--receive-pack=git -c core.hooksPath=/dev/null receive-pack",
-         str(staging), "HEAD:refs/heads/agent/%s/%s" % (plan_id, step_id)],
+         str(staging), "%s:refs/heads/agent/%s/%s" % (sha, plan_id, step_id)],
         [workspace, staging], cwd=workspace,
     )  # fmt: skip
     return sha
