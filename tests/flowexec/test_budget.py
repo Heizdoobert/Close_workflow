@@ -396,6 +396,12 @@ def test_quota_statusless_event_counts_only_on_nonzero_rc() -> None:
     assert detect_quota([line], 0, NOW) is None
 
 
+def test_quota_unknown_event_status_is_soft() -> None:
+    line = j(type="rate_limit_event", rate_limit_info={"status": "allowed_overage", "resetsAt": NOW + 3600})
+    assert detect_quota([line], 0, NOW) is None
+    assert detect_quota([line], 1, NOW) == Quota(NOW + 3600)
+
+
 def test_quota_allowed_events_never_turn_a_crash_into_quota() -> None:
     for status in ("allowed", "allowed_warning"):
         line = j(type="rate_limit_event", rate_limit_info={"status": status, "resetsAt": NOW + 60})

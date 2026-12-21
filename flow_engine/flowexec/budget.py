@@ -318,7 +318,7 @@ def _epoch(v: object, now: float) -> Optional[float]:
 
 
 def _scan(line: str, now: float) -> Tuple[bool, bool, Optional[float]]:
-    """(hard, soft, reset) for one line. hard = a real limit; soft = a status-less rate_limit_event (counts on rc != 0).
+    """(hard, soft, reset) for one line. hard = a real limit; soft = a rate_limit_event with a missing or unknown status (counts on rc != 0).
 
     allowed / allowed_warning events, a bare reset field and non-429 api_error_status are not
     markers: they occur in normal traffic and must not turn a crash into a quota wait.
@@ -342,10 +342,10 @@ def _scan(line: str, now: float) -> Tuple[bool, bool, Optional[float]]:
         objs.append(info)
     if obj.get("type") == "rate_limit_event":
         status = (info if isinstance(info, dict) else obj).get("status")
-        if not isinstance(status, str):
-            soft = True
-        elif status.lower() not in _SOFT_STATUS:
+        if isinstance(status, str) and status.lower() == "rejected":
             hard = True
+        else:  # allowed*, unknown or missing: a routine status must not become a quota wait
+            soft = not (isinstance(status, str) and status.lower() in _SOFT_STATUS)
     for o in objs:
         if o.get("at_limit") is True or o.get("api_error_status") in (429, "429"):
             hard = True
@@ -375,7 +375,7 @@ def detect_quota(lines: Sequence[str], rc: int, now: float) -> Optional[Quota]:
     """A Quota if the output shows a 429/quota stop, else None (S-4: no quota-specific exit code).
 
     A hard marker (rejected rate_limit_event, at_limit, api_error_status 429, rate_limit_error,
-    "usage limit reached") is enough. A rate_limit_event with no status is a soft marker and
+    "usage limit reached") is enough. A rate_limit_event with a missing or unknown status is soft and
     counts only when ``rc`` is non-zero. Allowed events and bare reset fields are ignored. The
     reset comes from the latest hard line, else the latest soft one.
     """
