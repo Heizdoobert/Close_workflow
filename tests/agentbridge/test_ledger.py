@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import stat
 import threading
 from pathlib import Path
@@ -131,3 +132,29 @@ def test_verify_rejects_seq_gap_and_events_reads_lines(tmp_path: Path) -> None:
         verify(f, P)
     assert [e["seq"] for e in events(f)] == [1, 3]
     assert events(tmp_path / "missing.jsonl") == []
+
+
+def test_text_cut_mid_character_and_umask(tmp_path: Path) -> None:
+    f = tmp_path / "l.jsonl"
+    old = os.umask(0o077)
+    try:
+        ev = Ledger(f, P).append("open", text="a" + "é" * 150)
+    finally:
+        os.umask(old)
+    assert len(ev["text"].encode()) == 199 and stat.S_IMODE(f.stat().st_mode) == 0o644
+
+
+def test_symlink_ledger_refused_and_verify_checks_schema(tmp_path: Path) -> None:
+    (tmp_path / "x").write_text("")
+    f = tmp_path / "l.jsonl"
+    f.symlink_to(tmp_path / "x")
+    with pytest.raises(OSError):
+        Ledger(f, P).append("open")
+    assert (tmp_path / "x").read_text() == ""
+    g = tmp_path / "g.jsonl"
+    prev = P
+    bad = {"seq": 1, "ts": 1.0, "type": "bogus", "text": "", "prev_sha256": prev}
+    g.write_bytes(json.dumps(bad, sort_keys=True, separators=(",", ":")).encode() + b"\n")
+    with pytest.raises(LedgerError) as e:
+        verify(g, P)  # chain is fine, the type is not
+    assert e.value.seq == 1
