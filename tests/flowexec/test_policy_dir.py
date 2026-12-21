@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import shlex
 from pathlib import Path
@@ -99,3 +100,24 @@ def test_host_policy_consistent() -> None:
     assert "/run/flowexec/handover_only" in (HOST / "hooks/handover_only.py").read_text()
     assert "Agent" in s["permissions"]["deny"]
     assert json.loads((HOST / "managed-mcp.json").read_text())["mcpServers"] == {}
+
+
+def test_check_source_default_allow_is_empty() -> None:
+    # a default is bound at def time, so the monkeypatched tests above cannot see it change
+    assert inspect.signature(worker_sandbox._check_source).parameters["allow"].default == ()
+
+
+@pytest.mark.skipif(not HOST.exists(), reason="B1 policy dir not installed")
+@pytest.mark.parametrize("field", ["workspace", "ctl", "policy_dir"])
+def test_real_policy_dir_only_allowed_as_policy_dir(tmp_path: Path, monkeypatch: Any, field: str) -> None:
+    kw = setup(tmp_path, monkeypatch)
+    monkeypatch.undo()  # the real _FORBIDDEN_SRC and _POLICY_OK
+    with pytest.raises(SandboxError):
+        worker_sandbox._check_source(Path(worker_sandbox.POLICY_DIR))
+    kw["policy_dir"] = HOST
+    if field == "policy_dir":
+        build_argv(WorkerSpec(**kw))
+        return
+    kw[field] = HOST
+    with pytest.raises(SandboxError):
+        build_argv(WorkerSpec(**kw))

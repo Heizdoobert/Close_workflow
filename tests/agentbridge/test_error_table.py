@@ -343,6 +343,20 @@ def test_row_12_ledger_corrupt_no_further_step(tmp_path: Path) -> None:
     assert run_plan(run, cfg, Slots(cfg.caps)) == {"a": "LEDGER_CORRUPT", "b": "NOT_RUN"}
     assert not spawn(cfg).started and agent_refs(cfg) == []
     assert not workdir(cfg, sha, "a").exists()
+    # tampered while a runs (an early line: appends only check the last): a is DONE, the
+    # per-step verify in front of b is what stops it
+    sp = FakeSpawner()
+    cfg2, sha2 = approved(tmp_path / "mid", {"steps": [step("a"), step("b", ["a"])]}, spawner=sp)
+    led2 = cfg2.bridge / "reports" / "demo" / "ledger.jsonl"
+
+    def tamper() -> str:
+        first, rest = led2.read_bytes().split(b"\n", 1)
+        led2.write_bytes(first.replace(b"decision", b"DECISION") + b"\n" + rest)
+        return ""
+
+    sp.script = {"a": worker(lines=[tamper])}
+    assert go(cfg2, sha2) == {"a": "DONE", "b": "LEDGER_CORRUPT"}
+    assert [j.job_id for j in sp.started] == ["a"]
 
 
 # ---- rows 13-16: worker, sandbox, secret, cleanup --------------------------------
