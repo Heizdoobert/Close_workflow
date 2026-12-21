@@ -4,6 +4,7 @@ Reward is the exit code of each task's accept.sh (0 = pass). Output goes to harn
 '''
 import json
 import math
+import ntpath
 import os
 import re
 import shutil
@@ -18,6 +19,7 @@ from flow_engine import agents, sandbox, secrets
 BENCH = Path('harness') / 'bench'
 RUNS = Path('harness') / 'runs'
 MANIFEST = Path('harness') / 'manifest'
+REPLAYS = Path('harness') / 'replay'
 
 COMPONENTS = {
     'prompts': ['flow_engine/method.py'],
@@ -34,12 +36,13 @@ class BenchError(Exception):
     pass
 
 
-SUBCOMMANDS = ('run', 'compare', 'analyze', 'change')
+SUBCOMMANDS = ('run', 'compare', 'analyze', 'change', 'replay')
 NEXT_ON_ERROR = {
     'run': 'NEXT: flow-task bench run',
     'compare': 'NEXT: flow-task bench compare',
     'analyze': 'NEXT: flow-task bench analyze',
     'change': 'NEXT: flow-task bench change --file <F> --evidence <E> --root <R> --fix <X> --predict <T|none> [--risk <T>]',
+    'replay': 'NEXT: flow-task bench replay <git-ref>',
 }
 
 
@@ -101,6 +104,70 @@ def _require_sandbox():
         raise BenchError('bench run needs a usable sandbox (bwrap or kiri); set FLOW_BENCH_UNSANDBOXED=1 to run without it')
 
 
+def _sandboxed():
+    return sandbox.available() is not None and os.environ.get('FLOW_GATE_SANDBOX') != '0'
+
+
+def exit_class(rc, sandboxed=True):
+    """Name an accept.sh exit code: pass, fail (1..123), timeout (124 or -1), killed (>=128 or a negative signal), no_sandbox."""
+    if rc == 0:
+        return 'pass'
+    if rc in (124, -1):
+        return 'timeout'
+    if rc >= 128 or rc < -1:
+        return 'killed'
+    if not sandboxed:
+        return 'no_sandbox'
+    return 'fail'
+
+
+def _abs_win(p):
+    """True for a drive-qualified or UNC absolute Windows path (rejects 'bash.exe', '.\\x', '\\x')."""
+    return bool(ntpath.splitdrive(p)[0]) and ntpath.isabs(p)
+
+
+def pick_bash(path_dirs, git_exe, is_file=os.path.isfile):
+    """Windows: the bash that runs accept.sh. Git Bash first (next to git), then a PATH bash.exe outside System32 and WindowsApps.
+
+    Those two hold WSL's launcher, which cannot run a script given a Windows path. Falls back to plain 'bash'.
+    Only absolute candidates count: shutil.which can return a path relative to cwd, and PATH may hold '.' or a relative entry.
+    """
+    if git_exe and _abs_win(git_exe):
+        cand = ntpath.join(ntpath.dirname(ntpath.dirname(git_exe)), 'bin', 'bash.exe')  # ...\Git\cmd\git.exe -> ...\Git\bin\bash.exe
+        if is_file(cand):
+            return cand
+    for d in path_dirs:
+        low = d.lower()
+        if not d or not _abs_win(d) or 'system32' in low or 'windowsapps' in low:
+            continue
+        cand = ntpath.join(d, 'bash.exe')
+        if is_file(cand):
+            return cand
+    return 'bash'
+
+
+def _bash():
+    if os.environ.get('FLOW_BASH'):
+        return os.environ['FLOW_BASH']
+    if os.name != 'nt':
+        return 'bash'
+    return pick_bash(os.environ.get('PATH', '').split(os.pathsep), shutil.which('git'))
+
+
+def _accept(accept_path, repo, home):
+    """Run one accept.sh in repo (claude=False sandbox when usable). Returns (rc, output, exit_class); rc -1 = timeout."""
+    sandboxed = _sandboxed()
+    bash = _bash()
+    argv = sandbox.wrap([bash, accept_path], str(repo), claude=False) if sandboxed else [bash, accept_path]
+    env = {'PATH': os.environ.get('PATH', ''), 'HOME': str(home), 'LANG': 'C.UTF-8'}
+    try:
+        p = subprocess.run(argv, cwd=str(repo), capture_output=True, text=True, timeout=300, env=env)
+        rc, out = p.returncode, (p.stdout or '') + (p.stderr or '')
+    except subprocess.TimeoutExpired:
+        rc, out = -1, 'accept.sh timeout'
+    return rc, out, exit_class(rc, sandboxed)
+
+
 def run_task(task_dir, n):
     _require_sandbox()
     tmp = tempfile.mkdtemp(prefix='bench-')
@@ -116,19 +183,10 @@ def run_task(task_dir, n):
                                      trace)
         latency_ms = int((time.monotonic() - t0) * 1000)
         _relative_events(events, repo)
-        accept_path = str((task_dir / 'accept.sh').resolve())
-        argv = sandbox.wrap(['bash', accept_path], str(repo), claude=False) if sandbox.available() is not None and os.environ.get('FLOW_GATE_SANDBOX') != '0' else ['bash', accept_path]
-        env = {'PATH': os.environ.get('PATH', ''), 'HOME': tmp, 'LANG': 'C.UTF-8'}
-        try:
-            p = subprocess.run(argv, cwd=str(repo), capture_output=True, text=True, timeout=300, env=env)
-            rc = p.returncode
-            out = (p.stdout or '') + (p.stderr or '')
-        except subprocess.TimeoutExpired:
-            rc = -1
-            out = 'accept.sh timeout'
+        rc, out, cls = _accept(str((task_dir / 'accept.sh').resolve()), repo, tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    return {'reward': 1 if rc == 0 else 0, 'accept_exit': rc, 'cost_usd': round(cost, 6), 'tokens': tok, 'ok': res.ok,
+    return {'reward': 1 if rc == 0 else 0, 'accept_exit': rc, 'exit_class': cls, 'cost_usd': round(cost, 6), 'tokens': tok, 'ok': res.ok,
             'error': (res.error or '')[:200], 'backend': res.backend, 'out': out[-2000:], 'trace': trace, 'events': events,
             'turns': _max_turn(events), 'denied': sum(1 for ev in events if ev.get('denied') is True),
             'latency_ms': latency_ms, 'claims_verified': bool(res.ok) == (rc == 0)}
@@ -181,6 +239,60 @@ def cmd_run(rest):
         (run_dir / 'results.json').write_text(json.dumps({'run': n, 'complete': complete, 'tasks': results}, ensure_ascii=False, indent=2), encoding='utf-8')
     print('NEXT: flow-task bench compare')
     return 0
+
+
+REPLAY_USAGE = 'usage: flow-task bench replay <git-ref>'
+
+
+def _ref_sha(ref):
+    p = subprocess.run(['git', 'rev-parse', '--verify', '--quiet', ref + '^{commit}'], capture_output=True, text=True)
+    if p.returncode != 0:
+        raise BenchError(f'unknown git ref: {ref}')
+    return p.stdout.strip()
+
+
+def _ref_tree(sha, dest):
+    """Extract harness/bench and tests/ as committed at sha (git archive: worktree edits never reach it)."""
+    paths = ['harness/bench']
+    if subprocess.run(['git', 'cat-file', '-e', sha + ':tests'], capture_output=True).returncode == 0:
+        paths.append('tests')
+    p = subprocess.run(['git', 'archive', '--format=tar', sha, '--'] + paths, capture_output=True)
+    if p.returncode != 0:
+        raise BenchError('git archive failed: ' + (p.stderr or b'').decode('utf-8', 'replace').strip()[:200])
+    dest.mkdir(parents=True, exist_ok=True)
+    subprocess.run(['tar', '-x', '-C', str(dest)], input=p.stdout, check=True)
+
+
+def cmd_replay(rest):
+    """Re-run the bench acceptance commands as committed at <ref>, against the current worktree, without any LLM."""
+    if len(rest) != 1 or rest[0].startswith('-'):
+        raise BenchError(REPLAY_USAGE)
+    sha = _ref_sha(rest[0])
+    _require_sandbox()
+    tmp = Path(tempfile.mkdtemp(prefix='replay-'))
+    results = {}
+    try:
+        ref_dir = tmp / 'ref'
+        _ref_tree(sha, ref_dir)
+        bench_dir = ref_dir / 'harness' / 'bench'
+        todo = sorted(d for d in bench_dir.glob('*') if (d / 'task.md').is_file() and (d / 'accept.sh').is_file()) if bench_dir.is_dir() else []
+        if not todo:
+            raise BenchError(f'no bench tasks in harness/bench at {sha[:12]}')
+        repo = tmp / 'repo'
+        _copy_tracked(repo)
+        shutil.rmtree(repo / 'tests', ignore_errors=True)  # the tests the ref's accept.sh sees are the committed ones
+        if (ref_dir / 'tests').is_dir():
+            shutil.copytree(ref_dir / 'tests', repo / 'tests')
+        for d in todo:
+            rc, out, cls = _accept(str(d / 'accept.sh'), repo, tmp)
+            results[d.name] = {'accept_exit': rc, 'exit_class': cls, 'reward': 1 if rc == 0 else 0}
+            print(f"replay {d.name} rc={rc}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    REPLAYS.mkdir(parents=True, exist_ok=True)
+    (REPLAYS / f'{sha}.json').write_text(json.dumps({'ref': sha, 'tasks': results}, indent=2, ensure_ascii=False), encoding='utf-8')
+    print('NEXT: flow-task bench run')
+    return 0 if all(item['reward'] == 1 for item in results.values()) else 1
 
 
 CHANGE_USAGE = 'usage: flow-task bench change --file F [--file G] --evidence E --root R --fix X --predict T1,T2|none [--risk T1,T2]'
@@ -538,10 +650,10 @@ def cmd_analyze(rest):
 def main(rest):
     sub = rest[0] if rest else ''
     if sub not in SUBCOMMANDS:
-        print('usage: flow-task bench run | compare | analyze | change --file F --evidence E --root R --fix X --predict T1,T2|none [--risk T1,T2]')
+        print('usage: flow-task bench run | compare | analyze | replay <ref> | change --file F --evidence E --root R --fix X --predict T1,T2|none [--risk T1,T2]')
         print('NEXT: flow-task bench run')
         return 1
-    fn = {'run': cmd_run, 'compare': cmd_compare, 'analyze': cmd_analyze, 'change': cmd_change}[sub]
+    fn = {'run': cmd_run, 'compare': cmd_compare, 'analyze': cmd_analyze, 'change': cmd_change, 'replay': cmd_replay}[sub]
     try:
         return fn(rest[1:])
     except (BenchError, OSError, ValueError, KeyError, AttributeError, TypeError, OverflowError) as e:

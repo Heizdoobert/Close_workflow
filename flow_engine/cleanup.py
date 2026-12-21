@@ -18,7 +18,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import cast
 
-from flow_engine import engine
+from flow_engine import engine, plan
 
 PLAN_DONE_STATUSES = ("done", "rejected")  # only these are archived; running/awaiting_approval/partial/failed are sacred
 PLAN_AGE_DAYS = 30
@@ -81,6 +81,17 @@ def scan_plans(plans_dir: str | Path | None = None, older_than_days: float = PLA
     return out
 
 
+def _run_lock_held(plan_dir: Path) -> bool:
+    """True while a live runner holds the plan's run.lock (the same test plan.clean() uses)."""
+    if not (plan_dir / "run.lock").exists():
+        return False
+    held = engine.try_lock(plan_dir / "run.lock")
+    if held is None:
+        return True
+    held.close()
+    return False
+
+
 def scan_logs(logs_dir: str | Path | None = None, older_than_days: float = LOG_AGE_DAYS, now: float | None = None) -> tuple[list[Path], list[Path]]:
     """Old log files and journal jsonl files. Returns (log_files, journal_files)."""
     logs_dir = Path(logs_dir) if logs_dir else engine.LOGS
@@ -89,6 +100,9 @@ def scan_logs(logs_dir: str | Path | None = None, older_than_days: float = LOG_A
     plans_dir = engine.ROOT / "plans"
     if plans_dir.is_dir():
         for j in sorted(plans_dir.glob("*/journal/*.jsonl")):
+            # a live runner's journal is never archived; its .lock sibling is not a candidate (glob is *.jsonl)
+            if _run_lock_held(j.parent.parent):
+                continue
             if _mtime_days(j, now) >= older_than_days:
                 journal_files.append(j)
     return log_files, journal_files
@@ -107,10 +121,23 @@ def run(apply: bool = False, plan_age_days: float = PLAN_AGE_DAYS, log_age_days:
         lines.append("DRY-RUN: nothing moved. Re-run with --apply to archive.")
         return lines
     if plans:
+        for d, _, _ in plans:
+            try:
+                plan.discard_worktrees(d)  # its step worktrees live in the worktree cache, not in the plan dir; before the archive: the pinned wt_root is read from state.json
+            except Exception as e:  # one bad plan (a pin that cannot be used, a repo gone) must not abort the whole run
+                engine.log(json.dumps({"ts": engine.now(), "event": "cleanup_worktrees_failed", "plan": d.name, "error": f"{type(e).__name__}: {e}"[:200]}))
         out = _archive([d for d, _, _ in plans], engine.ROOT / "plans_archive", "plans")
         lines.append(f"archived {len(plans)} plans -> {out}")
     if log_files or journal_files:
         out = _archive(log_files + journal_files, engine.ROOT / "logs_archive", "logs")
+        for j in journal_files:  # the .lock sibling (journal.append) has no content: remove it with its journal
+            # Windows: another process may still hold the .lock open -> PermissionError. Skip it, the journal is already archived.
+            # ponytail: a runner that starts during the run.lock probe in _run_lock_held gets "already running", the same
+            # narrow window as plan.clean(); no extra lock is taken here.
+            try:
+                j.with_name(j.name + ".lock").unlink(missing_ok=True)
+            except OSError:
+                pass
         lines.append(f"archived {len(log_files) + len(journal_files)} log/journal files -> {out}")
     if not plans and not log_files and not journal_files:
         lines.append("nothing to clean")

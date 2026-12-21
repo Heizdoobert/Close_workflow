@@ -19,16 +19,18 @@ jobs:
           # pyproject requires-python is >=3.9; ubuntu-latest no longer ships 3.9
           - { os: ubuntu-22.04, python: "3.9" }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20  # a hung test (seen once on Windows, >30 min) fails the job instead of sitting silently
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with: { python-version: "${{ matrix.python }}" }
-      - run: pip install -e . pytest
+      - run: pip install "uv==0.13.6"  # pinned to the local version that wrote uv.lock (lock revision 5)
+      - run: uv sync --frozen --extra test
       - name: pytest
         shell: bash
         run: |
           set -o pipefail
-          pytest -q 2>&1 | tee pytest.log
+          uv run --frozen --extra test pytest -q 2>&1 | tee pytest.log
       # Temporary diagnostics: turn failures into check-run annotations so they can be
       # read without the (auth-only) job log endpoint. Revert with the fix.
       - name: annotate pytest failures
@@ -55,7 +57,29 @@ jobs:
         shell: bash
         # Audit R1: batch 1 adds the leaf modules with a clean transitive closure.
         # auditlog/cleanup/triage join once engine.py is strict-clean.
-        run: mypy flow_engine/secrets.py flow_engine/claims.py flow_engine/cost.py flow_engine/apiprice.py flow_engine/result.py flow_engine/apilog.py flow_engine/resp.py flow_engine/notify.py flow_engine/method.py flow_engine/plantokens.py flow_engine/planprompts.py
+        run: mypy flow_engine/secrets.py flow_engine/claims.py flow_engine/cost.py flow_engine/apiprice.py flow_engine/result.py flow_engine/apilog.py flow_engine/resp.py flow_engine/notify.py flow_engine/method.py flow_engine/plantokens.py flow_engine/planprompts.py flow_engine/backend_config.py flow_engine/planbase.py
+
+  ruff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.12" }
+      - run: pip install "ruff==0.17.6"
+      - name: Ruff (whole repository)
+        run: ruff check .
+
+  repro:
+    # Reproducible wheel: two builds of HEAD in fresh dirs must have the same sha256 (scripts/repro_build.sh).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.12" }
+      - run: pip install build setuptools
+      - name: reproducible wheel
+        shell: bash
+        run: bash scripts/repro_build.sh
 
   secrets:
     runs-on: ubuntu-latest

@@ -152,3 +152,35 @@ def test_cleanup_dry_run_changes_nothing(fake_root):
     cleanup.run(apply=False)
     assert sorted(p.name for p in (fake_root / "plans").iterdir()) == before
     assert not (fake_root / "plans_archive").exists()
+
+
+def test_cleanup_removes_the_journal_lock_with_its_journal(fake_root):
+    old = time.time() - 20 * 86400
+    j = fake_root / "plans" / "p1" / "journal" / "s1.jsonl"
+    j.parent.mkdir(parents=True)
+    j.write_text("{}\n", encoding="utf-8")
+    lk = j.with_name(j.name + ".lock")
+    lk.write_bytes(b"")
+    for p in (j, lk):
+        os.utime(p, (old, old))
+    cleanup.run(apply=True)
+    assert not j.exists() and not lk.exists()
+
+
+def test_cleanup_keeps_journal_and_lock_of_a_running_plan(fake_root):
+    from flow_engine import engine
+    old = time.time() - 20 * 86400
+    d = fake_root / "plans" / "p-run"
+    (d / "journal").mkdir(parents=True)
+    j = d / "journal" / "s1.jsonl"
+    j.write_text("{}\n", encoding="utf-8")
+    lk = j.with_name(j.name + ".lock")
+    lk.write_bytes(b"")
+    for p in (j, lk, d):
+        os.utime(p, (old, old))
+    run_lock = engine.try_lock(d / "run.lock")  # the runner of a live plan holds this
+    try:
+        cleanup.run(apply=True)
+    finally:
+        run_lock.close()
+    assert j.exists() and lk.exists()

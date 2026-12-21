@@ -11,6 +11,8 @@ import os
 import re
 import subprocess
 
+from flow_engine.claims import CITE
+
 TEXT_SKIP = re.compile(r"(?i)\.(md|rst|txt|json|lock)$")  # prose and data mention these words legitimately
 DEPS = re.compile(r"(?i)(^|/)(requirements[^/]*\.txt|pyproject\.toml|package(-lock)?\.json|yarn\.lock|pnpm-lock\.yaml|Pipfile(\.lock)?|poetry\.lock|go\.(mod|sum)|Cargo\.(toml|lock))$")
 SQL = r"(?i)^(?=.*(execute|query|cursor|\bsql))(?=.*\b(select\s.+\sfrom|insert\s+into|delete\s+from|update\s+\w+\s+set)\b).*(\{[^}]*\}|[\"']\s*\+|\.format\()"
@@ -120,7 +122,6 @@ def _py_findings(f, src, nums, hard, soft):
                         soft.append(f"{f}:{n.lineno} unused import {name}")
 
 
-CITE = re.compile(r"(?<![\w/.:-])((?:[\w.-]+/)*[\w.-]+\.(?:py|sh|js|ts|tsx|json|toml|ya?ml|md|txt|cfg|ini|html|css|go|rs|java|rb|php)):(\d+)\b")
 PIN = re.compile(r"(?<![\w.-])([A-Za-z][\w.-]*)==(\d[\w.+!-]*)")
 MANIFEST = re.compile(r"(?i)\.(txt|toml|cfg|lock|in|json|ya?ml)$")
 

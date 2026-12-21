@@ -17,6 +17,10 @@ HERE = Path(__file__).parent
 
 def launcher(d, script):
     import stat
+    if os.name == "nt":  # Windows cannot exec a #!/bin/sh file: a .cmd shim runs the same interpreter (CreateProcess runs batch files)
+        w = Path(d) / (Path(script).stem + ".cmd")
+        w.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+        return str(w)
     w = Path(d) / (Path(script).stem + ".sh")
     w.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
     w.chmod(w.stat().st_mode | stat.S_IEXEC)
@@ -218,7 +222,7 @@ def test_gemini_parent_only_plans_and_decides_every_hands_on_call_runs_on_gpt_os
     assert [c for c in env.calls() if c[0] == "review"] == [["review", "scouted"]]
     st = json.loads((env.home / "plans" / pid / "state.json").read_text())
     assert st["scout"] == {"status": "ok", "facts": [{"file": "a.py", "line": 1, "quote": "value = 1", "note": "the constant"}], "dropped": 2}  # only the quote that is really in the file
-    assert [(c["role"], c["backend"]) for c in st["calls"]] == [("map", f"agy:{HYD}"), ("planner", f"agy:{gem}"), ("step:s1", f"agy:{HYD}"), ("step:s2", f"agy:{HYD}"), ("scout", f"agy:{HYD}"), ("review", f"agy:{gem}")]
+    assert [(c["role"], c["backend"]) for c in st["calls"]] == [("map", f"agy:{HYD}"), ("planner", f"agy:{gem}"), ("step:s1", f"agy:{HYD}"), ("step:s2", f"agy:{HYD}"), ("scout", f"agy:{HYD}"), ("review", f"agy:{gem}"), ("claims", "agy:gemini-3.8-flash-low")]
     assert "| scout | agy:gemini-4-hydrogen-xhigh | 1 | 7 |" in (env.home / "plans" / pid / "report.md").read_text()
     for k, v in st["tokens"].items():  # the totals count the map and planner calls too: they agree with the ledger rows
         assert v == sum(c.get(k, 0) for c in st["calls"]), k
@@ -727,6 +731,22 @@ def test_a_runner_that_cannot_start_fails_the_plan_instead_of_leaving_it_approve
     assert st["status"] == "failed" and "runner could not start" in st["error"]  # not 'approved': recover() would respawn it forever
 
 
+def test_run_pins_wt_root_in_state_before_the_first_worktree(env, monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))  # the default root must not land in the real ~/.cache
+    pid = _approved_not_started(env, monkeypatch)
+    real = plan.git
+
+    def crash_on_add(cwd, *a, **k):
+        if a[:2] == ("worktree", "add"):
+            raise RuntimeError("crash after the worktree dir was made")
+        return real(cwd, *a, **k)
+    monkeypatch.setattr(plan, "git", crash_on_add)
+    plan.run(pid)
+    st = json.loads((env.home / "plans" / pid / "state.json").read_text())
+    assert st["wt_root"] == str(tmp_path / "cache" / "flow" / "wt" / plan._engine_tag() / pid)
+    assert Path(st["wt_root"]).is_dir()  # the pin reached disk, and the dir was made after it
+
+
 def test_retry_after_clean_continues_on_the_kept_result_branch(env, monkeypatch):
     monkeypatch.setenv("FLOW_RETRIES", "0")
     two = [step("a", files=["a.py"], acc="grep -q GOOD a.py"), step("b", files=["b.py"], acc="test -f b.py")]
@@ -743,3 +763,46 @@ def test_retry_after_clean_continues_on_the_kept_result_branch(env, monkeypatch)
             break
         time.sleep(0.2)
     assert st["status"] == "done", st
+
+
+def test_plan_calls_carry_role_and_tag_for_the_api_policy_and_logs(env, monkeypatch):
+    """Opts.role/tag: step calls are role code with tag <plan>/<step>; planner and review are role general with the plan id."""
+    seen = []
+    real = plan.agents.call
+
+    def rec(chain, prompt, o, *a, **k):
+        seen.append((o.role, o.tag))
+        return real(chain, prompt, o, *a, **k)
+    monkeypatch.setattr(plan.agents, "call", rec)
+    env.script([step("s1", files=["a.py"], acc="test -f a.py")], {"s1": {"files": {"a.py": "1\n"}}})
+    pid = plan.create("g")
+    assert plan.approve(pid, wait_for=True) == "done"
+    assert ("general", pid) in seen                    # planner
+    assert ("code", f"{pid}/s1") in seen               # step
+    assert ("general", pid) in seen[1:]                # review or SHIP, after the step
+
+
+def test_forced_done_to_running_write_logs_one_invariant_line(env):
+    """Shadow check: a status move the table does not list is logged once; allowed moves log nothing."""
+    d = env.home / "plans" / "p9"
+    d.mkdir(parents=True)
+    (d / "state.json").write_text(json.dumps({"id": "p9", "status": "done"}))
+    plan._check_transition(d / "state.json", {"status": "running"})
+    log_file = env.home / "logs" / "flow_engine.log"
+    got = [json.loads(x) for x in log_file.read_text(encoding="utf-8").splitlines()]
+    assert len(got) == 1 and got[0]["event"] == "invariant" and got[0]["kind"] == "transition"
+    assert (got[0]["plan"], got[0]["from"], got[0]["to"]) == ("p9", "done", "running")
+    plan._check_transition(d / "state.json", {"status": "approved"})          # reopen: allowed
+    plan._check_transition(d / "state.json", {"status": "superseded"})        # load-time head check: allowed from anywhere
+    assert len(log_file.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_running_to_awaiting_approval_is_an_allowed_move(env):
+    """_await_manual moves a running plan back to awaiting_approval: the shadow table must list it (no invariant line)."""
+    d = env.home / "plans" / "p8"
+    d.mkdir(parents=True)
+    (d / "state.json").write_text(json.dumps({"id": "p8", "status": "running"}))
+    plan._check_transition(d / "state.json", {"status": "awaiting_approval"})
+    log_file = env.home / "logs" / "flow_engine.log"
+    events = [json.loads(x) for x in log_file.read_text(encoding="utf-8").splitlines()] if log_file.exists() else []
+    assert [e for e in events if e.get("event") == "invariant"] == []

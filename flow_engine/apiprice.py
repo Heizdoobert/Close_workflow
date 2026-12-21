@@ -8,6 +8,7 @@ FLOW_PRICE_ANTHROPIC_CLAUDE_HAIKU_5_5="1.0,0.1,1.25,5.0".
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from collections.abc import Mapping
@@ -30,6 +31,8 @@ def price_for(model: str) -> tuple[float, float, float, float] | None:
         if len(parts) != 4:
             raise ValueError(f"{_env_name(model)} needs 4 comma-separated numbers (input,cache_read,cache_create,output)")
         nums = [float(p) for p in parts]
+        if not all(math.isfinite(n) and n >= 0 for n in nums):  # nan/inf/negative would break the USD stop checks
+            raise ValueError(f"{_env_name(model)} needs finite prices >= 0 (input,cache_read,cache_create,output)")
         return (nums[0], nums[1], nums[2], nums[3])
     return PRICES.get(model)
 

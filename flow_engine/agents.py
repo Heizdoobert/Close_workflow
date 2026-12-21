@@ -23,9 +23,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from flow_engine import sandbox, secrets
+from flow_engine import filelock, sandbox, secrets
 from flow_engine.backend_config import backend_setting
-from flow_engine.cost import CostEstimator
+from flow_engine.cost import estimate_spent
 from flow_engine.result import (
     Result,  # now lives in flow_engine/result.py (leaf); api.py imports it directly — no more agents<->api cycle (audit C3)
 )
@@ -37,6 +37,8 @@ TRANSIENT = re.compile(
 
 READ_TOOLS = "Read,Grep,Glob"
 WRITE_TOOLS = "Read,Grep,Glob,Edit,Write,Bash"
+# C1: short system prompt for prompt-only claude calls (replaces the default one, measured 4976 -> 2628 cache_create tokens)
+PROMPT_ONLY_SYSTEM = "You are a careful reviewer. Follow the user's instructions exactly and answer only in the format they ask for."
 BASH_ALLOW = os.environ.get("FLOW_BASH_ALLOW", "Bash(python3:*) Bash(python:*) Bash(pytest:*) Bash(git status:*) Bash(git diff:*) Bash(ls:*) Bash(cat:*)")
 
 
@@ -68,7 +70,7 @@ def agy_default_model() -> str:
 
 
 # USD pricing for agy models lives in flow_engine/cost.py (PricingTable there is the single source of truth,
-# including the deliberately high fallback rate for a model not in the table).
+# a model not in the table has an unknown cost (None), never a guessed rate).
 
 
 @dataclass
@@ -79,11 +81,14 @@ class Opts:
     timeout: int = 600
     resume: str = ""
     on_group: object = None  # called with the agent's process group id right after it starts (plan.py records it for recover)
-    prompt_only: bool = False  # True: the prompt holds everything the call needs, no repo access. Only the api backend reads it (it has no tools)
+    prompt_only: bool = False  # True: the prompt holds everything the call needs, no repo access. claude gets no tools; the api backend has none either
+    read_repo: bool = False  # with prompt_only: claude keeps its read tools anyway (the interview is told to read the repo first)
     token_cap: int = 0  # api only: most tokens this call may spend (estimated input + max_tokens). 0 = no cap. CLI backends cannot be capped mid-call, so one running call can overshoot a plan's token budget
     events: object = None  # a list: claude runs with stream-json and appends each tool call as {step, turn, tool, file}. None: the json path, no events
     step: int = 0  # stamped on each recorded tool event
     budget_exhausted: object = None  # callback checks unrecorded usage against current plan balance
+    role: str = ""  # "code" (map, step, scout) or "general" (planner, review, SHIP): the api backend reads it for its role policy
+    tag: str = ""  # plan id, or "<plan>/<step>" on a step call: for logs and call records
 
 
 def claude_bin():
@@ -121,13 +126,7 @@ def _acquire_file_slot(n):
         for i in range(n):
             f = open(d / f"slot-{i}.lock", "a+")
             try:
-                if os.name == "nt":
-                    import msvcrt
-                    f.seek(0)
-                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                filelock.acquire(f, blocking=False)
                 return f
             except OSError:
                 f.close()
@@ -136,13 +135,7 @@ def _acquire_file_slot(n):
 
 def _release_file_slot(f):
     try:
-        if os.name == "nt":
-            import msvcrt
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(f, fcntl.LOCK_UN)
+        filelock.release(f)
     finally:
         f.close()
 
@@ -283,14 +276,27 @@ def _tool_result_text(content):
     return ""
 
 
+def _scratch_root(workdir):
+    """Temp root for the prompt-only scratch dir. A TMPDIR inside the worktree or the engine root would put that tree's
+    CLAUDE.md files back on claude's ancestor chain, so such a TMPDIR falls back to /tmp on POSIX."""
+    root = _engine_root() if _engine_root is not None else os.environ.get("FLOW_HOME") or Path(__file__).resolve().parent.parent
+    avoid = [Path(workdir).resolve(), Path(root).resolve()]
+    tmp = Path(tempfile.gettempdir()).resolve()
+    if sys.platform != "win32" and any(tmp == a or a in tmp.parents for a in avoid):
+        return "/tmp"  # ponytail: fixed /tmp, not a user-chosen temp root; add a scratch-root setting if /tmp is ever unusable
+    return str(tmp)
+
+
 def run_claude(model, prompt, o):
     backend = sandbox.available()
     exe = "claude" if backend == "kiri" else claude_bin()
     if not exe:
         return _fail("claude CLI not found (install it or set FLOW_CLAUDE)", f"claude:{model}", False)
     # ponytail: --setting-sources project + strict MCP + no slash commands cuts a ~125k-token session preamble to ~7k
+    # prompt-only: the prompt holds everything the call needs, so the CLI gets no tools ("" = none; checked against claude 2.1.346)
+    tools = "" if o.prompt_only and not o.read_repo else o.tools
     cmd = [exe, "-p", "--model", model, "--output-format", "json", "--no-session-persistence", "--max-budget-usd", f"{o.budget:.2f}",
-           "--setting-sources", "project", "--strict-mcp-config", "--disable-slash-commands", "--tools", o.tools]
+           "--setting-sources", "project", "--strict-mcp-config", "--disable-slash-commands", "--tools", tools]
     if os.environ.get("FLOW_CLAUDE_EFFORT"):  # low|medium|high|xhigh|max; unset = the CLI default
         cmd += ["--effort", os.environ["FLOW_CLAUDE_EFFORT"]]
     if "Edit" in o.tools or "Write" in o.tools or "Bash" in o.tools:
@@ -298,16 +304,25 @@ def run_claude(model, prompt, o):
     if isinstance(o.events, list):
         i = cmd.index("--output-format")
         cmd[i + 1:i + 2] = ["stream-json", "--verbose"]
-    if backend is not None:
-        cmd = sandbox.wrap(cmd, o.workdir)
-    else:
-        sandbox.warn_no_sandbox()
+    # C1: claude -p loads the CLAUDE.md files of its cwd's ancestors (~11K tokens under a worktree). A prompt-only call has no
+    # tools, so it runs from an empty scratch dir outside any repo; sandbox.wrap still binds the worktree as before.
+    scratch = None
     try:
-        p = _run(cmd, o, stdin=prompt)
+        if o.prompt_only and not o.read_repo:
+            cmd += ["--system-prompt", PROMPT_ONLY_SYSTEM]
+            scratch = tempfile.mkdtemp(prefix="flow-prompt-", dir=_scratch_root(o.workdir))
+        if backend is not None:
+            cmd = sandbox.wrap(cmd, o.workdir)
+        else:
+            sandbox.warn_no_sandbox()
+        p = _run(cmd, replace(o, workdir=scratch) if scratch else o, stdin=prompt)
     except subprocess.TimeoutExpired:
         return _fail(f"timeout after {o.timeout}s", f"claude:{model}", True)
     except OSError as e:
         return _fail(str(e), f"claude:{model}", False)
+    finally:
+        if scratch is not None:  # removed on every path, including a non-OSError from sandbox.wrap
+            shutil.rmtree(scratch, ignore_errors=True)
     if isinstance(o.events, list):
         r = None
         turn = 0
@@ -403,12 +418,12 @@ def run_agy(model, prompt, o):
     tokens = {"input_tokens": u.get("input_tokens", 0), "cache_read": u.get("cache_read_tokens", 0), "cache_create": 0, "output_tokens": u.get("output_tokens", 0),
                   "thinking": u.get("thinking_tokens", 0)}
     sid = r.get("conversation_id", "") or o.resume
-    cost = CostEstimator().estimate(model, tokens)  # agy reports tokens, not dollars: the cost is estimated from the pricing table in cost.py
+    cost = estimate_spent(model, tokens)  # agy reports tokens, not dollars: estimated from cost.py. None = unknown (unpriced or malformed price): the call is already paid, so never raise here
     if r.get("status") != "SUCCESS":
         res = _fail(f"{r.get('status')}: {r.get('response', '')}", name)
         res.session, res.tokens, res.cost = sid, tokens, cost
         return res
-    if cost > o.budget:
+    if cost is not None and cost > o.budget:  # an unknown cost cannot be checked against the USD cap; the token budget still applies
         return Result(False, error=f"agy budget exceeded: estimated ${cost:.4f} > budget ${o.budget:.2f}", cost=cost, tokens=tokens,
                       backend=name, session=sid, over_budget=True)
     return Result(True, r.get("response", ""), cost, tokens, backend=name, session=sid)
@@ -633,7 +648,7 @@ def call(chain, prompt, o, trace=None, sleep=time.sleep):
     base, cap = float(os.environ.get("FLOW_BACKOFF_BASE", "2")), float(os.environ.get("FLOW_BACKOFF_CAP", "30"))
     pin_cap = float(os.environ.get("FLOW_PIN_BACKOFF_CAP", "60"))
     trace = trace if trace is not None else []
-    spent, tokens, last = 0.0, {}, Result(False, error="no backend configured")
+    spent, tokens, last, unknown = 0.0, {}, Result(False, error="no backend configured"), 0
     for i, raw in enumerate(chain):
         pinned, prefer = raw.endswith("!"), raw.endswith("+")
         spec = raw.rstrip("!+")
@@ -650,7 +665,7 @@ def call(chain, prompt, o, trace=None, sleep=time.sleep):
             if o.budget_exhausted and o.budget_exhausted(tokens):
                 trace.append({"t": time.time(), "backend": spec, "attempt": attempt + 1, "ok": False, "transient": False,
                               "action": "token budget exhausted", "error": "plan token budget used up"})
-                return Result(False, error="plan token budget used up", backend=spec, budget=True), spent, tokens
+                return Result(False, error="plan token budget used up", backend=spec, budget=True, unknown_cost=unknown), spent, tokens
             if attempt == 0:
                 if name == "claude" and not model:
                     model = backend_setting("FLOW_CLAUDE_MODEL", "claude_model")
@@ -658,20 +673,22 @@ def call(chain, prompt, o, trace=None, sleep=time.sleep):
                     try:
                         model = _confirm_model(name, model)
                     except (ValueError, EOFError, OSError) as exc:
-                        return Result(False, error=str(exc), backend=spec), spent, tokens
+                        return Result(False, error=str(exc), backend=spec, unknown_cost=unknown), spent, tokens
                     spec = f"{name}:{model}"
             res = fn(model or None, prompt_now, oo)
-            spent += res.cost
+            spent += res.cost or 0.0  # an unknown cost (None) adds nothing here; cost.warn_unknown logged it
+            if res.cost is None:
+                unknown += 1
             for k, v in res.tokens.items():
                 tokens[k] = tokens.get(k, 0) + v
             ev = {"t": time.time(), "backend": spec, "attempt": attempt + 1, "ok": res.ok, "error": res.error[:200], "transient": res.transient}
             last = res
             if res.ok:
                 trace.append({**ev, "action": "done"})
-                return res, spent, tokens
+                return replace(res, unknown_cost=unknown), spent, tokens
             if res.over_budget:  # the budget is the limit, not the backend: no retry and no fallback
                 trace.append({**ev, "action": "over budget: stop"})
-                return last, spent, tokens
+                return replace(last, unknown_cost=unknown), spent, tokens
             permanent = PERMANENT.search(res.error) is not None and not res.transient
             # pinned/preferred: any error that a retry could cure is retried; others only when transient
             retryable = (res.transient or (pinned or prefer)) and not permanent
@@ -688,10 +705,10 @@ def call(chain, prompt, o, trace=None, sleep=time.sleep):
                 continue
             if res.budget:
                 trace.append({**ev, "action": "token budget used up: no fallback to a backend that cannot be capped"})
-                return last, spent, tokens
+                return replace(last, unknown_cost=unknown), spent, tokens
             if pinned:
                 trace.append({**ev, "action": "pinned model: no fallback to another model" + (" (permanent error)" if permanent else " (retries exhausted)")})
-                return last, spent, tokens
+                return replace(last, unknown_cost=unknown), spent, tokens
             trace.append({**ev, "action": "fallback to next backend" if i < len(chain) - 1 else "give up"})
             break
-    return last, spent, tokens
+    return replace(last, unknown_cost=unknown), spent, tokens

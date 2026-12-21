@@ -1,6 +1,6 @@
 """plan -> human approval -> sub-agents in isolated git worktrees (parallel where independent) -> evidence report.
 
-Layout, per plan: <ROOT>/plans/<pid>/{plan.json, plan.md, state.json, STATUS.md, run.log, run.lock, report.md, report.json, journal/, wt/}
+Layout, per plan: <ROOT>/plans/<pid>/{plan.json, plan.md, state.json, STATUS.md, run.log, run.lock, report.md, report.json, journal/}; worktrees in wt_base()/<engine tag>/<pid>/ (see wt_root)
 Git: branch flow/<pid> holds the merged result; each step works on flowstep/<pid>/<step> in its own worktree and is merged
 only after its gates and acceptance command pass. Nothing touches your current branch: you review and merge flow/<pid>.
 state.json is the source of truth (Redis is a best-effort mirror), so a crashed runner can be resumed.
@@ -42,7 +42,9 @@ from flow_engine import (
 from flow_engine.planbase import (  # re-exported: plan.PlanError / plan.extract_json / plan.repo are the de-facto public names (audit F8)
     PlanError,
     extract_json,
+    no_work_tree,
     repo,
+    toplevel,
 )
 
 # Audit R2: cohesive clusters moved to leaf modules; re-exported here so every plan.X name
@@ -50,10 +52,13 @@ from flow_engine.planbase import (  # re-exported: plan.PlanError / plan.extract
 from flow_engine.plangit import (  # noqa: F401  (re-export: WIN_RESERVED/WIN_BAD_CHARS/_REPO_LOCKS/_REPO_LOCKS_GUARD/_RepoGitLock have no in-plan use after the move)
     _REPO_LOCKS,
     _REPO_LOCKS_GUARD,
+    GIT_TIMEOUT,
     IDENT,
     JUNK,
+    LONG_GIT_TIMEOUT,
     WIN_BAD_CHARS,
     WIN_RESERVED,
+    GitTimeout,
     _atomic,
     _git_repo_lock,
     _RepoGitLock,
@@ -63,8 +68,10 @@ from flow_engine.plangit import (  # noqa: F401  (re-export: WIN_RESERVED/WIN_BA
 )
 from flow_engine.planprompts import (
     EARLIER,
+    GATE_RULES,
     PLAN_PROMPT,
     REFLECT,
+    RETRY_PROMPT,
     SAME_TWICE,
     STEP_PROMPT,
 )
@@ -96,6 +103,207 @@ def plans_dir():
     return engine.ROOT / "plans"
 
 
+def wt_base():
+    """Parent of every plan's worktrees: $XDG_CACHE_HOME/flow/wt (default ~/.cache/flow/wt). Outside the engine tree on purpose:
+    `claude -p` loads every CLAUDE.md above its cwd, and a worktree under plans/ paid the engine's own docs (~11K tokens) on every step call."""
+    xdg = os.environ.get("XDG_CACHE_HOME", "")
+    base = Path(xdg) if xdg and Path(xdg).is_absolute() else Path.home() / ".cache"
+    return base / "flow" / "wt"
+
+
+def _inside(p, root):
+    rp, rr = Path(os.path.realpath(p)), Path(os.path.realpath(root))
+    return rp == rr or rr in rp.parents
+
+
+def _pinned(d):
+    """state.json of a plan dir, {} when unreadable or not an object (cleanup must not fail on it)."""
+    try:
+        state = json.loads((d / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def _engine_tag():
+    """Short stable tag of this engine tree: two engines (two checkouts) never share a worktree root."""
+    return hashlib.sha256(str(engine.ROOT.resolve()).encode("utf-8")).hexdigest()[:12]
+
+
+def _default_roots(pid):
+    """Where a new plan's worktrees go: wt_base()/<engine tag>/<pid>, the temp dir as second choice."""
+    return [wt_base() / _engine_tag() / pid, Path(tempfile.gettempdir()) / "flow-wt" / _engine_tag() / pid]
+
+
+def _legacy_roots(d):
+    """Places older engines used: plans/<pid>/wt, wt_base()/<pid> (before the engine tag), tempdir/flow-wt/<pid>."""
+    return [d / "wt", wt_base() / d.name, Path(tempfile.gettempdir()) / "flow-wt" / d.name]
+
+
+def _usable_root(p):
+    """A candidate root is used only when it is not itself a symlink: resolving it would make the link's target (possibly a user dir) an
+    allowed root. The check is leaf-only on purpose: a symlinked HOME or XDG_CACHE_HOME (a parent) keeps working, and discard_worktrees
+    deletes a child only when its .git file names this repo's worktree metadata, so a symlinked parent cannot lead it to a non-worktree."""
+    return not os.path.islink(p)
+
+
+def _allowed_roots(d):
+    """The only places a plan's worktrees may be, resolved. A candidate that is itself a symlink is left out (see _usable_root)."""
+    return {os.path.realpath(p) for p in _default_roots(d.name) + _legacy_roots(d) if _usable_root(p)}
+
+
+def _plan_repo(d):
+    """The target repo recorded in plan.json, or None."""
+    try:
+        repo_dir = json.loads((d / "plan.json").read_text(encoding="utf-8")).get("repo")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return repo_dir if isinstance(repo_dir, str) and repo_dir else None
+
+
+def _pinned_root(d, state):
+    """state.json wt_root when it is one of the allowed places, returned resolved (every later filesystem call uses that path); anything
+    else (a hand-edited or tampered state, a pin through a symlink) is logged and ignored. A pin is never trusted to choose what gets
+    deleted: discard only removes worktrees git lists under an allowed root."""
+    value = state.get("wt_root") if isinstance(state, dict) else None
+    if not value:
+        return None
+    try:
+        resolved = os.path.realpath(str(value))
+        ok = os.path.isabs(str(value)) and resolved in _allowed_roots(d)
+    except (ValueError, OSError, TypeError):  # NUL byte and friends: not a path
+        ok = False
+    if ok:
+        return Path(resolved)
+    engine.log(json.dumps({"ts": engine.now(), "event": "wt_root_ignored", "plan": d.name, "wt_root": str(value)[:200]}))
+    return None
+
+
+def wt_root(d, state=None, repo=None):
+    """The directory holding one plan's worktrees: <sid>/ per step and _plan/. A valid root pinned in state.json (wt_root) wins; a plan
+    that still has plans/<pid>/wt keeps it; a new plan gets wt_base()/<engine tag>/<pid>. Never inside the engine tree or the target
+    repo: falls back to the system temp dir. An existing dir there is reused (the same engine wrote it; resume reads its worktrees)."""
+    pinned = _pinned_root(d, state)
+    if pinned:
+        return pinned
+    if (d / "wt").is_dir():
+        return d / "wt"
+    bad = [engine.ROOT] + ([Path(repo)] if repo else [])
+    for root in _default_roots(d.name):
+        if _usable_root(root) and not any(_inside(root, b) for b in bad):
+            return root
+    raise PlanError("no usable worktree root: every default candidate is a symlink or would sit inside the engine or the target repo")
+
+
+def wt_dirs(d, state=None):
+    """Every directory this plan's worktrees may be in: the pinned one (if valid), the current defaults and the legacy locations."""
+    pinned = _pinned_root(d, state)
+    return sorted(set(_default_roots(d.name) + _legacy_roots(d)) | ({pinned} if pinned else set()))
+
+
+def _own_repo(repo_dir):
+    """True when repo_dir is a git repo root itself (its toplevel is itself). A plain dir inside another repo is not: git answers
+    for the outer repo, so its worktrees and .git must not be taken as the plan's."""
+    try:
+        top = subprocess.run(["git", "-C", repo_dir, "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=60)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return top.returncode == 0 and os.path.realpath(top.stdout.strip()) == os.path.realpath(repo_dir)
+
+
+def _worktrees_listed(repo_dir):
+    """Resolved paths of the repo's linked worktrees; [] when git cannot say (repo gone, not a repo, or not a repo root of its own: see
+    _own_repo). The first entry is the main checkout, never listed: a repo that sits inside a root must not be taken for one of the plan's worktrees."""
+    if not _own_repo(repo_dir):
+        return []
+    try:
+        out = subprocess.run(["git", "-C", repo_dir, "worktree", "list", "--porcelain"], capture_output=True, text=True, timeout=60).stdout
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+    paths = [os.path.realpath(line[len("worktree "):]) for line in out.splitlines() if line.startswith("worktree ")]
+    return paths[1:]
+
+
+def _git_common_dir(repo_dir):
+    """The repo's shared .git dir (the main checkout's .git, also for a linked worktree), resolved; None when git cannot say, or when
+    repo_dir is not a repo root itself (a plain dir inside another repo: git would answer with the outer repo's .git)."""
+    if not _own_repo(repo_dir):
+        return None
+    try:
+        out = subprocess.run(["git", "-C", repo_dir, "rev-parse", "--git-common-dir"], capture_output=True, text=True, timeout=60).stdout.strip()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return os.path.realpath(os.path.join(repo_dir, out)) if out else None
+
+
+def _own_linked_worktree(child, common):
+    """True when the child's .git file is `gitdir: <common>/worktrees/<name>` AND git's back-pointer <common>/worktrees/<name>/gitdir names
+    this child's .git. Git writes both for a linked worktree of this repo. A forged file (gitdir: /nowhere, another repo), a sibling's
+    metadata, or pruned metadata (no back-pointer) is not, so its dir is left alone."""
+    if common is None:
+        return False
+    try:
+        line = (child / ".git").read_text(encoding="utf-8")[:4096].strip().partition("\n")[0].strip()
+        if not line.startswith("gitdir:"):
+            return False
+        target = line[len("gitdir:"):].strip()
+        if not os.path.isabs(target):
+            target = os.path.join(child, target)
+        target = os.path.realpath(target)
+        if os.path.dirname(target) != os.path.realpath(os.path.join(common, "worktrees")):
+            return False
+        back = Path(target, "gitdir").read_text(encoding="utf-8")[:4096].strip()
+        return os.path.realpath(os.path.join(target, back)) == os.path.realpath(os.path.join(child, ".git"))
+    except (OSError, ValueError):
+        return False
+
+
+def discard_worktrees(d):
+    """Remove one plan's step worktrees (selftest's own plan, cleanup). A whole root is never rmtree'd: for each allowed root that exists,
+    `git worktree remove --force` every worktree of the plan's repo directly inside it (<root>/<sid> or <root>/_plan). A child git could
+    not remove is rmtree'd alone only when it is a linked worktree of this repo (its .git is a file that names <common>/worktrees/<name>,
+    see _own_linked_worktree); a real repo, a forged .git file, or a plain dir with a step's name is left and logged. Other files in a root are left and logged. An emptied root, then its parent (the engine tag dir),
+    is removed."""
+    try:
+        pj = json.loads((d / "plan.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pj = {}
+    steps = pj.get("steps") if isinstance(pj, dict) else None
+    names = {"_plan"} | {s.get("id") for s in (steps if isinstance(steps, list) else []) if isinstance(s, dict)}
+    repo_dir = _plan_repo(d)
+    listed = set(_worktrees_listed(repo_dir)) if repo_dir else set()
+    common = _git_common_dir(repo_dir) if repo_dir else None
+    for root in wt_dirs(d, _pinned(d)):
+        if not root.is_dir() or root.is_symlink():
+            continue
+        leftovers = []
+        for child in sorted(root.iterdir()):
+            if child.is_symlink() or not child.is_dir():
+                leftovers.append(child.name)  # a file or a link is not ours to delete
+                continue
+            real = os.path.realpath(child)
+            if real in listed:
+                try:
+                    git(repo_dir, "worktree", "remove", "--force", str(child), check=False, timeout=LONG_GIT_TIMEOUT)
+                except PlanError:
+                    pass  # git failed or hung (group killed): the real-dir fallback below removes this child alone
+            elif child.name not in names:
+                leftovers.append(child.name)  # a real dir this plan does not own: not deleted
+                continue
+            gitfile = (child / ".git").is_file() and not (child / ".git").is_symlink()
+            if gitfile and _own_linked_worktree(child, common):  # git could not remove it: this child alone, never the root
+                shutil.rmtree(child, ignore_errors=True)
+            elif child.exists():  # a repo (.git dir) or a plain dir named after a step: not ours
+                leftovers.append(child.name)
+        if leftovers:
+            engine.log(json.dumps({"ts": engine.now(), "event": "wt_leftover", "plan": d.name, "root": str(root)[:200], "names": leftovers[:20]}))
+        try:
+            root.rmdir()  # only when empty
+            root.parent.rmdir()  # the engine tag dir, only when empty: no data can be in an empty dir
+        except OSError:
+            pass
+
+
 # Audit C3: journal reads the plans dir through this seam (call-time read of the plans_dir global, so
 # monkeypatching plan.plans_dir still works) instead of importing plan, which would close a cycle.
 journal.set_plans_dir(lambda: plans_dir())
@@ -111,11 +319,11 @@ def _mode_lost(path):
 
 
 def _nomode():
-    """Worktrees live under plans/, which can be on another filesystem than the repo. If that one cannot keep file modes, every checked-out file reads as `old mode 100644 new mode 100755`: the plan
+    """Worktrees live under wt_base(), which can be on another filesystem than the repo. If that one cannot keep file modes, every checked-out file reads as `old mode 100644 new mode 100755`: the plan
     worktree turns dirty, `git merge` refuses and every step fails. Real run: repo on ext4, FLOW_SKILL on NTFS. The env var reaches every git call here, the gates and the agents. Cost: a mode change
     (chmod +x) made by a step is not committed on such a filesystem, which could not keep it anyway."""
     n = int(os.environ.get("GIT_CONFIG_COUNT", "0"))
-    if any(os.environ.get(f"GIT_CONFIG_KEY_{i}") == "core.fileMode" for i in range(n)) or not _mode_lost(plans_dir()):
+    if any(os.environ.get(f"GIT_CONFIG_KEY_{i}") == "core.fileMode" for i in range(n)) or not _mode_lost(wt_base()):
         return
     os.environ.update({"GIT_CONFIG_COUNT": str(n + 1), f"GIT_CONFIG_KEY_{n}": "core.fileMode", f"GIT_CONFIG_VALUE_{n}": "false"})
 
@@ -245,6 +453,32 @@ def load(pid):
     return d, proposal, state
 
 
+# Plan status transitions the code makes (read from every state write). Shadow check only: a move not listed is logged as an
+# "invariant" line and the write still goes ahead. superseded is also reached from any status (load-time head check, auto-revise).
+_ALLOWED = {
+    "awaiting_approval": {"approved", "rejected", "superseded", "expired"},  # approve, reject, auto-revise, expire
+    "approved": {"running", "awaiting_approval", "failed", "cancelled"},  # run, plan.json edited after approval, runner could not start, cancel, recover give-up
+    "running": {"done", "partial", "failed", "cancelled", "awaiting_approval"},  # run end, cancel, recover give-up, approved patch no longer matches on a resumed run (_await_manual)
+    "failed": {"approved"},  # retry
+    "partial": {"approved"},  # retry
+    "done": {"approved"},  # reopen only: run() refuses a finished plan before any write, so nothing moves done -> failed
+    "superseded": {"approved"},  # reopen
+    "expired": {"approved"},  # reopen
+}
+
+
+def _check_transition(path, st):
+    """Log (never block) a status change from the state already on disk that _ALLOWED does not list."""
+    try:
+        prev = json.loads(Path(path).read_text(encoding="utf-8")).get("status")
+    except (OSError, ValueError):
+        return  # no earlier state (create) or unreadable: nothing to compare
+    to = st.get("status")
+    if not prev or not to or prev == to or to == "superseded" or to in _ALLOWED.get(prev, ()):
+        return
+    engine.log(json.dumps({"ts": engine.now(), "event": "invariant", "kind": "transition", "plan": Path(path).parent.name, "from": prev, "to": to}))
+
+
 def _mirror(pid, **kv):
     try:
         r = engine.redis()
@@ -321,9 +555,12 @@ def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None)
             raise PlanError("; ".join(bad))
         brief = interview.clean(brief)
     payload, previous = _draft_context(task_id) if task_id else ({}, None)
-    wd = payload.get("workdir") or repo()
+    start = payload.get("workdir") or repo()  # the caller's folder: the planner and map agents read from here
     if previous:
-        wd = load(previous[0])[1]["repo"]
+        start = load(previous[0])[1]["repo"]
+    wd = toplevel(start)  # plan.json repo is the work-tree root: worktrees, branches and _own_repo all need it (a subdir would be refused)
+    if not wd:
+        raise PlanError(f"{no_work_tree(start)}: a plan needs a checkout; run inside it or set FLOW_WORKDIR")
     if parent_model is None:
         parent_model = payload.get("parent_model")
     git(wd, "rev-parse", "--git-dir")
@@ -335,7 +572,7 @@ def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None)
     d.mkdir(parents=True)
     chain = agents.chain_from_env(None, parent_model, "general")
     ctx = (interview.text(brief) if brief else "") + bridge.recall(goal)
-    trace, cost, calls = [], 0.0, []
+    trace, cost, calls, unknown = [], 0.0, [], 0
     token_limit = _token_budget()
 
     def planning_budget_exhausted(pending):
@@ -343,13 +580,14 @@ def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None)
 
     code_chain = agents.chain_from_env(None, parent_model, "code")
     if os.environ.get("FLOW_MAP", "1") == "1" and code_chain[:1] != chain[:1]:  # the hands search the repo, the head plans from their quoted facts
-        res, c, tok = agents.call(code_chain, method.map_prompt(goal), agents.Opts(wd, agents.READ_TOOLS, float(os.environ.get("FLOW_MAP_USD", "0.10")), int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=planning_budget_exhausted), trace)
+        res, c, tok = agents.call(code_chain, method.map_prompt(goal), agents.Opts(start, agents.READ_TOOLS, float(os.environ.get("FLOW_MAP_USD", "0.10")), int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=planning_budget_exhausted, role="code", tag=pid), trace)
         cost += c
-        calls.append({"role": "map", "backend": res.backend, **tok})
+        unknown += res.unknown_cost
+        calls.append({"role": "map", "backend": res.backend, **_unknown_row(res.unknown_cost), **tok})
         if not res.ok:  # Gemini must get its hands from GPT-OSS: no GPT-OSS, no plan
             raise PlanError(f"GPT-OSS map call failed: {redact(res.error)[:200]}")
         try:
-            ctx += method.scout_text(method.parse_scout(extract_json(res.text), wd).get("facts"), 5000).replace("read the merged result", "searched the repository for this goal")
+            ctx += method.scout_text(method.parse_scout(extract_json(res.text), start).get("facts"), 5000).replace("read the merged result", "searched the repository for this goal")
         except PlanError:
             pass  # unusable reply: the planner explores by itself
     base = PLAN_PROMPT.format(max=os.environ.get("FLOW_MAX_STEPS", "8"), shape=method.SHAPE, rules=method.RULES, ctx=ctx, goal=goal)
@@ -357,14 +595,15 @@ def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None)
     why = ""
     for _ in range(max(1, int(os.environ.get("FLOW_PLAN_ROUNDS", "4")))):  # repair rounds when the reply is not a valid plan (weaker models need more than one)
         prompt = base + (f"\n\nYour previous reply was rejected ({why}). Reply with ONLY the corrected JSON object." if why else "")
-        res, c, tok = agents.call(chain, prompt, agents.Opts(wd, agents.READ_TOOLS, float(os.environ.get("FLOW_PLAN_USD", "0.30")), int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=planning_budget_exhausted), trace)
+        res, c, tok = agents.call(chain, prompt, agents.Opts(start, agents.READ_TOOLS, float(os.environ.get("FLOW_PLAN_USD", "0.30")), int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=planning_budget_exhausted, role="general", tag=pid), trace)
         cost += c
-        calls.append({"role": "planner", "backend": res.backend, **tok})
+        unknown += res.unknown_cost
+        calls.append({"role": "planner", "backend": res.backend, **_unknown_row(res.unknown_cost), **tok})
         if not res.ok:
             raise PlanError(f"planner failed: {res.error}")
         try:
             cand = validate(extract_json(res.text))
-            bad = method.problems(cand.get("analysis"), lambda f: git(wd, "cat-file", "-e", f"HEAD:{f}", check=False).returncode == 0)  # research must cite files that exist
+            bad = method.problems(cand.get("analysis"), lambda f: git(wd, "cat-file", "-t", f"HEAD:{f}", check=False).stdout.strip() == "blob")  # research must cite files that exist (a directory is not one)
             if bad:
                 raise PlanError("; ".join(bad))
             plan = cand
@@ -381,7 +620,7 @@ def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None)
     if dirty:
         plan["dirty_files"] = dirty[:20]
     state = {"id": pid, "status": "awaiting_approval", "goal": goal, "created": engine.now(), "parent_model": parent_model or os.environ.get("FLOW_PARENT_MODEL", ""),
-             "plan_cost_usd": round(cost + (brief or {}).get("cost_usd", 0), 6), "plan_trace": trace, "calls": calls, "tokens": _sum_tokens(calls), "steps": {s["id"]: {"status": "pending"} for s in plan["steps"]}}
+             "plan_cost_usd": round(cost + (brief or {}).get("cost_usd", 0), 6), "cost_unknown_calls": unknown, "plan_trace": trace, "calls": calls, "tokens": _sum_tokens(calls), "steps": {s["id"]: {"status": "pending"} for s in plan["steps"]}}
     if dirty:
         state["dirty_files"] = dirty[:20]
     for e in trace:  # an agent error can echo an API key
@@ -391,6 +630,7 @@ def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None)
     state["analysis_sha"] = claims.file_sha(d / "analysis.md")  # a later edit of analysis.md is caught by check_analysis
     if task_id:
         state.update(task_id=task_id, revision=previous[1] + 1 if previous else 1, review_hash=_hash(plan))
+    _check_transition(d / "state.json", state)
     _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
     (d / "plan.md").write_text(render_md(pid, plan, state), encoding="utf-8")
     if task_id:
@@ -493,6 +733,7 @@ def _freeze_approval(pid, allow_dirty, candidate, review_hash):
     if dirty:
         state["dirty_approved"] = dirty
     state["steps"] = {s["id"]: state["steps"].get(s["id"], {"status": "pending"}) for s in plan["steps"]}
+    _check_transition(d / "state.json", state)
     _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
     _mirror(pid, status="approved")
     return True
@@ -511,6 +752,7 @@ def retry(pid):
     for k in ("integration", "error", "finished"):
         state.pop(k, None)
     state.update(status="approved", retries=state.get("retries", 0) + 1, resumes=0)
+    _check_transition(d / "state.json", state)
     _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
     _mirror(pid, status="approved")
     spawn(pid)
@@ -521,15 +763,16 @@ def reject(pid):
     if state["status"] != "awaiting_approval":
         raise PlanError(f"plan is {state['status']}; only a plan awaiting approval can be rejected")
     state["status"] = "rejected"
+    _check_transition(d / "state.json", state)
     _atomic(d / "state.json", json.dumps(state, indent=2))
     _mirror(pid, status="rejected")
     auditlog.audit("plan.reject", pid, result="rejected")
 
 
 def cancel(pid):
-    """Cancel a running plan (SRS §3.2): kill its agent process groups, mark it cancelled, keep the flow/<pid> branch.
-    SRS v3.0 Part 4 Q3 (owner): cancel of a task that already opened a PR force-closes it and reverts the
-    local commits — but only after committing the work in progress, so nothing is lost silently."""
+    """Cancel a running plan (SRS §3.2): kill its agent process groups, mark it cancelled, keep the results on flow/<pid>.
+    The user's checkout (plan["repo"]) is never touched: no add, commit or reset there. The PR close
+    is best-effort (see _cancel_remote)."""
     d, plan, state = load(pid)
     if state["status"] not in ("running", "approved"):
         raise PlanError(f"plan is {state['status']}; only a running or approved plan can be cancelled")
@@ -539,6 +782,7 @@ def cancel(pid):
     with lock:
         _kill_orphans(d, state)
         state.update(status="cancelled", cancelled=engine.now(), error="cancelled by user", finished=engine.now())
+        _check_transition(d / "state.json", state)
         _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
     _mirror(pid, status="cancelled")
     auditlog.audit("plan.cancel", pid, result="cancelled")
@@ -546,29 +790,21 @@ def cancel(pid):
 
 
 def _cancel_remote(plan, state, pid):
-    """Owner decision (Part 4 Q3): commit first, then force-close the PR and revert the local commits.
-    repo/base live in plan.json (not state.json — EVAL #1 BLOCKER); the PR number lives in state.json
-    under "pr" whenever a PR was opened for the plan (F8: written by the PR-opening path; absent
-    today, so the close step is a no-op by design, not dead code). Best-effort: a remote failure
-    is recorded in the audit log."""
+    """Remote side of cancel. The user's checkout (plan["repo"]) is never touched: no git call runs there,
+    so a user's staged, dirty or committed work survives. Results stay on flow/<pid>. The PR is
+    force-closed with gh when the PR number is in state.json "pr" (F8: written by the PR-opening path;
+    absent today, so the close is a no-op). Best-effort: a failure is recorded in the audit log, never raised."""
     repo = plan.get("repo") or ""
     if not repo:
         return
     try:
-        # Owner: "commit first before working" — never let reset --hard destroy uncommitted work.
-        git(repo, "add", "-A", check=False)
-        git(repo, "-c", "user.name=flow-engine", "-c", "user.email=flow@engine.local",
-            "commit", "-q", "-m", f"flow cancel: WIP before revert ({pid})", check=False)
-        base = plan.get("base") or ""
-        if base:
-            git(repo, "reset", "--hard", base, check=False)  # revert local commits back to the plan base
         gh = shutil.which("gh")
         pr = state.get("pr") or plan.get("pr") or ""
         if gh and pr:
             subprocess.run([gh, "pr", "close", str(pr), "--repo", repo],
                            capture_output=True, text=True, timeout=60, check=False)
-        auditlog.audit("plan.cancel_remote", pid, result=f"base={base[:10]} pr={pr}")
-    except (OSError, subprocess.SubprocessError) as e:
+        auditlog.audit("plan.cancel_remote", pid, result=f"pr={pr}")
+    except (PlanError, OSError, subprocess.SubprocessError) as e:
         auditlog.audit("plan.cancel_remote_failed", pid, result=str(e)[:200])
 
 
@@ -582,6 +818,7 @@ def reopen(pid):
     state.update(status="approved", reopened=engine.now(), resumes=0)
     for k in ("finished", "error"):
         state.pop(k, None)
+    _check_transition(d / "state.json", state)
     _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
     if state.get("task_id"):  # the owner chose "open the old plan": it becomes the head again
         with intake.transaction(engine.ROOT) as db:
@@ -637,6 +874,7 @@ def auto_revise_awaiting(seconds=None, max_per_task=2):
                 db.execute("INSERT INTO approval VALUES (?, ?, 'plan_auto_revise', ?, NULL, '', NULL, '', ?)",
                            (engine.user(), f"{time.time_ns()}-rev", tid, engine.now()))
             state.update(status="superseded", error=f"auto-revised after {age:.0f}s of no approval (FLOW_PLAN_AUTO_REVISE_SECS)", finished=engine.now())
+            _check_transition(sf, state)
             _atomic(sf, json.dumps(state, indent=2, ensure_ascii=False))
             _mirror(old, status="superseded")
             auditlog.audit("plan.auto_revise", old, result=f"revised to {new_pid}")
@@ -673,6 +911,7 @@ def expire_stale_awaiting(days=None):
         age = (time.time() - sf.stat().st_mtime) / 86400.0
         if age >= days:
             state.update(status="expired", error=f"awaiting approval for {age:.0f} days (FLOW_PLAN_EXPIRE_DAYS={days:g})", finished=engine.now())
+            _check_transition(d / "state.json", state)
             _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
             _mirror(d.name, status="expired")
             auditlog.audit("plan.expire", d.name, result="expired")
@@ -689,28 +928,35 @@ def _clean_plan(d, plan_, result_branches):
     if not rp or not Path(rp).is_dir():
         return []
     out = []
+    pinned = _pinned(d)
 
-    def drop(args, what):
-        if git(rp, *args, check=False).returncode == 0:
-            out.append(f"{pid}: {what}")
+    def drop(args, what, timeout=GIT_TIMEOUT):
+        try:
+            if git(rp, *args, check=False, timeout=timeout).returncode == 0:
+                out.append(f"{pid}: {what}")
+        except PlanError as e:  # a timed-out remove is one line; the next item and the prune still run
+            out.append(f"{pid}: {what} NOT removed ({e})")
 
-    wt_dir = d / "wt"
-    names = sorted(p.name for p in wt_dir.iterdir()) if wt_dir.is_dir() else []
-    for name in names:  # step worktrees and the plan worktree (_plan); the branch flow/<pid> survives the worktree
-        drop(["worktree", "remove", "--force", str(wt_dir / name)], f"worktree wt/{name}")
-    step_ids = {s["id"] for s in plan_["steps"]} | (set(names) - {"_plan"})
+    roots = wt_dirs(d, pinned)  # the pinned root, the legacy plans/<pid>/wt and the default: whichever holds this plan's worktrees
+    names = set()
+    for root in roots:
+        for wt in sorted(root.iterdir()) if root.is_dir() else []:
+            names.add(wt.name)  # step worktrees and the plan worktree (_plan); the branch flow/<pid> survives the worktree
+            drop(["worktree", "remove", "--force", str(wt)], f"worktree wt/{wt.name}", LONG_GIT_TIMEOUT)
+    step_ids = {s["id"] for s in plan_["steps"]} | (names - {"_plan"})
     for sid in sorted(step_ids):
         drop(["branch", "-D", f"flowstep/{pid}/{sid}"], f"branch flowstep/{pid}/{sid}")
     if result_branches:
-        status = json.loads((d / "state.json").read_text(encoding="utf-8")).get("status") if (d / "state.json").is_file() else ""
+        status = pinned.get("status", "")
         if status == "done":
             drop(["branch", "-D", f"flow/{pid}"], f"branch flow/{pid}")
         else:  # failed/partial: the merged steps live only on this branch and `retry` continues on it
             out.append(f"{pid}: kept branch flow/{pid} (plan is {status or 'unknown'}, not done)")
-    try:
-        wt_dir.rmdir()  # only when empty
-    except OSError:
-        pass
+    for root in roots:
+        try:
+            root.rmdir()  # only when empty: the per-plan dir of wt_base() goes with its last worktree
+        except OSError:
+            pass
     return out
 
 
@@ -742,7 +988,10 @@ def clean(older_than_days=None, result_branches=False):
             lk.close()
     for rp in sorted(repos):
         if Path(rp).is_dir():
-            git(rp, "worktree", "prune", check=False)
+            try:
+                git(rp, "worktree", "prune", check=False)
+            except PlanError as e:
+                out.append(f"{rp}: worktree prune NOT run ({e})")
     return out
 
 
@@ -761,7 +1010,9 @@ class Ctx:
     def __init__(self, pid, d, plan, state):
         self.pid, self.d, self.plan, self.state = pid, d, plan, state
         self.repo, self.branch = plan.get("repo") or repo(), f"flow/{pid}"
-        self.plan_wt = d / "wt" / "_plan"
+        self.wt = wt_root(d, state, self.repo)
+        state["wt_root"] = str(self.wt)  # pinned on first run: a resumed plan finds its worktrees where they are
+        self.plan_wt = self.wt / "_plan"
         self.slock, self.glock, self.mlock = threading.Lock(), threading.Lock(), threading.Lock()
         self.chain = agents.chain_from_env(None, state.get("parent_model"), "general")  # planner-side work: non-code steps, review, SHIP
         self.code_chain = agents.chain_from_env(None, state.get("parent_model"), "code")
@@ -775,16 +1026,20 @@ class Ctx:
         for _ in range(5):
             try:  # steps mutate their dicts while the heartbeat thread serialises: retry the rare race
                 with self.slock:
+                    _check_transition(self.d / "state.json", self.state)
                     _atomic(self.d / "state.json", json.dumps(redact_obj(self.state), indent=2, ensure_ascii=False))
                 return
             except RuntimeError:
                 time.sleep(0.05)
 
-    def add_cost(self, cost, tokens, sid=None, role="", backend=""):
-        """role + backend put the call in state["calls"]: who spent which tokens on which model."""
+    def add_cost(self, cost, tokens, sid=None, role="", backend="", unknown=0):
+        """role + backend put the call in state["calls"]: who spent which tokens on which model.
+        unknown = attempts whose USD cost was unknown: their row gets cost_usd None and the plan counts them (cost is a lower bound)."""
         with self.slock:
             if role:
-                self.state.setdefault("calls", []).append({"role": role, "backend": backend, **tokens})
+                self.state.setdefault("calls", []).append({"role": role, "backend": backend, **_unknown_row(unknown), **tokens})
+            if unknown:
+                self.state["cost_unknown_calls"] = self.state.get("cost_unknown_calls", 0) + unknown
             self.state["cost_usd"] = self.state.get("cost_usd", 0) + cost
             if sid in self.reserved:
                 self.reserved[sid] = max(0.0, self.reserved[sid] - cost)
@@ -870,9 +1125,102 @@ def _gate_line(g):
     return " ".join(f"{n}:{'skipped' if x.get('skipped') else ('ok' if x['ok'] else 'FAIL')}" for n, x in g["gates"].items())
 
 
+def _merge_debris(wt):
+    """What a killed merge leaves: index.lock in this worktree's git dir and top-level .merge_file_* temp files. Both make the abort fail."""
+    try:
+        p = git(wt, "rev-parse", "--git-path", "index.lock", check=False).stdout.strip()
+        lock = os.path.join(wt, p) if p else ""
+        if lock and os.path.isfile(lock) and not os.path.islink(lock):
+            os.unlink(lock)
+    except (PlanError, OSError):
+        pass
+    try:
+        with os.scandir(wt) as it:
+            names = [e.name for e in it if e.name.startswith(".merge_file_") and e.is_file(follow_symlinks=False)]
+    except OSError:
+        return
+    checkable = []
+    for n in names:  # git() decodes listings with errors=replace, so a name that is not valid UTF-8 can never match: keep it
+        try:
+            n.encode("utf-8")
+        except UnicodeEncodeError:
+            continue
+        checkable.append(n)
+    if not checkable:
+        return
+    try:  # a tracked file of that name is part of the repo, not debris: never unlink it. No index, or a listing fails: cannot tell, keep all
+        index = git(wt, "rev-parse", "--git-path", "index").stdout.strip()
+        if not index or not os.path.isfile(os.path.join(wt, index)):
+            return
+        tracked = set(git(wt, "ls-files", "-z", "--", *(f":(literal){n}" for n in checkable)).stdout.split("\0"))
+        # HEAD too: a `git rm --cached` name is out of the index but still in the repo. Top-level only, debris lives there.
+        tracked |= set(git(wt, "ls-tree", "-z", "--name-only", "HEAD").stdout.split("\0"))
+    except PlanError:
+        return
+    for n in checkable:
+        if n not in tracked:
+            try:
+                os.unlink(os.path.join(wt, n))
+            except OSError:
+                pass
+
+
+def _merge_reset(wt):
+    """After a timeout, reset the plan worktree to HEAD. A killed pre-merge-commit hook leaves files staged with no MERGE_HEAD, so
+    merge --abort does nothing and the next merge fails on "local changes would be overwritten". reset --hard clears the index, the
+    tracked files and the merge state; the step's staged-added files leave the worktree too. Merges, the integrate() acceptance and the
+    agy/opencode passes can all write this worktree, so reset --hard may discard uncommitted tracked edits: the status is logged first
+    (merge_reset, field discarded). A failure is logged."""
+    try:  # bounded and never raises: the log is best effort, the reset still runs. Untracked entries are kept by reset --hard, so they are logged apart.
+        st = git(wt, "status", "--porcelain", check=False)
+        if st.returncode:
+            discarded = kept = "(status unavailable)"
+        else:
+            lines = st.stdout.splitlines()
+            discarded = "\n".join(ln for ln in lines if not ln.startswith("?? "))[:2000]
+            kept = "\n".join(ln for ln in lines if ln.startswith("?? "))[:2000]
+    except PlanError:
+        discarded = kept = "(status unavailable)"
+    try:
+        git(wt, "reset", "--hard", "-q", "HEAD", timeout=LONG_GIT_TIMEOUT)
+        engine.log(json.dumps({"ts": engine.now(), "event": "merge_reset", "wt": str(wt)[:200], "discarded": discarded, "kept_untracked": kept}))
+    except PlanError as e:
+        engine.log(json.dumps({"ts": engine.now(), "event": "merge_reset_failed", "wt": str(wt)[:200], "error": str(e)[:200]}))
+
+
+def _merge_abort(wt, timed_out=False):
+    """Abort a failed merge. Only after a timeout is the debris removed first: the killed writer is gone and we hold mlock.
+    A normal failure may have another writer holding index.lock, so its lock is never touched. An abort failure is logged.
+    After a timeout the worktree is then reset to HEAD whatever the abort said (see _merge_reset)."""
+    if timed_out:
+        _merge_debris(wt)
+    try:
+        r = git(wt, "merge", "--abort", check=False, timeout=LONG_GIT_TIMEOUT)
+        err = (r.stderr or r.stdout).strip()[:200] if r.returncode else ""
+    except PlanError as e:
+        err = str(e)[:200]
+    if err and "no merge to abort" not in err:
+        engine.log(json.dumps({"ts": engine.now(), "event": "merge_abort_failed", "wt": str(wt)[:200], "error": err}))
+    if timed_out:
+        _merge_reset(wt)
+
+
+def _merge_step(wt, sid, title, br):
+    """Merge step branch br into the plan worktree. A timeout or git error counts as a failed merge (returncode 1), and it is aborted."""
+    timed_out = False
+    try:
+        m = git(wt, *IDENT, "merge", "--no-ff", "-q", "-m", f"merge step {sid}: {title}", br, check=False, timeout=LONG_GIT_TIMEOUT)
+    except PlanError as e:
+        timed_out = isinstance(e, GitTimeout)
+        m = subprocess.CompletedProcess([], 1, "", str(e))
+    if m.returncode:
+        _merge_abort(wt, timed_out)
+    return m
+
+
 def _cleanup(ctx, sid):
-    wt = ctx.d / "wt" / sid
-    git(ctx.repo, "worktree", "remove", "--force", str(wt), check=False)
+    wt = ctx.wt / sid
+    git(ctx.repo, "worktree", "remove", "--force", str(wt), check=False, timeout=LONG_GIT_TIMEOUT)
     git(ctx.repo, "branch", "-D", f"flowstep/{ctx.pid}/{sid}", check=False)
 
 
@@ -965,38 +1313,85 @@ def decide_rescue(ctx, sid, ev, rescues_used):
     return True
 
 
+def _handoff_text(ev):
+    """What a dependent step is told about a finished step: its verified handoff (citations not found are tagged), else the old summary cut."""
+    h = ev.get("handoff")
+    return claims.render_handoff(h) if h else ev.get("summary", "")[:500]
+
+
+def _handoff_facts(wt, acc, reflection, claimed):
+    """What a dependent step is told about a finished step, built from facts: the files it changed, the acceptance result, and the agent's own
+    REFLECTION and CLAIM lines (its narration is not passed on). Citations in the reflection are verified by claims.build_handoff, not here."""
+    files = _touched(str(wt))
+    lines = [f"Changed files: {', '.join(files) or 'none'}."]
+    if acc is None:
+        lines.append("Acceptance: not run.")
+    elif not acc.get("cmd"):
+        lines.append("Acceptance: none.")
+    else:
+        lines.append(f"Acceptance `{acc['cmd'][:200]}`: {'PASS' if acc['ok'] else 'FAIL'}.")
+    if reflection:
+        lines.append("Agent's words (its REFLECTION; citations checked, the rest not):")
+        lines.append(reflection)
+    if claimed:
+        lines.append(f"Agent claimed: {claimed}.")
+    return "\n".join(lines)
+
+
+def _retry_prompt(ctx, step, wt, core, fb, same, hint):
+    """A retry is the step's full brief (core: goal, files, rules, analysis, dependency handoffs, the whole step text, the cite format, memory recall),
+    then what the worktree already changed (diff stat, once), the failure, the journal once (never the first attempt's journal prefix) and the recipe."""
+    stat = redact(git(wt, "diff", "--stat", "HEAD", check=False).stdout.strip()[-800:])
+    changes = "\n".join(x for x in (stat, redact(f"Files touched: {', '.join(_touched(wt)) or 'none'}")) if x)
+    earlier = journal.brief(ctx.pid, step["id"], limit=600)
+    return RETRY_PROMPT.format(core=core, changes=changes, fb=fb, journal=f"{EARLIER}\n{earlier}\n" if earlier else "",
+                               recipe=f"Worked before for the same failure:\n{hint}\n" if hint else "", same=f"{SAME_TWICE}\n" if same else "", reflect=REFLECT)
+
+
+def _tagged(text, wt):
+    """A reflection as the journal stores it: each citation the harness cannot find in the worktree is tagged, none dropped."""
+    return claims.tag_citations(text or "", str(wt)) if text else text
+
+
 def do_step(ctx, step, rescues_used=0):
     sid = step["id"]
-    wt, br = ctx.d / "wt" / sid, f"flowstep/{ctx.pid}/{sid}"  # not under flow/<pid>/: git refuses a ref that is also a directory
+    wt, br = ctx.wt / sid, f"flowstep/{ctx.pid}/{sid}"  # not under flow/<pid>/: git refuses a ref that is also a directory
     ev = ctx.state["steps"][sid]
     with ctx.glock, _git_repo_lock(ctx.repo):  # git worktree add takes repo-level locks
         base_sha = git(ctx.plan_wt, "rev-parse", "HEAD").stdout.strip()
         _cleanup(ctx, sid)
-        git(ctx.repo, "worktree", "add", "-q", "-b", br, str(wt), base_sha)
+        git(ctx.repo, "worktree", "add", "-q", "-b", br, str(wt), base_sha, timeout=LONG_GIT_TIMEOUT)
     ev.update(status="running", started=engine.now(), base=base_sha[:10], branch=br, attempts=[], api=ev.get("api", []))
-    for k in ("stuck", "drift", "reflection", "claimed"):  # per run: a retry or a resume starts these over
+    for k in ("stuck", "drift", "reflection", "claimed", "handoff"):  # per run: a retry or a resume starts these over
         ev.pop(k, None)
     ctx.save()
     t0 = time.time()
     done = {k: v for k, v in ctx.state["steps"].items() if v["status"] == "done"}
-    dep_txt = "".join(f"Step [{d}] (already merged into your tree) reported: {done[d].get('summary', '')[:500]}\n" for d in step["deps"] if d in done)
+    dep_txt = "".join(f"Step [{d}] (already merged into your tree) reported: {_handoff_text(done[d])}\n" for d in step["deps"] if d in done)
     note = "\nOther steps were merged since you were planned; build on the code that is in this directory now.\n" if rescues_used else ""
     files_txt = ", ".join(step["files"]) or "(not specified)"
     allow_outside = step.get("allow_outside") or []
     if allow_outside:
         files_txt += f" (also allowed: {', '.join(allow_outside)})"
     base_prompt = STEP_PROMPT.format(goal=ctx.plan["goal"], id=sid, title=step["title"], reason=step["reason"], files=files_txt,
-                                     prompt=step["prompt"], analysis=method.step_brief(ctx.plan), deps=dep_txt + note, acceptance=step["acceptance"] or "none")
+                                     prompt=step["prompt"], analysis=method.step_brief(ctx.plan), deps=dep_txt + note, acceptance=step["acceptance"] or "none",
+                                     rules=GATE_RULES)
     base_prompt = bridge.recall(f"{step['title']} {step['prompt'][:200]}", root=ctx.plan.get("repo")) + base_prompt
+    core = base_prompt  # the step's brief without the journal prefix: a retry adds the journal once, itself
     # the worktree was just made fresh: an earlier run, retry or rescue of this step left its attempts in the journal, so the agent is told them
     prior = journal.read(ctx.pid, sid)
     streak, last_hash = _streak(prior)
     if prior:
         base_prompt = f"{EARLIER}\n{journal.brief(ctx.pid, sid)}\n\n{base_prompt}"
     prompt, passed, summary, error, first_fail, failed_names = base_prompt, False, "", "", "", ""
+    acc_last = None  # the acceptance result of the newest attempt: the handoff is built from it
     if streak >= 2:
         prompt += f"\n\n{SAME_TWICE}"
     for n in range(1, int(os.environ.get("FLOW_RETRIES", "2")) + 2):
+        ev.pop("reflection", None)  # before any break below: an earlier attempt's line is never the last one's
+        summary = ""  # likewise the reply: an agent error must not report the reply of an earlier attempt
+        ev.pop("claimed", None)  # likewise the claim and the acceptance result: the handoff reports the newest attempt only
+        acc_last = None
         cap = ctx.cap(sid)  # this step's reservation, minus what it has already paid
         if cap <= 0:
             error = f"plan budget ${ctx.budget} exhausted"
@@ -1006,11 +1401,11 @@ def do_step(ctx, step, rescues_used=0):
             error = TOKEN_SPENT
             break
         started = []  # agent process groups this call starts: dropped from state once the call returns
-        o = agents.Opts(str(wt), agents.WRITE_TOOLS, cap, int(os.environ.get("FLOW_TIMEOUT", "600")), budget_exhausted=ctx.budget_exhausted, on_group=lambda g, _started=started: _track_group(ctx, ev, g, _started))
+        o = agents.Opts(str(wt), agents.WRITE_TOOLS, cap, int(os.environ.get("FLOW_TIMEOUT", "600")), budget_exhausted=ctx.budget_exhausted, on_group=lambda g, _started=started: _track_group(ctx, ev, g, _started), role="code", tag=f"{ctx.pid}/{sid}")
         res, cost, tok = agents.call(ctx.code_chain, prompt, o, ev["api"])
         with ctx.slock:
             ev["agent_pgids"] = [g for g in ev.get("agent_pgids", []) if g not in started]
-        ctx.add_cost(cost, tok, sid, f"step:{sid}", res.backend)
+        ctx.add_cost(cost, tok, sid, f"step:{sid}", res.backend, unknown=res.unknown_cost)
         ev["backend"] = res.backend or ev.get("backend", "")
         if not res.ok:
             error = redact(res.error)
@@ -1022,13 +1417,14 @@ def do_step(ctx, step, rescues_used=0):
         if reflection:
             ev["reflection"] = reflection
         acc = accept(step, str(wt))  # first: a test that writes a key-shaped file must be seen by the secrets gate that runs after it
+        acc_last = acc
         ev["claimed"] = _claim(res.text)
         g = gate.run_gates(str(wt), allowed=list(step["files"]) + list(step.get("allow_outside") or []))
         ev["attempts"].append({"n": n, "gates": _gate_line(g), "gates_ok": g["ok"], "acceptance": acc})
         ctx.save()
         if g["ok"] and acc["ok"]:
             passed = True
-            journal.append(ctx.pid, sid, {"n": n, "status": "passed", "backend": res.backend, "files": _touched(str(wt)), "summary": summary[:300], "reflection": reflection})
+            journal.append(ctx.pid, sid, {"n": n, "status": "passed", "backend": res.backend, "files": _touched(str(wt)), "summary": summary[:300], "reflection": _tagged(reflection, wt)})
             break
         fb = f"Gates: {_gate_line(g)}{_gate_details(g)}\nAcceptance `{acc['cmd']}` rc={acc.get('rc')}:\n{acc.get('tail', '')[-500:]}"
         first_fail = first_fail or fb
@@ -1036,18 +1432,18 @@ def do_step(ctx, step, rescues_used=0):
         fh = _fail_hash(fb)
         streak, last_hash = (streak + 1 if fh == last_hash else 1), fh
         journal.append(ctx.pid, sid, {"n": n, "status": "gate-failed" if not g["ok"] else "acceptance-failed", "backend": res.backend, "failed": failed_names.split(","),
-                                      "files": _touched(str(wt)), "summary": summary[:300], "reflection": reflection, "hash": fh})
+                                      "files": _touched(str(wt)), "summary": summary[:300], "reflection": _tagged(reflection, wt), "hash": fh})
         if streak >= 3:  # the same failure three times in a row: another attempt would only repeat it
             error = "stuck: identical failure repeated 3 times"
             ev["stuck"] = True
             journal.append(ctx.pid, sid, {"n": n, "status": "stuck"})
             break
         hint = bridge.get_recipe(failed_names)  # reflection: what fixed this kind of failure before
-        prompt = (f"{base_prompt}\n\nYour previous attempt did not pass the automated checks. Fix this:\n{fb}" + (f"\n\n{SAME_TWICE}" if streak == 2 else "")
-                  + f"\n\n{REFLECT}" + (f"\n\nWorked before for the same failure:\n{hint}" if hint else ""))
+        prompt = _retry_prompt(ctx, step, str(wt), core, fb, streak == 2, hint)
         if hint:
             ev["recipe_used"] = failed_names
-    ev.update(summary=redact(summary)[:1200], duration_s=round(time.time() - t0, 1))
+    ev.update(summary=redact(summary)[:1200], duration_s=round(time.time() - t0, 1),
+              handoff=claims.build_handoff(sid, _handoff_facts(wt, acc_last, ev.get("reflection", ""), ev.get("claimed")), str(wt)))
     # a code-level failure happened: keep the lesson (API errors are not lessons); a failure never overwrites a recipe that worked
     if first_fail and failed_names and (passed or not bridge.get_recipe(failed_names)):
         bridge.record_recipe(failed_names, redact(f"step '{step['title'][:60]}': {'fixed after' if passed else 'still failing after'} {len(ev['attempts'])} attempts; first failure {first_fail[:300]}"))
@@ -1058,7 +1454,7 @@ def do_step(ctx, step, rescues_used=0):
         ctx.save()
         return False
     # plain `add -A` (honours .gitignore); an exclude-pathspec makes git fail when .gitignore also lists the excluded path
-    git(str(wt), "add", "-A")
+    git(str(wt), "add", "-A", timeout=LONG_GIT_TIMEOUT)
     git(str(wt), "rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", *JUNK)
     changed = git(str(wt), "diff", "--cached", "--name-only").stdout.strip()
     if not changed and not step["acceptance"]:
@@ -1066,7 +1462,7 @@ def do_step(ctx, step, rescues_used=0):
         ctx.save()
         return False
     if changed:
-        git(str(wt), *IDENT, "commit", "-q", "-m", f"step {sid}: {step['title']}")
+        git(str(wt), *IDENT, "commit", "-q", "-m", f"step {sid}: {step['title']}", timeout=LONG_GIT_TIMEOUT)  # runs pre-commit hooks
     sha = git(str(wt), "rev-parse", "HEAD").stdout.strip()
     ns = git(str(wt), "diff", "--name-status", f"{base_sha}..{sha}").stdout.strip().splitlines()
     num = {line.split("\t")[2]: (line.split("\t")[0], line.split("\t")[1]) for line in git(str(wt), "diff", "--numstat", f"{base_sha}..{sha}").stdout.strip().splitlines()}
@@ -1085,9 +1481,7 @@ def do_step(ctx, step, rescues_used=0):
     if ev["drift"]:
         journal.append(ctx.pid, sid, {"n": len(ev["attempts"]), "status": "drift", "drift": ev["drift"]})
     with ctx.mlock:
-        m = git(ctx.plan_wt, *IDENT, "merge", "--no-ff", "-q", "-m", f"merge step {sid}: {step['title']}", br, check=False)
-        if m.returncode:
-            git(ctx.plan_wt, "merge", "--abort", check=False)
+        m = _merge_step(ctx.plan_wt, sid, step["title"], br)
     if m.returncode:
         _cleanup(ctx, sid)
         if decide_rescue(ctx, sid, ev, rescues_used):
@@ -1116,6 +1510,7 @@ def _await_manual(pid, d, state):
     state.pop("approved_patch", None)
     state.pop("plan_hash", None)
     state.update(status="awaiting_approval")
+    _check_transition(d / "state.json", state)
     _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
     _mirror(pid, status="awaiting_approval")
     return state["status"]
@@ -1132,20 +1527,22 @@ def run(pid):
                                      or not state.get("plan_hash") or state["review_hash"] != _hash(plan)):
         lock.close()
         raise PlanError("the current plan version and hash must be approved before execution")
+    if state["status"] not in ("approved", "running"):  # refuse before the tamper guard: a finished result is never rewritten (done, partial, failed, cancelled, rejected, superseded, expired)
+        lock.close()
+        raise PlanError(f"plan is {state['status']}")
     if state.get("plan_hash") and _approval_hash(plan, state, state.get("dirty_approved", [])) != state["plan_hash"]:  # approval froze this plan: an edited plan.json must not run (or resume)
         if state.get("approved_patch"):
             with lock:
                 return _await_manual(pid, d, state)
         state.update(status="failed", error="plan.json changed after approval: not running it. Re-plan and approve again", finished=engine.now())
+        _check_transition(d / "state.json", state)
         _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
         lock.close()
         raise PlanError(state["error"])
-    if state["status"] not in ("approved", "running"):
-        lock.close()
-        raise PlanError(f"plan is {state['status']}")
     try:
         _kill_orphans(d, state)  # under the lock: groups a dead runner left behind are not ours to keep
         ctx = Ctx(pid, d, plan, state)
+        ctx.save()  # the pinned wt_root reaches disk before any worktree dir is made: a crash after this resumes in the same place
         patch = state.get("approved_patch")
         start = plan["base"]
         if patch:
@@ -1153,14 +1550,14 @@ def run(pid):
                 with lock:
                     return _await_manual(pid, d, state)
             start = patch["commit"]
-        ctx.plan_wt.parent.mkdir(exist_ok=True)
+        ctx.wt.mkdir(parents=True, exist_ok=True)
         if not ctx.plan_wt.exists():
             with ctx.glock, _git_repo_lock(ctx.repo):  # two runners on one repo must not add a worktree at the same time
                 git(ctx.repo, "worktree", "prune", check=False)
                 if git(ctx.repo, "rev-parse", "--verify", "-q", f"refs/heads/{ctx.branch}", check=False).returncode == 0:
-                    git(ctx.repo, "worktree", "add", "-q", str(ctx.plan_wt), ctx.branch)  # `clean` keeps flow/<pid>: a retry continues on it
+                    git(ctx.repo, "worktree", "add", "-q", str(ctx.plan_wt), ctx.branch, timeout=LONG_GIT_TIMEOUT)  # `clean` keeps flow/<pid>: a retry continues on it
                 else:
-                    git(ctx.repo, "worktree", "add", "-q", "-b", ctx.branch, str(ctx.plan_wt), start)
+                    git(ctx.repo, "worktree", "add", "-q", "-b", ctx.branch, str(ctx.plan_wt), start, timeout=LONG_GIT_TIMEOUT)
         if patch:
             if git(ctx.plan_wt, "rev-parse", "HEAD").stdout.strip() != start or git(ctx.plan_wt, "status", "--porcelain").stdout:
                 raise PlanError("candidate worktree differs from approved patch")
@@ -1182,6 +1579,7 @@ def run(pid):
         _mirror(pid, status="running")
     except Exception as e:  # nothing ran yet: a plan left as approved would be respawned forever by recover() and the listener
         state.update(status="failed", error=redact(f"runner could not start: {type(e).__name__}: {e}")[:300], finished=engine.now())
+        _check_transition(d / "state.json", state)
         _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
         _mirror(pid, status="failed")
         lock.close()
@@ -1294,6 +1692,9 @@ def scout_pass(ctx):
     code (method.parse_scout); the notes stay the scout's own reading. Off with FLOW_SCOUT=0, and when both chains start on the same model (nothing to save)."""
     if os.environ.get("FLOW_SCOUT", "1") != "1" or ctx.explorer_chain[:1] == ctx.chain[:1]:
         return {"status": "off"}
+    chain = [s for s in ctx.explorer_chain if not s.startswith("api:")]  # the api backend serves prompt-only calls; the scout reads the repo
+    if not chain:
+        return {"status": "not_run", "error": "no CLI backend in the scout chain: the api backend serves prompt-only calls only, and the scout must read the repo"}
     with ctx.slock:
         cap = min(float(os.environ.get("FLOW_SCOUT_USD", "0.10")), ctx.free())
     if cap < 0.02:
@@ -1302,8 +1703,8 @@ def scout_pass(ctx):
         return {"status": "not_run", "error": TOKEN_SPENT}
     wt, base = str(ctx.plan_wt), ctx.plan["base"]
     changed = git(wt, "diff", "--name-only", f"{base}..HEAD").stdout.splitlines()
-    res, cost, tok = agents.call(ctx.explorer_chain, method.scout_prompt(ctx.plan["goal"], (ctx.plan.get("analysis") or {}).get("spec", ""), changed), agents.Opts(wt, agents.READ_TOOLS, cap, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted), [])
-    ctx.add_cost(cost, tok, role="scout", backend=res.backend)
+    res, cost, tok = agents.call(chain, method.scout_prompt(ctx.plan["goal"], (ctx.plan.get("analysis") or {}).get("spec", ""), changed), agents.Opts(wt, agents.READ_TOOLS, cap, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted, role="code", tag=ctx.pid), [])
+    ctx.add_cost(cost, tok, role="scout", backend=res.backend, unknown=res.unknown_cost)
     if not res.ok:
         return {"status": "not_run", "error": redact(res.error)[:200]}
     try:
@@ -1318,7 +1719,7 @@ def _json_call(ctx, chain, prompt, opts, role):
     err = ""
     for attempt in (0, 1):
         res, cost, tok = agents.call(chain, prompt + ("\n\nYour previous reply was not a JSON object. Reply with the JSON object only, no prose, no code fence." if attempt else ""), opts, [])
-        ctx.add_cost(cost, tok, role=role, backend=res.backend)
+        ctx.add_cost(cost, tok, role=role, backend=res.backend, unknown=res.unknown_cost)
         if not res.ok:
             raise PlanError(redact(res.error)[:200])
         try:
@@ -1347,7 +1748,7 @@ def review_pass(ctx):
     diff = method.cap_diff(redact_shapes(git(wt, "diff", f"{base}..HEAD").stdout), int(os.environ.get("FLOW_REVIEW_BYTES", "30000")))
     try:
         data = _json_call(ctx, ctx.chain, method.review_prompt(ctx.plan["goal"], (ctx.plan.get("analysis") or {}).get("spec", ""), changed, diff, _facts(ctx)),
-                          agents.Opts(wt, agents.READ_TOOLS, cap, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted, prompt_only=True, token_cap=ctx.token_cap()), "review")
+                          agents.Opts(wt, agents.READ_TOOLS, cap, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted, prompt_only=True, token_cap=ctx.token_cap(), role="general", tag=ctx.pid), "review")
         return method.parse_review(data, set(changed))
     except PlanError as e:
         return {"status": "not_run", "error": f"review reply unusable: {e}"[:500]}
@@ -1365,15 +1766,17 @@ def _accept_at(ctx, step, sha):
         return {"cmd": step["acceptance"], "ok": False, "rc": None, "tail": "no commit to check"}
     tmp = ctx.d / "claims-wt" / step["id"]
     tmp.parent.mkdir(parents=True, exist_ok=True)
-    with ctx.glock, _git_repo_lock(ctx.repo):
-        git(ctx.repo, "worktree", "remove", "--force", str(tmp), check=False)
-        git(ctx.repo, "worktree", "add", "-q", "--detach", str(tmp), sha)
     try:
+        with ctx.glock, _git_repo_lock(ctx.repo):
+            git(ctx.repo, "worktree", "remove", "--force", str(tmp), check=False, timeout=LONG_GIT_TIMEOUT)
+            git(ctx.repo, "worktree", "add", "-q", "--detach", str(tmp), sha, timeout=LONG_GIT_TIMEOUT)
         return accept(step, str(tmp))
     finally:
-        with ctx.glock, _git_repo_lock(ctx.repo):
-            git(ctx.repo, "worktree", "remove", "--force", str(tmp), check=False)
-        shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            with ctx.glock, _git_repo_lock(ctx.repo):
+                git(ctx.repo, "worktree", "remove", "--force", str(tmp), check=False, timeout=LONG_GIT_TIMEOUT)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)  # runs even when the remove timed out
 
 
 def run_claims(ctx):
@@ -1397,10 +1800,33 @@ def run_claims(ctx):
     if cap < 0.02:
         llm = {"status": "not_run", "error": "plan budget used up"}
     else:
-        llm = claims_llm.review(ctx.chain, claims.analysis_text(analysis), _claims_text(ctx), mc["rows"], cap,
-                                lambda chain, p, c: agents.call(chain, p, agents.Opts(wt, agents.READ_TOOLS, c, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted), []), wt=wt)
-        ctx.add_cost(llm.get("cost", 0), llm.get("tokens") or {})
-    return {"status": "ok", "machine": mc, "llm": llm, "blockers": mc["blockers"]}
+        llm = claims_llm.review(ctx.chain, claims.analysis_text(analysis), _claims_text(ctx), mc["rows"], cap, _claims_call(ctx, wt), wt=wt)
+    with ctx.slock:
+        ccap = min(float(os.environ.get("FLOW_CLAIM_CONTENT_USD", "0.05")), ctx.free())
+    content = claims_llm.content_review(ctx.chain, _content_claims(analysis), ccap, _claims_call(ctx, wt), wt=wt)  # advisory: off unless FLOW_CLAIM_CONTENT=1
+    return {"status": "ok", "machine": mc, "llm": llm, "content": content, "blockers": mc["blockers"]}
+
+
+def _claims_call(ctx, wt):
+    """The claims LLM calls: read-only and prompt-only (the api backend serves only prompt-only calls). Each call goes to the ledger as its own row."""
+    timeout = int(os.environ.get("FLOW_CALL_TIMEOUT", "300"))
+
+    def call(chain, p, c):
+        res, cost, tok = agents.call(chain, p, agents.Opts(wt, agents.READ_TOOLS, c, timeout, budget_exhausted=ctx.budget_exhausted, prompt_only=True, token_cap=ctx.token_cap(), tag=ctx.pid), [])
+        ctx.add_cost(cost, tok, role="claims", backend=getattr(res, "backend", ""), unknown=getattr(res, "unknown_cost", 0))
+        return res, cost, tok
+    return call
+
+
+def _content_claims(analysis):
+    """The research items as claims for the content check: the finding text, the cited file, and the line when the finding names one in that file."""
+    out = []
+    for item in analysis.get("research") or []:
+        if isinstance(item, dict):
+            file, finding = str(item.get("file", "")), str(item.get("finding", ""))
+            m = claims.CITE.search(finding)
+            out.append({"file": file, "text": f"{file}: {finding}", "line": claims._line_no(m.group(2)) if m and m.group(1) == file else None})
+    return out
 
 
 def _claims_for_decide(st):
@@ -1440,8 +1866,8 @@ def ship_pass(ctx):
                 return {"status": "not_run", "error": TOKEN_SPENT}
             try:  # the three personas run at once: each gets a third of what is left, so they cannot together overshoot it
                 data = _json_call(ctx, ctx.chain, method.persona_prompt(name, ctx.plan["goal"], spec, changed, diff, facts),
-                                  agents.Opts(wt, agents.READ_TOOLS, cap, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted, prompt_only=True, token_cap=ctx.token_cap(parts=len(method.PERSONAS))), f"ship:{name}")
-                return method.parse_persona(name, data, set(changed))
+                                  agents.Opts(wt, agents.READ_TOOLS, cap, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted, prompt_only=True, token_cap=ctx.token_cap(parts=len(method.PERSONAS)), role="general", tag=ctx.pid), f"ship:{name}")
+                return method.parse_persona(name, data, set(changed), wt=wt)
             except Exception as e:  # one persona failing must not hide the others
                 return {"status": "not_run", "error": f"{type(e).__name__}: {e}"[:500]}
         with ThreadPoolExecutor(len(method.PERSONAS)) as pool:
@@ -1462,6 +1888,7 @@ def _kill_orphans(d, st):
     if not pgids:
         return 0
     killed = sum(agents.kill_orphan_group(g) for g in pgids)
+    _check_transition(d / "state.json", st)
     _atomic(d / "state.json", json.dumps(st, indent=2, ensure_ascii=False))
     return killed
 
@@ -1482,15 +1909,24 @@ def _resume_if_dead(d, st, stale):
         n = int(st.get("resumes", 0)) + 1
         if n > int(os.environ.get("FLOW_MAX_RESUMES", "10")):  # a runner that keeps dying is a bug to read, not something to respawn forever
             st.update(status="failed", error=f"runner died {n - 1} times: giving up (flow-task retry {st['id']} to try again)", finished=engine.now())
+            _check_transition(d / "state.json", st)
             _atomic(d / "state.json", json.dumps(st, indent=2, ensure_ascii=False))
             _mirror(st["id"], status="failed")
+            _recover_log(st["id"], "gave_up", last, killed, n)
             return f"gave up on {st['id']} after {n - 1} resumes"
         st["resumes"] = n
+        _check_transition(d / "state.json", st)
         _atomic(d / "state.json", json.dumps(st, indent=2, ensure_ascii=False))
     finally:
         lk.close()
+    _recover_log(st["id"], "resumed", last, killed, n)
     spawn(st["id"])
     return f"resumed {st['id']} ({st['status']}, silent for {round(time.time() - last)}s)" + (f"; killed {killed} orphan agent group(s)" if killed else "")
+
+
+def _recover_log(pid, action, last, killed, resumes):
+    engine.log(json.dumps({"ts": engine.now(), "event": "recover", "plan": pid, "action": action, "silent_s": round(time.time() - last),
+                           "killed": killed, "resumes": resumes}))
 
 
 def diagnose(tid):
@@ -1563,7 +1999,7 @@ def report(pid):
     steps = {s["id"]: s for s in plan["steps"]}
     L = [f"# Báo cáo kế hoạch {pid}: {st['status'].upper()}", "", f"- Mục tiêu: {plan['goal']}", f"- Branch để review: `flow/{pid}` (base `{plan['base'][:10]}`)",
          f"- Model/backend: {st.get('parent_model') or 'default'} | chain thực tế: {sorted({v.get('backend', '') for v in st['steps'].values() if v.get('backend')})}",
-         f"- Chi phí: ${st.get('cost_usd', 0) + st.get('plan_cost_usd', 0):.4f} | thời gian: {st.get('duration_s', '?')}s | plan hash `{st.get('plan_hash', '')}`", ""]
+         f"- Chi phí: {_cost_text(st)} | thời gian: {st.get('duration_s', '?')}s | plan hash `{st.get('plan_hash', '')}`", ""]
     pt = [e for e in st.get("plan_trace", []) if e["action"] != "done"]
     L += [f"- Lập kế hoạch bởi: {[e['backend'] for e in st.get('plan_trace', []) if e['action'] == 'done']}"] + [f"  - API {e['backend']} lần {e['attempt']}: {e['error'][:120]} → {e['action']}" for e in pt]
     L += ["", "## Làm rõ yêu cầu (phỏng vấn)", ""] + interview.report_md(plan.get("brief"))
@@ -1627,6 +2063,11 @@ def report(pid):
             L += [f"- chặn: {b}" for b in cl.get("blockers") or []] or ["- chặn: không có"]
             L += [f"- [{f['verdict']}] {f['item']} — {f['evidence']}" for f in llm.get("findings", [])]
             L += [f"- lượt LLM đối chiếu: {llm.get('status', 'không chạy (plan chưa tích hợp)')}" + (f" ({llm['error']})" if llm.get("error") else "")]
+            ct = cl.get("content") or {}
+            if ct.get("status") not in (None, "off"):  # advisory: shown, never a blocker
+                vs = [c["verdict"] for c in ct.get("checks", [])]
+                nj = len(ct.get("not_judged") or [])
+                L += [f"- kiểm tra nội dung trích dẫn (tùy chọn, advisory, không chặn): {ct['status']}" + (f" — supported {vs.count('supported')}, unsupported {vs.count('unsupported')}, unclear {vs.count('unclear')}, không chấm {nj}" if ct["status"] == "ok" else f" ({ct.get('error') or ct.get('reason') or ''})")]
         else:
             L += [f"- {cl.get('status')}: {cl.get('reason') or cl.get('error') or ''}"]
     L += [""] + method.ship_md(st.get("ship") or {})
@@ -1639,10 +2080,28 @@ def report(pid):
         L += ["", "## Token theo vai trò", "", "| Vai trò | Backend | Lượt | Input | Cache đọc | Output | Suy nghĩ |", "|---|---|---|---|---|---|---|"]
         L += [f"| {r} | {b} | {a[0]} | {a[1]} | {a[2]} | {a[3]} | {a[4]} |" for (r, b), a in agg.items()]
     L += _token_md(st)
-    L += ["", "## Cách review", f"- `git diff {plan['base'][:10]}..flow/{pid}` xem toàn bộ thay đổi", f"- `git merge flow/{pid}` khi đồng ý; `git worktree remove plans/{pid}/wt/_plan` để dọn"]
+    try:
+        cleanup = f"`git worktree remove {wt_root(d, st, plan.get('repo')) / '_plan'}` để dọn"
+    except PlanError:  # every candidate is a symlink and nothing is pinned: no path to show; the rest of the report still writes
+        cleanup = "không có thư mục worktree hợp lệ để dọn (mọi ứng viên là symlink, không có đường dẫn đã ghim)"
+    L += ["", "## Cách review", f"- `git diff {plan['base'][:10]}..flow/{pid}` xem toàn bộ thay đổi", f"- `git merge flow/{pid}` khi đồng ý; {cleanup}"]
     (d / "report.md").write_text(redact("\n".join(L) + "\n"), encoding="utf-8")
     _atomic(d / "report.json", json.dumps(redact_obj({"plan": plan, "state": st}), indent=2, ensure_ascii=False))
     return d / "report.md"
+
+
+def _unknown_row(unknown):
+    """A ledger row of a call with an unknown USD cost: cost_usd None (never 0). Known calls keep the row as before."""
+    return {"cost_usd": None} if unknown else {}
+
+
+def _cost_text(st):
+    """The plan's USD total. With unknown-cost calls it is a lower bound: those calls' tokens count, their USD does not."""
+    text = f"${st.get('cost_usd', 0) + st.get('plan_cost_usd', 0):.4f}"
+    n = st.get("cost_unknown_calls", 0)
+    if n:
+        text += f" (cận dưới: {n} lượt chưa có giá USD, không tính vào tổng)"
+    return text
 
 
 def _token_md(st):
@@ -1697,7 +2156,7 @@ def where_text(pid, plan_, state, d, limit=WHERE_LIMIT):
 
 def latest_here():
     """Newest plan of the caller's repo. Plan ids start with a timestamp, so reverse name order is newest first."""
-    here = os.path.realpath(repo())
+    here = os.path.realpath(toplevel(repo()) or repo())  # plan.json repo is the work-tree root (create), so compare roots
     for sf in sorted(plans_dir().glob("*/state.json"), reverse=True):
         try:
             p = json.loads((sf.parent / "plan.json").read_text(encoding="utf-8"))

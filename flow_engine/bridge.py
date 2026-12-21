@@ -11,6 +11,7 @@ import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 
 def agent_system():
@@ -73,6 +74,14 @@ def _mcp_headers(with_session: bool) -> dict:
     return headers
 
 
+def _loads(text: str) -> Any:
+    """json.loads for untrusted reply text: deep nesting raises RecursionError, which the callers' contract says is a ValueError."""
+    try:
+        return json.loads(text)
+    except RecursionError as e:
+        raise ValueError(f"JSON nested too deep: {e}")
+
+
 def _mcp_post(payload: dict, with_session: bool, timeout: float):
     """POST one JSON-RPC message. Returns (status, headers-dict, body-bytes); raises on transport errors."""
     data = json.dumps(payload).encode("utf-8")
@@ -93,7 +102,7 @@ def _mcp_parse(headers: dict, body: bytes, req_id: int):
         for event in text.replace("\r\n", "\n").replace("\r", "\n").split("\n\n"):
             chunk = "\n".join(line[5:] for line in event.split("\n") if line.startswith("data:"))
             try:
-                reply = json.loads(chunk)
+                reply = _loads(chunk)
             except ValueError:
                 continue
             if isinstance(reply, dict) and "method" not in reply and type(reply.get("id")) is int and reply["id"] == req_id:
@@ -101,7 +110,7 @@ def _mcp_parse(headers: dict, body: bytes, req_id: int):
         else:
             raise ValueError("SSE stream missing matching response")
     else:
-        reply = json.loads(text)
+        reply = _loads(text)
     if (not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0" or "method" in reply
             or type(reply.get("id")) is not int or reply["id"] != req_id
             or ("result" in reply) == ("error" in reply)):
@@ -208,7 +217,7 @@ def _mcp_items(result):
     if not text:
         return []
     try:
-        data = json.loads(text)
+        data = _loads(text)
     except ValueError:
         return [text]
     if isinstance(data, list):
@@ -229,7 +238,7 @@ def _mcp_recipe(result) -> str:
     if not text:
         return ""
     try:
-        data = json.loads(text)
+        data = _loads(text)
     except ValueError:
         return text
     if isinstance(data, dict) and isinstance(data.get("recipe"), str):
@@ -280,6 +289,6 @@ def get_recipe(names):
         return _mcp_recipe(result)[:500]
     p = run_agent("memory", "recipe-get", "--key", key, timeout=30)
     try:
-        return json.loads(p.stdout)["recipe"][:500] if p.returncode == 0 else ""
+        return _loads(p.stdout)["recipe"][:500] if p.returncode == 0 else ""
     except (ValueError, KeyError, TypeError):  # "No recipe found ..." is plain text
         return ""

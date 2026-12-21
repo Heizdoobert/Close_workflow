@@ -18,6 +18,12 @@ _CONFIG_ENV = re.compile(r"^(FLOW_[A-Z_0-9]*|OPENAI_API_KEY|ANTHROPIC_API_KEY)$"
 
 
 @pytest.fixture(autouse=True)
+def isolated_worktree_root(tmp_path_factory, monkeypatch):
+    """Step worktrees go to $XDG_CACHE_HOME/flow/wt: point it at a per-test dir so no test writes to the real ~/.cache."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path_factory.mktemp("xdg-cache")))
+
+
+@pytest.fixture(autouse=True)
 def isolated_config_env(monkeypatch):
     """Remove every flow/model/backend env var a test does not set itself.
 

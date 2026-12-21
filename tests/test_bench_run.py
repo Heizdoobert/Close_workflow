@@ -215,6 +215,7 @@ def test_accept_sh_timeout_is_reward_zero(accept_env, monkeypatch):
 
 
 def test_accept_sh_runs_under_bwrap_when_available(accept_env, monkeypatch):
+    monkeypatch.setenv('FLOW_BASH', 'bash')  # pin the shell: on Windows _bash() picks Git Bash's full path
     monkeypatch.setattr(bench.sandbox, 'available', lambda: 'bwrap')
     argvs = []
 
@@ -283,3 +284,118 @@ def test_results_json_keeps_turns_and_denied(bench_dir, monkeypatch):
     assert res['tasks']['t1']['turns'] == 2
     assert res['tasks']['t1']['denied'] == 1
     assert 'events' not in res['tasks']['t1']
+
+
+@pytest.fixture
+def replay_repo(tmp_path, monkeypatch):
+    """A git repo with two committed bench tasks (t1 passes, t2 fails) and a committed tests/ dir."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('FLOW_BENCH_UNSANDBOXED', '1')
+    for name, body in (('t1', 'exit 0'), ('t2', 'exit 1'), ('t3', 'grep -q ok tests/check.txt')):
+        d = tmp_path / 'harness' / 'bench' / name
+        d.mkdir(parents=True)
+        (d / 'task.md').write_text('do it', encoding='utf-8')
+        (d / 'accept.sh').write_text(body, encoding='utf-8')
+    (tmp_path / 'tests').mkdir()
+    (tmp_path / 'tests' / 'check.txt').write_text('ok\n', encoding='utf-8')
+    subprocess.run(['git', 'init', '-q'], cwd=tmp_path, check=True)
+    subprocess.run(['git', 'add', '-A'], cwd=tmp_path, check=True)
+    subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'bench'], cwd=tmp_path, check=True)
+    return tmp_path
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: runs accept.sh via bash")
+def test_replay_ignores_a_worktree_edit_to_accept_sh(replay_repo, capsys):
+    (replay_repo / 'harness' / 'bench' / 't1' / 'accept.sh').write_text('exit 1', encoding='utf-8')  # uncommitted edit
+    assert bench.cmd_replay(['HEAD']) == 1  # t2 fails, so the run is not all-pass
+    sha = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=replay_repo, capture_output=True, text=True, check=True).stdout.strip()
+    res = json.loads((replay_repo / 'harness' / 'replay' / f'{sha}.json').read_text(encoding='utf-8'))
+    assert res['tasks']['t1']['accept_exit'] == 0  # the committed accept.sh won
+    assert res['tasks']['t2']['accept_exit'] == 1
+    out = capsys.readouterr().out
+    assert 'replay t1 rc=0' in out and 'replay t2 rc=1' in out
+    assert out.splitlines()[-1] == 'NEXT: flow-task bench run'
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: runs accept.sh via bash")
+def test_replay_uses_the_ref_tests_not_the_worktree_copy(replay_repo):
+    (replay_repo / 'tests' / 'check.txt').write_text('bad\n', encoding='utf-8')  # worktree edit
+    assert bench.cmd_replay(['HEAD']) == 1
+    sha = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=replay_repo, capture_output=True, text=True, check=True).stdout.strip()
+    res = json.loads((replay_repo / 'harness' / 'replay' / f'{sha}.json').read_text(encoding='utf-8'))
+    assert res['tasks']['t3']['accept_exit'] == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: runs accept.sh via bash")
+def test_replay_failing_task_gives_nonzero_rc(replay_repo):
+    assert bench.cmd_replay(['HEAD']) == 1
+
+
+def test_replay_refuses_an_unknown_ref(replay_repo):
+    with pytest.raises(bench.BenchError, match='unknown git ref'):
+        bench.cmd_replay(['no-such-ref-xyz'])
+
+
+def test_replay_needs_a_ref_argument(replay_repo):
+    with pytest.raises(bench.BenchError, match='usage'):
+        bench.cmd_replay([])
+
+
+@pytest.mark.parametrize('rc, sandboxed, want', [
+    (0, True, 'pass'), (0, False, 'pass'),
+    (1, True, 'fail'), (123, True, 'fail'),
+    (124, True, 'timeout'), (-1, True, 'timeout'),
+    (128, True, 'killed'), (137, True, 'killed'), (-9, True, 'killed'),
+    (1, False, 'no_sandbox'), (124, False, 'timeout'),
+])
+def test_exit_class_names_the_outcome(rc, sandboxed, want):
+    assert bench.exit_class(rc, sandboxed) == want
+
+
+def test_pick_bash_prefers_git_bash_over_wsl(monkeypatch):
+    git = r'C:\Program Files\Git\cmd\git.exe'
+    git_bash = r'C:\Program Files\Git\bin\bash.exe'
+    wsl = r'C:\Windows\System32\bash.exe'
+    store = r'C:\Users\x\AppData\Local\Microsoft\WindowsApps\bash.exe'
+    other = r'D:\msys64\usr\bin'
+    files = {git_bash, wsl, store, other + '\\bash.exe'}
+    is_file = lambda p: p in files  # noqa: E731
+    # PATH lists another bash.exe BEFORE the Git dir: the git-derived one must still win (a PATH-first order picks D:)
+    assert bench.pick_bash([r'C:\Windows\System32', other, r'C:\Program Files\Git\bin'], git, is_file) == git_bash
+    assert bench.pick_bash([r'C:\Windows\System32', other], git, is_file) == git_bash  # no Git dir on PATH, git still wins
+    assert bench.pick_bash([r'C:\Windows\System32', r'C:\Program Files\Git\bin'], git, is_file) == git_bash  # git first
+    assert bench.pick_bash([r'C:\Windows\System32'], None, is_file) == 'bash'  # WSL alone is not used
+    assert bench.pick_bash([r'C:\Windows\System32', r'C:\Users\x\AppData\Local\Microsoft\WindowsApps'], None, is_file) == 'bash'
+    assert bench.pick_bash([r'C:\Windows\System32', other], None, is_file) == other + '\\bash.exe'
+    monkeypatch.setenv('FLOW_BASH', '/custom/bash')
+    assert bench._bash() == '/custom/bash'
+
+
+def test_pick_bash_skips_relative_path_entries_and_git():
+    """shutil.which can return a cwd-relative git, and PATH can hold '.' or a relative dir: only absolute candidates are used (ntpath, runs on Linux)."""
+    other = r'D:\msys64\usr\bin'
+    rel_git_bash = r'.\Git\bin\bash.exe'  # what a relative git.exe would point at
+    files = {other + '\\bash.exe', '.\\bash.exe', r'rel\bin\bash.exe', rel_git_bash}
+    is_file = lambda p: p in files  # noqa: E731
+    # '.' and 'rel\bin' come first on PATH but are relative: skipped, the absolute D: bash wins
+    assert bench.pick_bash(['.', r'rel\bin', other], None, is_file) == other + '\\bash.exe'
+    # a relative git.exe must not seed a git-derived bash
+    assert bench.pick_bash(['.', other], r'.\Git\cmd\git.exe', is_file) == other + '\\bash.exe'
+    assert bench.pick_bash(['.', r'rel\bin'], r'.\Git\cmd\git.exe', is_file) == 'bash'
+
+
+def test_run_task_records_exit_class_no_sandbox(bench_dir, monkeypatch):
+    monkeypatch.setattr(bench.sandbox, 'available', lambda: None)
+    r = bench.run_task(bench.BENCH / 't2', 1)
+    assert r['accept_exit'] == 1 and r['exit_class'] == 'no_sandbox'
+    assert bench.run_task(bench.BENCH / 't1', 1)['exit_class'] == 'pass'
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: runs accept.sh via bash")
+def test_replay_records_exit_class(replay_repo, monkeypatch):
+    monkeypatch.setattr(bench.sandbox, 'available', lambda: None)
+    bench.cmd_replay(['HEAD'])
+    sha = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=replay_repo, capture_output=True, text=True, check=True).stdout.strip()
+    res = json.loads((replay_repo / 'harness' / 'replay' / f'{sha}.json').read_text(encoding='utf-8'))
+    assert res['tasks']['t1']['exit_class'] == 'pass'
+    assert res['tasks']['t2']['exit_class'] == 'no_sandbox'

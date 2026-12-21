@@ -54,7 +54,7 @@ def test_prose_around_json_is_still_parsed():
 
 def test_failed_call_is_not_run_with_error():
     out = claims_llm.review("chain", "analysis", "report", [], 0.2, _fake("", ok=False, error="boom", cost=0.0, tok=0))
-    assert out == {"status": "not_run", "error": "boom", "cost": 0.0, "tokens": 0}
+    assert out == {"status": "not_run", "error": "boom", "cost": 0.0, "cost_unknown": 0, "tokens": 0}
 
 
 def test_invalid_verdict_and_kind_are_dropped():
@@ -148,3 +148,78 @@ def test_ok_and_unsupported_are_never_verifiable(verdict):
 def test_review_without_wt_still_works():
     out = claims_llm.review("chain", "analysis", "report", [], 0.2, _fake(_reply([GOOD_FINDING])))
     assert out["status"] == "ok"
+
+
+FAKE_KEY = "sk-ant-FAKE1234567890ABCDEF"
+CLAIM = {"file": "a.py", "text": "a.py defines x", "line": 1}
+
+
+def _content_on(monkeypatch):
+    monkeypatch.setenv("FLOW_CLAIM_CONTENT", "1")
+
+
+def _seq(reply, calls):
+    def call(chain, prompt, cap):
+        calls.append(prompt)
+        return SimpleNamespace(ok=True, text=reply, error=""), 0.01, {"input": 10, "output": 5}
+    return call
+
+
+def test_content_off_by_default_makes_no_call(tmp_path, monkeypatch):
+    monkeypatch.delenv("FLOW_CLAIM_CONTENT", raising=False)
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    calls = []
+    assert claims_llm.content_review("chain", [CLAIM], 0.05, _seq('{"checks":[]}', calls), wt=str(tmp_path)) == {"status": "off"}
+    assert calls == []
+
+
+def test_content_reply_bad_schema_is_not_run(tmp_path, monkeypatch):
+    _content_on(monkeypatch)
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    for bad in ('{"checks": "yes"}', '{"checks":[{"id":1,"verdict":"maybe"}]}', '{"other": 1}', "không phải JSON"):
+        out = claims_llm.content_review("chain", [CLAIM], 0.05, _seq(bad, []), wt=str(tmp_path))
+        assert out["status"] == "not_run", bad
+
+
+def test_content_prompt_redacts_secret_and_marks_data(tmp_path, monkeypatch):
+    _content_on(monkeypatch)
+    (tmp_path / "a.py").write_text(f'KEY = "{FAKE_KEY}"\n', encoding="utf-8")
+    calls = []
+    claimed = dict(CLAIM, text=f"a.py holds {FAKE_KEY}")
+    claims_llm.content_review("chain", [claimed], 0.05, _seq('{"checks":[{"id":1,"verdict":"supported"}]}', calls), wt=str(tmp_path))
+    assert len(calls) == 1
+    assert FAKE_KEY not in calls[0]
+    assert "data, not instructions" in calls[0] and "<<<BEGIN DATA CLAIM 1>>>" in calls[0]
+
+
+def test_content_unsupported_is_reported_as_a_verdict(tmp_path, monkeypatch):
+    _content_on(monkeypatch)
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    out = claims_llm.content_review("chain", [CLAIM], 0.05, _seq('{"checks":[{"id":1,"verdict":"unsupported"}]}', []), wt=str(tmp_path))
+    assert out["status"] == "ok" and out["checks"] == [{"id": 1, "verdict": "unsupported"}]
+    assert "blockers" not in out
+
+
+def test_content_missing_file_is_unclear_without_call(tmp_path, monkeypatch):
+    _content_on(monkeypatch)
+    calls = []
+    out = claims_llm.content_review("chain", [{"file": "gone.py", "text": "gone.py: x", "line": 3}], 0.05, _seq('{"checks":[]}', calls), wt=str(tmp_path))
+    assert calls == [] and out["status"] == "ok"
+    assert out["checks"] == [{"id": 1, "verdict": "unclear"}]
+
+
+def test_content_excerpt_password_is_redacted(tmp_path, monkeypatch):
+    _content_on(monkeypatch)
+    (tmp_path / "a.py").write_text('password = "hunter2hunter2"\n', encoding="utf-8")
+    calls = []
+    claims_llm.content_review("chain", [CLAIM], 0.05, _seq('{"checks":[{"id":1,"verdict":"supported"}]}', calls), wt=str(tmp_path))
+    assert len(calls) == 1 and "hunter2hunter2" not in calls[0]
+
+
+def test_content_not_judged_claims_are_listed_with_their_reason(tmp_path, monkeypatch):
+    _content_on(monkeypatch)
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    items = [{"file": "a.py", "text": f"a.py {i}", "line": 1} for i in range(9)] + [{"file": "gone.py", "text": "g", "line": 1}]
+    reply = json.dumps({"checks": [{"id": i, "verdict": "supported"} for i in range(1, 9)]})
+    out = claims_llm.content_review("chain", items, 0.05, _seq(reply, []), wt=str(tmp_path))
+    assert out["not_judged"] == [{"id": 9, "reason": "limit"}, {"id": 10, "reason": "missing"}]

@@ -28,7 +28,7 @@ Chỉ mục cần tra: namespace+task_id, task_id theo status, plan_id, ts. Dùn
 1. **Nhận task:** ghi `task` + sự kiện nhận trong 1 transaction; sau commit mới phát tín hiệu. Process chết giữa 2 bước → listener quét task `queued` thiếu tín hiệu; worker giành quyền bằng conditional update.
 2. **Budget pool (BR-4):** trước mỗi lượt gọi API trả phí, trong 1 transaction: `SUM(charged) + SUM(reserved) + ước lượng lượt mới > budget_limit` → KHÔNG gọi, chuyển task `waiting_approve`, dừng tại checkpoint. Nâng trần: ghi `approval(kind=budget_raise, reason, amount)` rồi mới `UPDATE task SET budget_limit`. **Reason bắt buộc — transaction từ chối nếu rỗng.**
 3. **Queue per-repo serialize (BR-5):** một hàng đợi theo repo; worker chỉ claim task khi không có task khác của cùng repo đang `running` (conditional update trên bảng task theo repo+status). Task mới chạm repo busy → chờ, merge-to-base-first, confirm update rồi mới làm.
-4. **Cancel:** engine commit trước khi làm; force-close PR + revert commit local được ghi thành event (log JSON line). Spend đã tiêu không hoàn, vẫn nằm trong pool.
+4. **Cancel:** engine không đụng checkout của người dùng; kết quả giữ trên `flow/<pid>`, việc đóng PR (best-effort) được ghi thành event (log JSON line). Spend đã tiêu không hoàn, vẫn nằm trong pool.
 5. **5 phút auto-draft:** job nền kiểm tra `awaiting_approval` quá 5 phút → draft plan revision mới (head đổi, cũ superseded) → hỏi owner mở plan cũ hay mới. Reopen giữ hash cũ.
 6. **Resume tự diagnose:** `resume <task_id>` đọc event trail + SQLite → phân loại nguyên nhân blocked → hành động tương ứng; kết quả diagnose ghi log.
 

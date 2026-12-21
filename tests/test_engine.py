@@ -263,3 +263,57 @@ def test_repo_lock_lives_in_git_dir_and_never_poisons_the_repo(fake_redis, monke
     lock.close()
     assert engine._repo_lock(repo) is not None           # released with the process handle
     assert engine._repo_lock(tmp_path / "not-a-repo") is None
+
+
+def test_workdir_fallback_logs_once_when_intake_read_fails(fake_redis, monkeypatch, tmp_path):
+    """Ops visibility: a failed intake read still falls back to FLOW_WORKDIR, and now leaves one JSON line."""
+    import sqlite3
+    log_file = tmp_path / "flow_engine.log"
+    monkeypatch.setattr(engine, "LOGS", tmp_path)
+    monkeypatch.setattr(engine, "LOG", log_file)
+    monkeypatch.setenv("FLOW_WORKDIR", str(tmp_path / "env"))
+
+    def boom(*a, **k):
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(engine.intake, "transaction", boom)
+
+    assert engine._task_workdir("do the thing", "123") == Path(str(tmp_path / "env"))  # same dir as before
+    lines = [json.loads(x) for x in log_file.read_text(encoding="utf-8").splitlines()]
+    assert len(lines) == 1
+    assert lines[0]["event"] == "workdir_fallback" and lines[0]["task_id"] == "123"
+    assert lines[0]["reason"] == "OperationalError" and lines[0]["used"] == "FLOW_WORKDIR"
+
+    log_file.unlink()
+    assert engine._task_workdir("plain text", "") == Path(str(tmp_path / "env"))  # plain text, no tid: no line
+    assert not log_file.exists()
+
+
+def test_workdir_fallback_logs_bad_json_but_not_plain_text(fake_redis, monkeypatch, tmp_path):
+    log_file = tmp_path / "flow_engine.log"
+    monkeypatch.setattr(engine, "LOGS", tmp_path)
+    monkeypatch.setattr(engine, "LOG", log_file)
+    monkeypatch.delenv("FLOW_WORKDIR", raising=False)
+
+    assert engine._task_workdir("{not json", "") == engine.ROOT
+    lines = [json.loads(x) for x in log_file.read_text(encoding="utf-8").splitlines()]
+    assert len(lines) == 1 and lines[0]["event"] == "workdir_fallback" and lines[0]["used"] == "ROOT"
+
+    log_file.unlink()
+    assert engine._task_workdir("plain text", "") == engine.ROOT
+    assert not log_file.exists()
+
+
+def test_workdir_fallback_survives_an_unwritable_log(fake_redis, monkeypatch, tmp_path):
+    """A bad log must not turn the intake fallback into a crash: LOGS is a regular file, so log() raises OSError."""
+    import sqlite3
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(engine, "LOGS", blocker)
+    monkeypatch.setattr(engine, "LOG", blocker / "flow_engine.log")
+    monkeypatch.setenv("FLOW_WORKDIR", str(tmp_path / "env"))
+
+    def boom(*a, **k):
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(engine.intake, "transaction", boom)
+
+    assert engine._task_workdir("do the thing", "123") == Path(str(tmp_path / "env"))
