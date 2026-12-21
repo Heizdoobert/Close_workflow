@@ -22,4 +22,4 @@ if ! command -v "$MYPY" >/dev/null 2>&1; then
 fi
 
 "$RUFF" check .
-"$MYPY" flow_engine/secrets.py flow_engine/claims.py flow_engine/cost.py flow_engine/apiprice.py flow_engine/result.py flow_engine/apilog.py flow_engine/resp.py flow_engine/notify.py flow_engine/method.py flow_engine/plantokens.py flow_engine/planprompts.py flow_engine/backend_config.py flow_engine/planbase.py
+"$MYPY" flow_engine/secrets.py flow_engine/claims.py flow_engine/cost.py flow_engine/apiprice.py flow_engine/result.py flow_engine/apilog.py flow_engine/resp.py flow_engine/notify.py flow_engine/method.py flow_engine/plantokens.py flow_engine/planprompts.py flow_engine/backend_config.py flow_engine/planbase.py $(ls -d flow_engine/agentbridge flow_engine/flowexec 2>/dev/null)
