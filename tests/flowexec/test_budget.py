@@ -131,6 +131,13 @@ def test_charged_once_per_message_id(tmp_path: Path) -> None:
     assert m.charged == 110 + 210
 
 
+def test_smaller_repeat_never_lowers_charged(tmp_path: Path) -> None:
+    m = WorkerMonitor(tmp_path, tmp_path / "h.md")
+    m.on_line(ln(100, out=300))
+    m.on_line(ln(100, out=3))
+    assert m.charged == 400
+
+
 def test_same_id_latest_wins(tmp_path: Path) -> None:
     m = WorkerMonitor(tmp_path, tmp_path / "h.md")
     m.on_line(ln(100, out=3))  # partial output snapshot (S-3)
@@ -186,6 +193,9 @@ def test_handover_ready_rejects_symlink_dir_and_oversize(tmp_path: Path) -> None
     d = tmp_path / "d.md"
     d.mkdir()
     assert not WorkerMonitor(tmp_path, d).handover_ready()
+    hl = tmp_path / "hl.md"
+    os.link(secret, hl)  # hard link to another file: refused (defence in depth)
+    assert not WorkerMonitor(tmp_path, hl).handover_ready()
     big = tmp_path / "big.md"
     big.write_bytes(b"x" * (1024 * 1024 + 1))
     assert not WorkerMonitor(tmp_path, big).handover_ready()
@@ -380,9 +390,16 @@ def test_quota_allowed_event_is_not_quota_on_success() -> None:
     assert detect_quota([line], 0, NOW) is None
 
 
-def test_quota_any_marker_with_nonzero_rc() -> None:
-    line = j(type="rate_limit_event", rate_limit_info={"status": "allowed", "resetsAt": NOW + 60})
+def test_quota_statusless_event_counts_only_on_nonzero_rc() -> None:
+    line = j(type="rate_limit_event", rate_limit_info={"resetsAt": NOW + 60})
     assert detect_quota([line], 1, NOW) == Quota(NOW + 60)
+    assert detect_quota([line], 0, NOW) is None
+
+
+def test_quota_allowed_events_never_turn_a_crash_into_quota() -> None:
+    for status in ("allowed", "allowed_warning"):
+        line = j(type="rate_limit_event", rate_limit_info={"status": status, "resetsAt": NOW + 60})
+        assert detect_quota([line], 1, NOW) is None
 
 
 def test_quota_marker_rate_limit_error() -> None:
@@ -398,10 +415,9 @@ def test_quota_marker_assistant_error_rate_limit() -> None:
 
 def test_quota_marker_api_error_status() -> None:
     assert detect_quota([j(type="result", is_error=True, api_error_status=429)], 1, NOW) == Quota(None)
-    assert detect_quota([j(type="result", is_error=True, api_error_status=429)], 0, NOW) == Quota(None)
-    assert detect_quota([j(type="result", api_error_status=500)], 1, NOW) == Quota(None)  # soft: rc != 0
-    assert detect_quota([j(type="result", api_error_status=500)], 0, NOW) is None
-    assert detect_quota([j(type="result", api_error_status=None)], 1, NOW) is None
+    assert detect_quota([j(type="result", is_error=True, api_error_status="429")], 0, NOW) == Quota(None)
+    for code in (400, 401, 500, 529, None):  # a crash with another status is FAILED_WORKER, not a quota wait
+        assert detect_quota([j(type="result", is_error=True, api_error_status=code)], 1, NOW) is None
 
 
 def test_quota_marker_at_limit() -> None:
@@ -410,10 +426,22 @@ def test_quota_marker_at_limit() -> None:
     assert detect_quota([j(type="rate_limit_event", rate_limit_info={"at_limit": True, "resets_at": NOW + 5})], 0, NOW) == Quota(NOW + 5)
 
 
-def test_quota_marker_resets_at_keys() -> None:
-    assert detect_quota([j(resets_at=NOW + 7)], 2, NOW) == Quota(NOW + 7)
-    assert detect_quota([j(resetsAt=NOW + 8)], 2, NOW) == Quota(NOW + 8)
-    assert detect_quota([j(resets_at=NOW + 7)], 0, NOW) is None  # soft, rc 0
+def test_quota_bare_reset_field_is_not_a_marker() -> None:
+    assert detect_quota([j(resets_at=NOW + 7)], 2, NOW) is None
+    assert detect_quota([j(resetsAt=NOW + 8)], 2, NOW) is None
+
+
+def test_quota_reset_key_spellings_on_a_marker() -> None:
+    for k in ("resets_at", "resetsAt"):
+        line = j(type="rate_limit_event", rate_limit_info={"status": "rejected", k: NOW + 7})
+        assert detect_quota([line], 0, NOW) == Quota(NOW + 7)
+
+
+def test_quota_reset_is_the_limit_that_was_hit_not_the_weekly_one() -> None:
+    info = {"status": "rejected", "resetsAt": NOW + 3600, "weekly_resets_at": NOW + 6 * 86400}
+    assert detect_quota([j(type="rate_limit_event", rate_limit_info=info)], 1, NOW) == Quota(NOW + 3600)
+    only = {"status": "rejected", "weekly_resets_at": NOW + 86400}
+    assert detect_quota([j(type="rate_limit_event", rate_limit_info=only)], 1, NOW) == Quota(NOW + 86400)
 
 
 def test_quota_no_quota_specific_exit_code() -> None:
@@ -435,7 +463,7 @@ def test_quota_reset_units_defensive() -> None:
     assert reset("2027-01-15T08:00:00Z") == 1800000000.0
     assert reset("2027-01-15T08:00:00+00:00") == 1800000000.0
     assert reset("2027-01-15T08:00:00") == 1800000000.0  # naive = UTC
-    for junk in ("soon", True, None, [], {}, float("nan"), float("inf"), -5):
+    for junk in ("soon", True, None, [], {}, float("nan"), float("inf"), -5, 10**400, "0001-01-01T00:00:00+23:59"):
         assert reset(junk) is None
 
 
@@ -449,8 +477,18 @@ def test_quota_picks_hard_line_reset_over_soft_and_latest() -> None:
 def test_quota_text_markers_on_non_json_lines() -> None:
     assert detect_quota([f"Claude AI usage limit reached|{int(NOW + 50)}"], 1, NOW) == Quota(NOW + 50)
     assert detect_quota(["API Error: 429 Too Many Requests"], 1, NOW) == Quota(None)
-    assert detect_quota(["API Error: 429 Too Many Requests"], 0, NOW) is None
-    assert detect_quota(["all fine"], 1, NOW) is None
+    assert detect_quota(["API Error: 429 Too Many Requests"], 0, NOW) == Quota(None)
+    for text in ("all fine", "Processed 429 files", "rate limit docs updated"):
+        assert detect_quota([text], 1, NOW) is None
+
+
+def test_quota_error_result_text() -> None:
+    hard = j(type="result", is_error=True, result="API Error: 429 Too Many Requests")
+    assert detect_quota([hard], 0, NOW) == Quota(None)
+    ok = j(type="result", is_error=True, result="Processed 429 files and rate limit docs")
+    assert detect_quota([ok], 1, NOW) is None
+    not_err = j(type="result", is_error=False, result="usage limit reached|429 Too Many Requests")
+    assert detect_quota([not_err], 1, NOW) is None
 
 
 def test_quota_ignores_worker_controlled_content() -> None:

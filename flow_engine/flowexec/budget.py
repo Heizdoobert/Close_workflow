@@ -57,7 +57,7 @@ def _read_ctl_file(path: Path) -> Optional[str]:
         dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_CTL_FILE:
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1 or st.st_size > MAX_CTL_FILE:
             return None
         data = b""
         while len(data) <= MAX_CTL_FILE:
@@ -82,7 +82,12 @@ class WorkerMonitor:
 
     ``on_line`` returns the state after the line: "ok", "flagged" or "kill"; the state
     never goes back. Tokens are counted once per ``message.id`` (latest snapshot wins,
-    S-3: one API message is several assistant lines and stream output_tokens are partial).
+    S-3: one API message is several assistant lines and stream output_tokens are partial;
+    a repeat never lowers the count, so ``charged`` only grows).
+
+    A single message that jumps from below ``flag_at`` to ``kill_at`` kills without a flag.
+    A flag that already exists counts as raised: the runner must remove it before a
+    continuation worker reuses the flag directory.
     """
 
     def __init__(
@@ -126,7 +131,8 @@ class WorkerMonitor:
         else:  # cannot de-duplicate: count it rather than miss it
             self._anon += 1
             key = "\0anon%d" % self._anon
-        tokens = context_tokens(usage)
+        # counts of one message only grow (S-3); max keeps `charged` monotonic (charge() rejects negatives)
+        tokens = max(context_tokens(usage), self._seen.get(key, 0))
         self._charged += tokens - self._seen.get(key, 0)
         self._seen[key] = tokens
         return tokens
@@ -234,7 +240,9 @@ def _fence(body: str) -> str:
 def resolve_handover(ctl: Path, brief: str) -> Optional[Tuple[str, bool]]:
     """Continuation brief: worker handover.md, else C3 script handover, else None (FAILED_CONTEXT).
 
-    Returns ``(text, generated)``. The script handover needs ``checkpoint.json``; the
+    Returns ``(text, generated)``. When ``generated`` is False the text is the worker's
+    handover.md verbatim, without the brief: the caller adds the original brief (spec 6.5).
+    The script handover needs ``checkpoint.json``; the
     manifest only adds context. Files come from the worker-writable /ctl, so they are
     read without following symlinks (E-79) and included as fenced data.
     """
@@ -270,9 +278,10 @@ class Quota:
 
 _RESET_KEYS = ("resets_at", "resetsAt", "weekly_resets_at")
 _SOFT_STATUS = ("allowed", "allowed_warning")
-_TEXT_HARD = re.compile(r"usage limit reached", re.IGNORECASE)
-_TEXT_SOFT = re.compile(r"rate_limit_error|too many requests|\b429\b", re.IGNORECASE)
-_ERR_RESULT = re.compile(r"usage limit|rate.?limit|too many requests|\b429\b", re.IGNORECASE)
+_TEXT_HARD = re.compile(
+    r"usage limit reached|429 too many requests|api error: 429|rate_limit_error",
+    re.IGNORECASE,
+)
 _TEXT_RESET = re.compile(r"\|\s*(\d{9,13})\b")
 
 
@@ -291,10 +300,14 @@ def _epoch(v: object, now: float) -> Optional[float]:
                 return None
             if d.tzinfo is None:
                 d = d.replace(tzinfo=timezone.utc)
-            return d.timestamp()
+            ts = d.timestamp()
+            return ts if ts > 0 else None
     if not isinstance(v, (int, float)):
         return None
-    f = float(v)
+    try:
+        f = float(v)
+    except OverflowError:
+        return None
     if not math.isfinite(f) or f <= 0:
         return None
     if f >= 1e11:  # epoch milliseconds
@@ -305,10 +318,14 @@ def _epoch(v: object, now: float) -> Optional[float]:
 
 
 def _scan(line: str, now: float) -> Tuple[bool, bool, Optional[float]]:
-    """(hard, soft, reset) for one line. hard = really limited; soft = a marker that only counts on a non-zero rc.
+    """(hard, soft, reset) for one line. hard = a real limit; soft = a status-less rate_limit_event (counts on rc != 0).
 
+    allowed / allowed_warning events, a bare reset field and non-429 api_error_status are not
+    markers: they occur in normal traffic and must not turn a crash into a quota wait.
     Only the CLI's own top-level fields (and rate_limit_info) are read, never message
-    content: worker-written text or tool inputs must not fake a quota wait, which pauses budgets.
+    content, so worker text or tool inputs cannot fake a quota wait. Limit: a worker running
+    as the CLI's uid could still write a forged top-level line to the CLI's stdout; the runner
+    must therefore cap total quota pause time per step (open risk, see B2-T6 evidence).
     """
     try:
         obj = json.loads(line)
@@ -316,33 +333,22 @@ def _scan(line: str, now: float) -> Tuple[bool, bool, Optional[float]]:
         obj = None
     if not isinstance(obj, dict):
         m = _TEXT_RESET.search(line)
-        reset = _epoch(m.group(1), now) if m else None
         hard = bool(_TEXT_HARD.search(line))
-        return hard, bool(_TEXT_SOFT.search(line)), reset
+        return hard, False, (_epoch(m.group(1), now) if m and hard else None)
     hard = soft = False
-    resets: List[float] = []
     objs: List[Dict[str, Any]] = [obj]
     info = obj.get("rate_limit_info")
     if isinstance(info, dict):
         objs.append(info)
     if obj.get("type") == "rate_limit_event":
-        soft = True
         status = (info if isinstance(info, dict) else obj).get("status")
-        if isinstance(status, str) and status.lower() not in _SOFT_STATUS:
+        if not isinstance(status, str):
+            soft = True
+        elif status.lower() not in _SOFT_STATUS:
             hard = True
     for o in objs:
-        if o.get("at_limit") is True:
+        if o.get("at_limit") is True or o.get("api_error_status") in (429, "429"):
             hard = True
-        status_code = o.get("api_error_status")
-        if status_code is not None:
-            soft = True
-            hard = hard or status_code in (429, "429")
-        for k in _RESET_KEYS:
-            if o.get(k) is not None:
-                soft = True
-                r = _epoch(o[k], now)
-                if r is not None:
-                    resets.append(r)
     err = obj.get("error")
     if isinstance(err, str) and "rate_limit" in err.lower():
         hard = True
@@ -350,16 +356,28 @@ def _scan(line: str, now: float) -> Tuple[bool, bool, Optional[float]]:
         hard = True
     res = obj.get("result")
     if obj.get("type") == "result" and obj.get("is_error") is True and isinstance(res, str):
-        hard = hard or bool(_ERR_RESULT.search(res))
+        hard = hard or bool(_TEXT_HARD.search(res))
+    if not (hard or soft):
+        return False, False, None
+    # the limit that was hit: resetsAt/resets_at; the weekly field only if it is the sole one
+    prim: List[float] = []
+    weekly: List[float] = []
+    for o in objs:
+        for k in _RESET_KEYS:
+            r = _epoch(o[k], now) if o.get(k) is not None else None
+            if r is not None:
+                (weekly if k.startswith("weekly") else prim).append(r)
+    resets = prim or weekly
     return hard, soft, max(resets) if resets else None
 
 
 def detect_quota(lines: Sequence[str], rc: int, now: float) -> Optional[Quota]:
     """A Quota if the output shows a 429/quota stop, else None (S-4: no quota-specific exit code).
 
-    A hard marker (rejected rate_limit_event, at_limit, api_error_status 429, rate_limit_error)
-    is enough; a soft marker (any rate_limit_event, other api_error_status, a reset time) counts
-    only when ``rc`` is non-zero. The reset comes from the latest hard line, else the latest soft one.
+    A hard marker (rejected rate_limit_event, at_limit, api_error_status 429, rate_limit_error,
+    "usage limit reached") is enough. A rate_limit_event with no status is a soft marker and
+    counts only when ``rc`` is non-zero. Allowed events and bare reset fields are ignored. The
+    reset comes from the latest hard line, else the latest soft one.
     """
     hard_any = soft_any = False
     hard_reset = soft_reset = None
