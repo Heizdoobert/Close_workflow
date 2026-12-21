@@ -5,8 +5,10 @@ bytes without its newline (line 1: the plan sha256). A correction is a new event
 with ``supersedes``; lines are never edited. ``flock`` serialises appenders.
 
 Known limit: a chain proves internal consistency, not completeness. Dropping the
-tail lines (or the whole file) is not detected here; the file permissions (only
-``flowexec`` may write) are the control for that.
+tail lines (or the whole file), or editing the content of the LAST line (no later
+line commits to it), is not detected here; the file permissions (only ``flowexec``
+may write) are the control for that, or callers can anchor the head hash.
+``verify`` raises OSError (not LedgerError) for a missing file; the CLI must map it.
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import math
 import os
 import time
 from pathlib import Path
@@ -64,6 +67,20 @@ def _parse(line: bytes, seq: int) -> Dict[str, Any]:
     return ev
 
 
+def _check_event(ev: Dict[str, Any], seq: int) -> None:
+    """Schema check: B3 rebuilds job state from these lines."""
+    sup = ev.get("supersedes")
+    if (
+        type(ev.get("seq")) is not int
+        or ev["seq"] != seq
+        or ev.get("type") not in EVENT_TYPES
+        or not isinstance(ev.get("text"), str)
+        or len(ev["text"].encode("utf-8")) > TEXT_MAX
+        or (sup is not None and (type(sup) is not int or not 1 <= sup < seq))
+    ):
+        raise LedgerError("bad event fields", seq)
+
+
 def _split(data: bytes) -> List[bytes]:
     """Lines without newlines; a final line lacking its newline is corruption."""
     if not data:
@@ -79,8 +96,7 @@ def verify(path: Path, plan_sha: str) -> int:
     lines = _split(path.read_bytes())
     for i, line in enumerate(lines, 1):
         ev = _parse(line, i)
-        if ev.get("seq") != i:
-            raise LedgerError("seq out of order", i)
+        _check_event(ev, i)
         if ev.get("prev_sha256") != prev:
             raise LedgerError("prev_sha256 mismatch", i)
         prev = _sha(line)
@@ -113,10 +129,15 @@ class Ledger:
     ) -> Dict[str, Any]:
         if type not in EVENT_TYPES:
             raise ValueError(f"bad ledger event type: {type!r}")
+        if ref is not None and not all(isinstance(v, str) for v in ref.values()):
+            raise ValueError("ref values must be strings")
+        if ts is not None and not math.isfinite(ts):
+            raise ValueError("ts must be finite")
         if ref is not None and set(ref) != {"path", "sha256"}:
             raise ValueError("ref needs exactly path and sha256")
-        fd = os.open(self.path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o644)
+        fd = os.open(self.path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
         try:
+            os.fchmod(fd, 0o644)  # not umask-dependent: the agent uid must read it
             fcntl.flock(fd, fcntl.LOCK_EX)  # released on close
             # ponytail: reads the whole file per append (ledgers are small); seek to the last line if that stops holding.
             data = os.pread(fd, os.fstat(fd).st_size, 0)
@@ -125,8 +146,7 @@ class Ledger:
             seq = 1
             if lines:
                 last = _parse(lines[-1], len(lines))
-                if last.get("seq") != len(lines):
-                    raise LedgerError("seq out of order", len(lines))
+                _check_event(last, len(lines))
                 prev, seq = _sha(lines[-1]), len(lines) + 1
             if supersedes is not None and not 1 <= supersedes < seq:
                 raise ValueError(f"supersedes {supersedes} is not an earlier seq")
@@ -143,7 +163,9 @@ class Ledger:
                 ev["ref"] = dict(ref)
             if supersedes is not None:
                 ev["supersedes"] = supersedes
-            os.write(fd, _dump(ev) + b"\n")
+            buf = _dump(ev) + b"\n"
+            if os.write(fd, buf) != len(buf):
+                raise OSError("short ledger write")
             os.fsync(fd)
             return ev
         finally:
