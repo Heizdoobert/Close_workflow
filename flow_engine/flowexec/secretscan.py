@@ -12,9 +12,10 @@ from __future__ import annotations
 import os
 import stat
 from pathlib import Path
-from typing import Dict, List, Mapping, Optional, Sequence
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Set
 
 MAX_REPORT = 1024 * 1024
+SCAN_CHUNK = 1024 * 1024
 _NAMES = ("report.md", "manifest.json", "checkpoint.json", "handover.md")
 
 
@@ -24,6 +25,25 @@ class SecretHit(Exception):
     def __init__(self, names: Sequence[str]) -> None:
         self.names = tuple(names)
         super().__init__("FAILED_SECRET: " + ", ".join(self.names))
+
+
+def scan_stream(read: Callable[[int], bytes], secrets: Mapping[str, bytes]) -> Set[str]:
+    """NAMES of the secrets found in a byte stream read as ``read(SCAN_CHUNK)`` until ``b""``.
+
+    A tail of ``max(len) - 1`` bytes is kept between chunks, so a value split across a chunk
+    boundary is found. Empty values are ignored. Never returns or raises a value.
+    """
+    vals = {k: v for k, v in secrets.items() if v}
+    keep = max((len(v) for v in vals.values()), default=1) - 1
+    hits: Set[str] = set()
+    tail = b""
+    while True:
+        chunk = read(SCAN_CHUNK)
+        if not chunk:
+            return hits
+        buf = tail + chunk
+        hits.update(k for k, v in vals.items() if v in buf)
+        tail = buf[-keep:] if keep else b""
 
 
 def _read(dfd: int, name: str) -> Optional[bytes]:

@@ -7,13 +7,15 @@ through ``_git`` (hooks off, fsmonitor off, submodules ignored, one exact
 
 from __future__ import annotations
 
+import io
 import os
 import re
 import subprocess
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import IO, Callable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from flow_engine.agentbridge import REPOS_LIST
+from flow_engine.flowexec.secretscan import SecretHit, scan_stream
 
 ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 REPO_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -38,18 +40,23 @@ def _env() -> "dict[str, str]":
     return env
 
 
+def _argv(args: Sequence[str], repos: Sequence[Path]) -> List[str]:
+    """Hardened git argv. ``repos``: every repo the call reads or writes (exact safe.directory)."""
+    safe: List[str] = []
+    for r in repos:
+        safe += ["-c", "safe.directory=" + os.path.realpath(r)]
+    return [*HOST_GIT, *safe, *args]
+
+
 def _git(
     args: Sequence[str],
     repos: Sequence[Path],
     cwd: Optional[Path] = None,
     check: bool = True,
 ) -> "subprocess.CompletedProcess[str]":
-    """The only subprocess call. ``repos``: every repo this call reads or writes."""
-    safe: List[str] = []
-    for r in repos:
-        safe += ["-c", "safe.directory=" + os.path.realpath(r)]
+    """The git runner. ``repos``: every repo this call reads or writes."""
     return subprocess.run(
-        [*HOST_GIT, *safe, *args],
+        _argv(args, repos),
         cwd=None if cwd is None else str(cwd),
         env=_env(),
         check=check,
@@ -83,8 +90,89 @@ def _reject_nested_git(workspace: Path) -> None:
             raise ValueError("nested_git")
 
 
+def _cat_file(workspace: Path) -> "subprocess.Popen[bytes]":
+    return subprocess.Popen(
+        _argv(["cat-file", "--batch"], [workspace]),
+        cwd=str(workspace), env=_env(),
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )  # fmt: skip
+
+
+def _bounded(f: IO[bytes], size: int) -> Callable[[int], bytes]:
+    left = [size]
+
+    def read(n: int) -> bytes:
+        if left[0] <= 0:
+            return b""
+        data = f.read(min(n, left[0]))
+        if not data:
+            raise OSError("short read from cat-file")
+        left[0] -= len(data)
+        return data
+
+    return read
+
+
+def scan_push(workspace: Path, base: str, secrets: Mapping[str, bytes]) -> None:
+    """Raise ``SecretHit`` (names only) if any object new since ``base`` holds a secret value.
+
+    Scans the path names and the raw content of every object in ``base..HEAD`` (blobs,
+    trees, commits, so intermediate commits and commit messages too), one at a time in
+    ``SCAN_CHUNK`` pieces. Any git error or short read raises OSError/CalledProcessError.
+    """
+    if not SHA_RE.fullmatch(base):
+        raise ValueError("bad_sha")
+    listing = subprocess.run(
+        _argv(["rev-list", "--objects", base + "..HEAD"], [workspace]),
+        cwd=str(workspace), env=_env(), check=True,
+        capture_output=True, stdin=subprocess.DEVNULL,
+    ).stdout  # fmt: skip
+    hits: Set[str] = set()
+    oids: List[bytes] = []
+    for row in listing.split(b"\n"):
+        oid, _, path = row.partition(b" ")
+        if not oid:
+            continue
+        if not re.fullmatch(rb"[0-9a-f]{40,64}", oid):
+            raise OSError("unexpected rev-list output")
+        oids.append(oid)
+        hits |= scan_stream(io.BytesIO(path).read, secrets)
+    proc = _cat_file(workspace)
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        for oid in oids:
+            proc.stdin.write(oid + b"\n")
+            proc.stdin.flush()
+            head = proc.stdout.readline().split()
+            if len(head) != 3 or head[0] != oid:
+                raise OSError("cat-file: no such object")
+            hits |= scan_stream(_bounded(proc.stdout, int(head[2])), secrets)
+            if proc.stdout.read(1) != b"\n":
+                raise OSError("cat-file: bad framing")
+        proc.stdin.close()
+        if proc.wait() != 0:
+            raise OSError("cat-file failed")
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        for f in (proc.stdin, proc.stdout):
+            if f is not None:
+                f.close()
+    if hits:
+        raise SecretHit(sorted(hits))
+
+
 def push_branch(
-    workspace: Path, staging: Path, plan_id: str, step_id: str, message: str
+    workspace: Path,
+    staging: Path,
+    plan_id: str,
+    step_id: str,
+    message: str,
+    *,
+    base: str,
+    secrets: Mapping[str, bytes],
 ) -> Optional[str]:
     if not ID_RE.fullmatch(plan_id) or not ID_RE.fullmatch(step_id):
         raise ValueError("bad_id")
@@ -105,6 +193,7 @@ def push_branch(
         ws, cwd=workspace,
     )  # fmt: skip
     sha = _git(["rev-parse", "HEAD"], ws, cwd=workspace).stdout.strip()
+    scan_push(workspace, base, secrets)  # a hit or a git error raises: nothing is pushed
     _git(
         ["push", "--no-verify",
          "--receive-pack=git -c core.hooksPath=/dev/null receive-pack",

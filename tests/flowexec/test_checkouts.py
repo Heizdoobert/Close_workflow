@@ -5,11 +5,11 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
 
-from flow_engine.flowexec import checkouts
+from flow_engine.flowexec import checkouts, secretscan
 from flow_engine.flowexec.checkouts import (
     HOST_GIT,
     clone_workspace,
@@ -62,6 +62,12 @@ def push_main(bare: Path, root: Path, name: str, text: str) -> str:
     return git("rev-parse", "HEAD", cwd=scratch)
 
 
+def pb(ws: Path, bare: Path, plan: str, step: str, msg: str) -> Optional[str]:
+    """push_branch with the base the workspace was cloned at and nothing to scan for."""
+    base = git("rev-parse", "HEAD", cwd=ws)
+    return push_branch(ws, bare, plan, step, msg, base=base, secrets={})
+
+
 def refs(bare: Path) -> str:
     return git("for-each-ref", "--format=%(refname) %(objectname)", cwd=bare)
 
@@ -94,7 +100,7 @@ def test_push_creates_exactly_one_ref(repo: Tuple[Path, str, Path]) -> None:
     bare, sha, ws = repo
     before = refs(bare)
     (ws / "new.txt").write_text("x\n")
-    got = push_branch(ws, bare, "p", "s", "msg")
+    got = pb(ws, bare, "p", "s", "msg")
     assert got is not None and len(got) == 40
     after = refs(bare)
     new = set(after.splitlines()) - set(before.splitlines())
@@ -112,7 +118,7 @@ def test_hooks_never_run(repo: Tuple[Path, str, Path], tmp_path: Path) -> None:
             (d / n).write_text("#!/bin/sh\ntouch %s\n" % marker)
             (d / n).chmod(0o755)
     (ws / "new.txt").write_text("x\n")
-    assert push_branch(ws, bare, "p", "s", "msg") is not None
+    assert pb(ws, bare, "p", "s", "msg") is not None
     assert not marker.exists()
 
 
@@ -127,7 +133,7 @@ def test_nested_git_refused(repo: Tuple[Path, str, Path], as_file: bool) -> None
         (ws / "sub" / ".git").mkdir()
         (ws / "sub" / ".git" / "HEAD").write_text("ref: refs/heads/x\n")
     with pytest.raises(ValueError, match="nested_git"):
-        push_branch(ws, bare, "p", "s", "msg")
+        pb(ws, bare, "p", "s", "msg")
     assert refs(bare) == before
 
 
@@ -137,7 +143,7 @@ def test_gitlink_refused(repo: Tuple[Path, str, Path]) -> None:
     git("update-index", "--add", "--cacheinfo", "160000,%s,sm" % sha, cwd=ws)
     (ws / "sm").mkdir()  # an empty dir at a gitlink path is an unpopulated submodule
     with pytest.raises(ValueError, match="nested_git"):
-        push_branch(ws, bare, "p", "s", "msg")
+        pb(ws, bare, "p", "s", "msg")
     assert refs(bare) == before
 
 
@@ -152,15 +158,15 @@ def test_bad_ids_no_git_call(
 
     monkeypatch.setattr(subprocess, "run", boom)
     with pytest.raises(ValueError, match="bad_id"):
-        push_branch(ws, bare, bad, "s", "m")
+        pb(ws, bare, bad, "s", "m")
     with pytest.raises(ValueError, match="bad_id"):
-        push_branch(ws, bare, "p", bad, "m")
+        pb(ws, bare, "p", bad, "m")
 
 
 def test_no_change_returns_none(repo: Tuple[Path, str, Path]) -> None:
     bare, _sha, ws = repo
     before = refs(bare)
-    assert push_branch(ws, bare, "p", "s", "msg") is None
+    assert pb(ws, bare, "p", "s", "msg") is None
     assert refs(bare) == before
 
 
@@ -181,7 +187,7 @@ def test_argv_and_env_hardening(
     del calls[:]
     clone_workspace(bare, sha, ws)
     (ws / "n.txt").write_text("x\n")
-    assert push_branch(ws, bare, "p", "s", "m") is not None
+    assert pb(ws, bare, "p", "s", "m") is not None
     push_main(bare, tmp_path, "staging", "two")
     refresh_checkout(bare, tmp_path / "co")
     assert calls
@@ -261,3 +267,132 @@ def test_refresh_all_rejects_traversal_name(tmp_path: Path) -> None:
     assert refresh_all(bridge, lst) == []
     assert not (bridge / "staging" / "Unlisted").exists()
     assert not (bridge / "checkouts").exists()
+
+
+# ---- B2-T5 S1: scan the commit before it is pushed ---------------------------------
+
+SEC = b"STEP-SECRET-VALUE-0042"
+SIGNATURE = ["refs/heads/agent/p/s"]
+
+
+def agent_refs(bare: Path) -> List[str]:
+    out = git("for-each-ref", "--format=%(refname)", "refs/heads/agent", cwd=bare)
+    return out.splitlines()
+
+
+def scan_push_error(ws: Path, bare: Path, secrets: Dict[str, bytes]) -> checkouts.SecretHit:
+    base = git("rev-parse", "HEAD", cwd=ws)
+    with pytest.raises(checkouts.SecretHit) as ei:
+        push_branch(ws, bare, "p", "s", "msg", base=base, secrets=secrets)
+    e = ei.value
+    for text in (str(e), repr(e), repr(e.args), repr(e.names)):
+        assert SEC.decode() not in text
+    return e
+
+
+def test_secret_in_new_file_blocks_push(repo: Tuple[Path, str, Path]) -> None:
+    bare, _sha, ws = repo
+    (ws / "new.txt").write_text("key=" + SEC.decode() + "\n")
+    e = scan_push_error(ws, bare, {"TOK": SEC, "OTHER": b"not-present-anywhere"})
+    assert e.names == ("TOK",)
+    assert agent_refs(bare) == []
+
+
+def test_secret_in_file_name_blocks_push(repo: Tuple[Path, str, Path]) -> None:
+    bare, _sha, ws = repo
+    (ws / ("n-" + SEC.decode() + ".txt")).write_text("harmless\n")
+    assert scan_push_error(ws, bare, {"TOK": SEC}).names == ("TOK",)
+    assert agent_refs(bare) == []
+
+
+def test_secret_in_commit_message_blocks_push(repo: Tuple[Path, str, Path]) -> None:
+    bare, sha, ws = repo
+    (ws / "new.txt").write_text("harmless\n")
+    with pytest.raises(checkouts.SecretHit):
+        push_branch(ws, bare, "p", "s", "msg " + SEC.decode(), base=sha, secrets={"TOK": SEC})
+    assert agent_refs(bare) == []
+
+
+def test_secret_in_workers_own_intermediate_commit_blocks_push(
+    repo: Tuple[Path, str, Path],
+) -> None:
+    """Deleted again before the final tree: only a scan of every new object sees it."""
+    bare, sha, ws = repo
+    (ws / "tmp.txt").write_text(SEC.decode())
+    git("add", "-A", cwd=ws)
+    git("commit", "-q", "-m", "oops", cwd=ws)
+    (ws / "tmp.txt").unlink()
+    (ws / "new.txt").write_text("fine\n")
+    with pytest.raises(checkouts.SecretHit):
+        push_branch(ws, bare, "p", "s", "msg", base=sha, secrets={"TOK": SEC})
+    assert agent_refs(bare) == []
+
+
+def test_secret_split_across_chunk_boundary(
+    repo: Tuple[Path, str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bare, _sha, ws = repo
+    monkeypatch.setattr(secretscan, "SCAN_CHUNK", 7)
+    (ws / "new.txt").write_text("0123" + SEC.decode() + "89\n")
+    assert scan_push_error(ws, bare, {"TOK": SEC}).names == ("TOK",)
+    assert agent_refs(bare) == []
+
+
+def test_secret_only_in_content_unchanged_since_base_is_not_a_hit(
+    tmp_path: Path,
+) -> None:
+    bare, _ = make_staging(tmp_path)
+    scratch = tmp_path / "staging-scratch"
+    (scratch / "old.txt").write_text("legacy " + SEC.decode() + "\n")
+    git("add", "-A", cwd=scratch)
+    git("commit", "-q", "-m", "old", cwd=scratch)
+    git("push", "-q", str(bare), "HEAD:refs/heads/main", cwd=scratch)
+    base = git("rev-parse", "HEAD", cwd=scratch)
+    ws = tmp_path / "ws"
+    clone_workspace(bare, base, ws)
+    (ws / "new.txt").write_text("clean\n")
+    got = push_branch(ws, bare, "p", "s", "msg", base=base, secrets={"TOK": SEC})
+    assert got is not None and agent_refs(bare) == SIGNATURE
+
+
+def test_scan_runs_after_commit_and_before_push(
+    repo: Tuple[Path, str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bare, sha, ws = repo
+    seen: List[Tuple[str, str]] = []
+    real = checkouts.scan_push
+
+    def spy(workspace: Path, base: str, secrets: Any) -> None:
+        seen.append((base, git("log", "--format=%s", "-1", cwd=workspace)))
+        assert agent_refs(bare) == []  # nothing is pushed yet
+        real(workspace, base, secrets)
+
+    monkeypatch.setattr(checkouts, "scan_push", spy)
+    (ws / "new.txt").write_text("x\n")
+    assert push_branch(ws, bare, "p", "s", "the msg", base=sha, secrets={}) is not None
+    assert seen == [(sha, "the msg")]
+
+
+def test_scan_failure_pushes_nothing(
+    repo: Tuple[Path, str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bare, sha, ws = repo
+    (ws / "new.txt").write_text("x\n")
+
+    def dead(ws: Path) -> "subprocess.Popen[bytes]":
+        return subprocess.Popen(
+            ["/bin/sh", "-c", "exit 3"], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+        )
+
+    monkeypatch.setattr(checkouts, "_cat_file", dead)
+    with pytest.raises(OSError):
+        push_branch(ws, bare, "p", "s", "m", base=sha, secrets={"TOK": SEC})
+    assert agent_refs(bare) == []
+
+
+def test_push_branch_requires_base_and_secrets(repo: Tuple[Path, str, Path]) -> None:
+    bare, _sha, ws = repo
+    with pytest.raises(TypeError):
+        push_branch(ws, bare, "p", "s", "m")  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        push_branch(ws, bare, "p", "s", "m", base=_sha)  # type: ignore[call-arg]

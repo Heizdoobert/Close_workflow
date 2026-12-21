@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import io
 import os
 import stat
 from pathlib import Path
-from typing import Dict
+from typing import Dict, List, Set
 
 import pytest
 
-from flow_engine.flowexec.secretscan import MAX_REPORT, SecretHit, copy_report_files
+from flow_engine.flowexec import secretscan
+from flow_engine.flowexec.secretscan import (
+    MAX_REPORT,
+    SecretHit,
+    copy_report_files,
+    scan_stream,
+)
 
 TOK = b"FAKE-TOKEN-0001"
 STEP = b"FAKE-STEP-SECRET-0002"
@@ -133,3 +140,50 @@ def test_growth_past_cap_while_reading(tmp_path: Path, monkeypatch: pytest.Monke
         copy_report_files(ctl, dest, {"claude_token": TOK})
     assert not isinstance(ei.value, SecretHit)
     assert not dest.exists()
+
+
+# ---- B2-T5 S1: stream scanner -------------------------------------------------------
+
+
+def _scan(data: bytes, secrets: Dict[str, bytes]) -> Set[str]:
+    return scan_stream(io.BytesIO(data).read, secrets)
+
+
+def test_scan_stream_finds_names_only() -> None:
+    assert _scan(b"xx" + TOK + b"yy", {"claude_token": TOK, "STEP_KEY": STEP}) == {"claude_token"}
+    assert _scan(b"nothing", {"claude_token": TOK}) == set()
+    assert _scan(b"", {"claude_token": TOK}) == set()
+
+
+def test_scan_stream_ignores_empty_values() -> None:
+    assert _scan(b"anything", {"a": b"", "b": b""}) == set()
+    assert _scan(b"anything" + TOK, {"a": b"", "b": TOK}) == {"b"}
+
+
+@pytest.mark.parametrize("chunk", [1, 2, 3, 5, 7, 14, 15, 16])
+def test_scan_stream_value_split_across_every_boundary(
+    chunk: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(secretscan, "SCAN_CHUNK", chunk)
+    for pad in range(0, 9):
+        assert _scan(b"p" * pad + TOK + b"s" * pad, {"t": TOK}) == {"t"}
+
+
+def test_scan_stream_tail_is_not_a_false_positive_and_keeps_memory_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(secretscan, "SCAN_CHUNK", 4)
+    sizes: List[int] = []
+    src = io.BytesIO(b"a" * 100)
+
+    def read(n: int) -> bytes:
+        sizes.append(n)
+        return src.read(n)
+
+    assert scan_stream(read, {"t": TOK}) == set()
+    assert set(sizes) == {4}
+
+
+def test_scan_stream_reads_until_empty_even_without_secrets() -> None:
+    src = io.BytesIO(b"abc")
+    assert scan_stream(src.read, {}) == set() and src.read() == b""
