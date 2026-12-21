@@ -1,0 +1,2 @@
+#!/bin/sh
+PYTHONPATH=/opt/agent-bridge exec /usr/bin/python3.11 -s -P -m flow_engine.agentbridge.cli "$@"

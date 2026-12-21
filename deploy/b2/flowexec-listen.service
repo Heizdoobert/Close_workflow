@@ -1,0 +1,18 @@
+[Unit]
+Description=flowexec listener (B2)
+
+[Service]
+Type=simple
+User=flowexec
+Group=flowexec
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/flowexec /var/lib/agent-bridge/reports /var/lib/agent-bridge/checkouts /var/lib/agent-bridge/staging
+Environment=PYTHONPATH=/opt/flowexec/close_workflow
+Environment=FLOW_MCP_URL=
+Environment=FLOW_HOME=/var/lib/flowexec/cw
+ExecStart=/usr/bin/python3.11 -s -P -m flow_engine listen
+
+[Install]
+WantedBy=multi-user.target
