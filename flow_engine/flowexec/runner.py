@@ -556,11 +556,7 @@ def _push(ctx: _Ctx, ws: Path, job_id: str) -> str:
         ctx.ev("job_failed", job_id, "FAILED_SECRET: push: " + ", ".join(e.names))
         return "FAILED_SECRET"
     except Exception as e:  # git, nested repo, bad ids: nothing was pushed
-        why = type(e).__name__
-        tail = (getattr(e, "stderr", None) or "")[-200:]  # git stderr tail, unless it holds a secret
-        if isinstance(tail, str) and tail and not any(v in tail.encode() for v in ctx.secrets.values()):
-            why += ": " + tail.strip()
-        ctx.ev("job_failed", job_id, "FAILED_WORKER: push: " + why)
+        ctx.ev("job_failed", job_id, "FAILED_WORKER: push: " + type(e).__name__)
         return "FAILED_WORKER"
     ctx.ev("job_done", job_id, "pushed %s" % step.target_branch)
     return "DONE"
