@@ -20,6 +20,8 @@ from typing import Dict, List, Mapping, Optional, Tuple
 SECRET_NAME = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 _FORBIDDEN_SRC = ("/var/lib/agent-bridge", "/var/lib/flowexec/secrets", "/etc/flowexec")
 _FORBIDDEN_EQ = ("/", "/home")
+POLICY_DIR = "/etc/flowexec/worker-claude-code"  # B1-installed root-owned worker policy
+_POLICY_OK = (POLICY_DIR,)  # exact-path exceptions to _FORBIDDEN_SRC, policy_dir only
 _ETC = ("ssl", "resolv.conf", "hosts", "passwd", "group", "nsswitch.conf", "ld.so.cache", "ca-certificates")
 
 
@@ -45,7 +47,7 @@ def _inside(path: str, root: str) -> bool:
     return path == root or path.startswith(root.rstrip("/") + "/")
 
 
-def _check_source(p: Path) -> str:
+def _check_source(p: Path, allow: Tuple[str, ...] = ()) -> str:
     s = str(p)
     if not os.path.isabs(s):
         raise SandboxError("sandbox source is not absolute: %s" % s)
@@ -56,7 +58,10 @@ def _check_source(p: Path) -> str:
     if stat.S_ISLNK(st.st_mode):
         raise SandboxError("sandbox source is a symlink: %s" % s)
     real = os.path.realpath(s)
-    if real in _FORBIDDEN_EQ or any(_inside(real, os.path.realpath(f)) for f in _FORBIDDEN_SRC):
+    if real in _FORBIDDEN_EQ or (
+        real not in [os.path.realpath(a) for a in allow]
+        and any(_inside(real, os.path.realpath(f)) for f in _FORBIDDEN_SRC)
+    ):
         raise SandboxError("sandbox source is forbidden: %s" % s)
     return s
 
@@ -76,7 +81,7 @@ def build_argv(spec: WorkerSpec, secret_fds: Mapping[str, int] = {}, bwrap: str 
     brief = _check_source(spec.brief)
     flag = _check_source(spec.flag_dir)
     tr = _check_source(spec.transcript_dir)
-    pol = _check_source(spec.policy_dir)
+    pol = _check_source(spec.policy_dir, _POLICY_OK)
     cl = _check_source(spec.claude_dir)
     ins = [_check_source(p) for p in spec.inputs]
     idx = _check_source(spec.inputs_index) if spec.inputs_index is not None else None

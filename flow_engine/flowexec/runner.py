@@ -57,6 +57,7 @@ from flow_engine.agentbridge.planschema import (
     validate_plan,
 )
 from flow_engine.flowexec import children as ch
+from flow_engine.flowexec import worker_sandbox
 from flow_engine.flowexec.budget import (
     FLAG_NAME,
     Quota,
@@ -136,7 +137,7 @@ class Config:
     sleep: Callable[[float], None]
     spawner: Spawner
     policy: Policy = field(default_factory=Policy)
-    policy_dir: Path = Path("/etc/flowexec/worker-policy")
+    policy_dir: Path = Path(worker_sandbox.POLICY_DIR)
     claude_dir: Path = Path("/opt/flowexec/claude")
     bwrap: str = "bwrap"
     refused: Set[str] = field(default_factory=set)  # shas not retried until a restart
