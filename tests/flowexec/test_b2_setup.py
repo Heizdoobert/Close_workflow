@@ -155,9 +155,16 @@ def test_one_rollback_heading() -> None:
         assert text.count("## Rollback") == 1, n
 
 
+def new_files_in_tmp() -> "set[str]":
+    root = Path(tempfile.gettempdir())
+    return {str(p) for p in root.glob("tmp.*/*.new")}
+
+
 def test_second_apply_is_quiet(box: Box) -> None:
+    before = new_files_in_tmp()
     box.apply()
     p = box.apply()
+    assert new_files_in_tmp() <= before  # no *.new left behind (review r1)
     odd = [x for x in p.stdout.splitlines() if not re.match(r"(ok:|mode:|== step)", x)]
     assert odd == []
     assert "do:" not in p.stdout

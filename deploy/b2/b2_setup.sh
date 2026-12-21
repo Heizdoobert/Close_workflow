@@ -46,14 +46,16 @@ step_mcp() { local entry   # F-11, GAP-5: merge our server entry, keep every oth
   g15_init
   /usr/bin/python3.11 -I -c "$MERGE_PY" "$MCPF" "$entry" "$D/managed-mcp.json.new"
   g15_add managed-mcp.json "$D/managed-mcp.json.new" "$MCPF"
-  g15_commit mcp_backup; }
+  g15_commit mcp_backup
+  rm -f -- "${D:?}/managed-mcp.json.new"; }
 
 repos_dir() { [[ -d $R/etc/flowexec ]] || run install -d -m 755 "${OWN[@]}" "$R/etc/flowexec"; }
 step_repos() { local t=$R/etc/flowexec/repos.list   # GAP-21/F-22: never overwrite an existing list
   if [[ -e $t || -L $t ]]; then ok "$t present, left alone"; return 0; fi
   g15_init; printf 'Agent_system\nClose_workflow\n' > "$D/repos.list.new"
   g15_add repos.list "$D/repos.list.new" "$t"
-  g15_commit repos_dir; }
+  g15_commit repos_dir
+  rm -f -- "${D:?}/repos.list.new"; }
 
 step_probes() { local f t r   # F-4: run.sh and lib2.sh come from T8; an overwritten B1 file is kept once as .b2bak
   [[ -d $BD/probes ]] || die "missing $BD/probes"

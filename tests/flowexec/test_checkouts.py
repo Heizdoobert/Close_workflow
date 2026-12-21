@@ -250,3 +250,14 @@ def test_refresh_all(tmp_path: Path) -> None:
     assert not (bridge / "checkouts" / "Unlisted").exists()
     assert refresh_all(bridge, tmp_path / "missing") == []
     assert checkouts.REPOS_LIST.name == "repos.list"
+
+
+def test_refresh_all_rejects_traversal_name(tmp_path: Path) -> None:
+    bridge = tmp_path / "bridge"
+    (bridge / "staging").mkdir(parents=True)
+    make_staging(bridge / "staging", "Unlisted")
+    lst = tmp_path / "repos.list"
+    lst.write_text("../staging/Unlisted\n")
+    assert refresh_all(bridge, lst) == []
+    assert not (bridge / "staging" / "Unlisted").exists()
+    assert not (bridge / "checkouts").exists()
