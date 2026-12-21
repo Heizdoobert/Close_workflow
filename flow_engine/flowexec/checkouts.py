@@ -67,16 +67,9 @@ def _git(
     )
 
 
-def _upload_pack(staging: Path) -> str:
-    """--upload-pack value: the child is a fresh git, it needs its own safe.directory."""
-    return "--upload-pack=git -c core.hooksPath=/dev/null -c safe.directory=%s upload-pack" % shlex.quote(
-        os.path.realpath(staging)
-    )
-
-
 def _clone(staging: Path, dest: Path) -> None:
     _git(
-        ["clone", "--no-checkout", "--no-hardlinks", "--template=", _upload_pack(staging), "--",
+        ["clone", "--no-checkout", "--no-hardlinks", "--template=", "--",
          str(staging), str(dest)],
         [staging, dest],
     )  # fmt: skip
@@ -225,7 +218,7 @@ def refresh_checkout(staging: Path, checkout: Path) -> bool:
         _clone(staging, checkout)
     both = [staging, checkout]
     _git(
-        ["fetch", "-q", "--no-tags", _upload_pack(staging), str(staging), "refs/heads/main"],
+        ["fetch", "-q", "--no-tags", str(staging), "refs/heads/main"],
         both,
         cwd=checkout,
     )

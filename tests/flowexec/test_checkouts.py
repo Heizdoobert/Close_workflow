@@ -429,28 +429,3 @@ def test_receive_pack_child_gets_safe_directory(
     assert "core.hooksPath=/dev/null" in words
     assert "safe.directory=" + os.path.realpath(bare) in words
     assert words[-1] == "receive-pack"
-
-
-def test_upload_pack_child_gets_safe_directory(
-    repo: Tuple[Path, str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """clone and fetch from staging start an upload-pack child that needs its own safe.directory."""
-    import shlex
-
-    bare, _sha, _ws = repo
-    seen: List[List[str]] = []
-
-    def spy(argv: List[str], **kw: Any) -> "subprocess.CompletedProcess[str]":
-        if "clone" in argv or "fetch" in argv:
-            seen.append(argv)
-        return _RUN(argv, **kw)
-
-    monkeypatch.setattr(subprocess, "run", spy)
-    assert refresh_checkout(bare, tmp_path / "co")  # clone, then fetch
-    assert len(seen) == 2
-    for argv in seen:
-        (up,) = [a for a in argv if a.startswith("--upload-pack=")]
-        words = shlex.split(up.split("=", 1)[1])
-        assert "core.hooksPath=/dev/null" in words
-        assert "safe.directory=" + os.path.realpath(bare) in words
-        assert words[-1] == "upload-pack"
