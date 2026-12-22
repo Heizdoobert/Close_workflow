@@ -21,7 +21,7 @@ import os
 import time
 from ctypes import wintypes
 from pathlib import Path
-from typing import Iterator, List, Tuple
+from typing import Iterator, List, Optional, Tuple
 
 _GENERIC_READ = 0x80000000
 _GENERIC_WRITE = 0x40000000
@@ -35,6 +35,9 @@ _BACKUP_SEMANTICS = 0x02000000
 _OPEN_REPARSE_POINT = 0x00200000
 _TOKEN_USER = 1
 _TOKEN_OWNER = 4  # default owner of new files (Administrators when elevated)
+_SHARING_VIOLATION = 32
+_SHARING_RETRIES = 50  # x 20 ms: scanners and indexers hold files briefly
+LOCK_TIMEOUT = 60.0  # seconds to wait for the ledger lock
 
 
 class _Info(ctypes.Structure):
@@ -77,13 +80,23 @@ _SecurityInfo = _proto(
     _adv.GetSecurityInfo, wintypes.DWORD, wintypes.HANDLE, ctypes.c_int, wintypes.DWORD,
     _PTR, _PTR, _PTR, _PTR, _PTR,
 )  # fmt: skip
+_FinalPath = _proto(
+    _k32.GetFinalPathNameByHandleW, wintypes.DWORD, wintypes.HANDLE, wintypes.LPWSTR,
+    wintypes.DWORD, wintypes.DWORD,
+)  # fmt: skip
 _EqualSid = _proto(_adv.EqualSid, wintypes.BOOL, ctypes.c_void_p, ctypes.c_void_p)
 
 
 def _open_handle(path: Path, access: int, disposition: int, directory: bool) -> int:
     """Open without following a final reparse point; refuse the wrong file kind."""
     flags = _OPEN_REPARSE_POINT | (_BACKUP_SEMANTICS if directory else _ATTR_NORMAL)
-    h = _CreateFile(str(path), access, _SHARE_READ_WRITE, None, disposition, flags, None)
+    for attempt in range(_SHARING_RETRIES + 1):
+        h = _CreateFile(str(path), access, _SHARE_READ_WRITE, None, disposition, flags, None)
+        if h != wintypes.HANDLE(-1).value:
+            break
+        if ctypes.get_last_error() != _SHARING_VIOLATION or attempt == _SHARING_RETRIES:
+            break
+        time.sleep(0.02)
     if h == wintypes.HANDLE(-1).value:
         e = ctypes.WinError(ctypes.get_last_error())
         e.filename = str(path)
@@ -96,7 +109,18 @@ def _open_handle(path: Path, access: int, disposition: int, directory: bool) -> 
     ):
         _CloseHandle(h)
         raise OSError(errno.ELOOP, "reparse point or wrong file type refused", str(path))
+    if not directory and info.rest[3] != 1:  # nNumberOfLinks
+        _CloseHandle(h)
+        raise OSError(errno.EMLINK, "hard-linked file refused", str(path))
     return h
+
+
+def _final_path(handle: int) -> str:
+    buf = ctypes.create_unicode_buffer(32768)
+    n = _FinalPath(handle, buf, len(buf), 0)
+    if not 0 < n < len(buf):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return os.path.normcase(buf.value)
 
 
 def _token_sids() -> List[Tuple[ctypes.Array, int]]:
@@ -167,7 +191,8 @@ def _pread(fd: int, size: int, offset: int) -> bytes:
 def _lock(path: Path) -> Iterator[None]:
     fd = _open_owned(path, os.O_RDWR)
     try:
-        while True:  # LK_LOCK gives up after about 10 s; poll until the holder is done
+        deadline = time.monotonic() + LOCK_TIMEOUT
+        while True:  # LK_LOCK gives up after about 10 s; poll until the deadline
             os.lseek(fd, 0, os.SEEK_SET)
             try:
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
@@ -175,6 +200,8 @@ def _lock(path: Path) -> Iterator[None]:
             except OSError as e:
                 if e.errno not in (errno.EACCES, errno.EDEADLK):
                     raise
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"ledger lock not acquired: {path}") from e
                 time.sleep(0.01)
         try:
             yield
@@ -197,31 +224,44 @@ def locked_ledger(path: Path) -> Iterator[Tuple[int, bytes]]:
             os.close(fd)
 
 
-def _open_read(path: Path) -> int:
-    return _fd(_open_handle(path, _GENERIC_READ, _OPEN_EXISTING, False), os.O_RDONLY)
+def _open_read(path: Path, parent: Optional[str] = None) -> int:
+    """Read fd; with ``parent``, refuse a file that did not resolve directly inside it."""
+    h = _open_handle(path, _GENERIC_READ, _OPEN_EXISTING, False)
+    try:
+        if parent is not None and os.path.dirname(_final_path(h)) != parent:
+            raise OSError(errno.ELOOP, "file resolved outside the pinned directory", str(path))
+    except BaseException:
+        _CloseHandle(h)
+        raise
+    return _fd(h, os.O_RDONLY)
 
 
 @contextlib.contextmanager
-def pinned_dir(path: Path) -> Iterator[None]:
-    """Refuse a reparse-point directory and keep it from being swapped while open."""
+def pinned_dir(path: Path) -> Iterator[str]:
+    """Refuse a reparse-point directory; yield its final path while holding it open.
+
+    The handle blocks rename and delete, NOT an in-place change into a junction.
+    Pass the yielded path as ``parent`` to the readers to reject files reached
+    through such a change. Directory listings are not covered.
+    """
     h = _open_handle(path, _GENERIC_READ, _OPEN_EXISTING, True)
     try:
-        yield
+        yield _final_path(h)
     finally:
         _CloseHandle(h)
 
 
-def read_file(path: Path, limit: int) -> bytes:
-    fd = _open_read(path)
+def read_file(path: Path, limit: int, parent: Optional[str] = None) -> bytes:
+    fd = _open_read(path, parent)
     try:
         return os.read(fd, limit)
     finally:
         os.close(fd)
 
 
-def read_tail(path: Path, cap: int) -> Tuple[int, bytes]:
+def read_tail(path: Path, cap: int, parent: Optional[str] = None) -> Tuple[int, bytes]:
     """(offset, last ``cap`` bytes) of a regular file."""
-    fd = _open_read(path)
+    fd = _open_read(path, parent)
     try:
         off = max(0, os.fstat(fd).st_size - cap)
         return off, _pread(fd, cap, off)

@@ -86,8 +86,8 @@ def render_summary(plan: Plan) -> str:
 def _read_plan(bridge: Path, sha: str) -> bytes:
     """Read plans/<sha> without following links or blocking; OSError on any problem."""
     if sys.platform == "win32":
-        with _win32.pinned_dir(bridge / "plans"):
-            return _win32.read_file(bridge / "plans" / sha, MAX_PLAN_BYTES + 1)
+        with _win32.pinned_dir(bridge / "plans") as real:
+            return _win32.read_file(bridge / "plans" / sha, MAX_PLAN_BYTES + 1, real)
     dfd = os.open(bridge / "plans", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fd = os.open(sha, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
@@ -218,7 +218,8 @@ def _refusal_row(line: bytes) -> str:
 
 def _refusals_tail(path: Path) -> Tuple[int, bytes]:
     if sys.platform == "win32":
-        return _win32.read_tail(path, REFUSALS_CAP)
+        with _win32.pinned_dir(path.parent) as real:
+            return _win32.read_tail(path, REFUSALS_CAP, real)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         st = os.fstat(fd)
@@ -257,6 +258,11 @@ def _ledger_verify(bridge: Path, plan_id: str) -> int:
     if not ID_RE.fullmatch(plan_id):
         print("BAD_ID")
         return 1
+    if sys.platform == "win32":
+        print(
+            "WARNING: file permissions are not enforced on Windows (ACLs unchecked)",
+            file=sys.stderr,
+        )
     path = bridge / "reports" / plan_id / "ledger.jsonl"
     try:
         first = path.read_bytes().split(b"\n", 1)[0]
