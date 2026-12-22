@@ -1,7 +1,7 @@
 # Static analysis policy and module gap map
 
 This snapshot is for the Python package at `flow_engine/` on 2026-12-11. The
-supported floor is Python 3.9 (`pyproject.toml`). Ruff 0.17.6 checks the whole
+supported floor is Python 3.10 (`pyproject.toml`). Ruff 0.17.6 checks the whole
 repository. Mypy 1.20.2 checks the listed strict subset in CI. VS Code uses
 Ruff diagnostics and Pylance basic type checking for edit-time feedback;
 Pylance is supplemental and does not replace the pinned mypy gate.
@@ -78,7 +78,7 @@ Windows-only `msvcrt` attribute errors. Do not add ignores to force it in.
   statically named internal module targets and missing names in explicit
   `from flow_engine... import ...` statements. It also checks that each static
   import root is known stdlib or `flow_engine`, or is the declared conditional
-  `tomli` dependency. A new stdlib root needs a Python 3.9/platform check;
+  `tomli` dependency. A new stdlib root needs a Python 3.10/platform check;
   a new third-party root needs a reviewed dependency declaration.
 - These AST checks cannot prove dynamically constructed imports or runtime
   attributes. The public surface in `docs/public-api.md` includes test-facing

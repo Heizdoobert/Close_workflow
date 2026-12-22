@@ -71,7 +71,7 @@ def doctor_checks():
     def add(name, ok, detail, required=True):
         checks.append((name, ok, detail, required))
 
-    add("python", sys.version_info >= (3, 9), sys.version.split()[0])
+    add("python", sys.version_info >= (3, 10), sys.version.split()[0])
     add("env", bool(os.environ.get("REDIS_PASSWORD")), str(engine.ROOT / ".env") if os.environ.get("REDIS_PASSWORD") else "no REDIS_PASSWORD (python install.py creates .env)")
     try:
         add("redis", engine.redis().call("PING") == "PONG", f"{os.environ.get('REDIS_HOST', 'localhost')}:{os.environ.get('REDIS_PORT', 6379)}")

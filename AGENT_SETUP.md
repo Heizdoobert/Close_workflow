@@ -12,7 +12,7 @@ Result you must reach: `flow-task` and `agent-system` run from any folder, the M
 ## 1. Detect
 Run and note the results:
 ```
-python3 --version || python --version || py --version     # need 3.9+
+python3 --version || python --version || py --version     # need 3.10+
 git --version
 docker --version && docker info                            # optional: Redis container
 claude --version                                           # Claude Code CLI, optional

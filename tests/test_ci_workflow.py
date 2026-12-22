@@ -22,15 +22,21 @@ def test_concurrency_group_cancels_in_progress():
     assert re.search(r"^\s+cancel-in-progress:\s*true\s*$", text, re.MULTILINE)
 
 
-def test_no_ubuntu_latest_leg_uses_python_39():
-    # 3.9 is allowed only on the pinned ubuntu-22.04 leg.
-    found = False
-    for line in _ci_text().splitlines():
-        if re.search(r"""python[":\s]+["']?3\.9["']?""", line):
-            found = True
-            assert "ubuntu-22.04" in line, line
-            assert "ubuntu-latest" not in line, line
-    assert found, "expected the ubuntu-22.04 / 3.9 leg to exist"
+def test_ci_tests_the_python_floor():
+    # The matrix must run the requires-python floor, on the pinned ubuntu-22.04 leg.
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    floor = re.search(r'^requires-python = ">=([\d.]+)"$', pyproject, re.MULTILINE).group(1)
+    legs = [ln for ln in _ci_text().splitlines() if f'python: "{floor}"' in ln]
+    assert legs, f"expected a CI leg on the floor, Python {floor}"
+    assert all("ubuntu-22.04" in ln for ln in legs), legs
+
+
+def test_every_locked_pytest_has_the_tmpdir_fix():
+    # CVE-2025-71176 / GHSA-6w46-j5rx-g56g: fixed in 9.0.3. uv.lock can hold one version per Python range.
+    lock = (ROOT / "uv.lock").read_text(encoding="utf-8")
+    versions = re.findall(r'^name = "pytest"\nversion = "([\d.]+)"$', lock, re.MULTILINE)
+    assert versions
+    assert all(tuple(map(int, v.split("."))) >= (9, 0, 3) for v in versions), versions
 
 
 def test_secrets_job_runs_gitleaks_action():

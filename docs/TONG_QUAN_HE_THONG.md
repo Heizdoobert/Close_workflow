@@ -5,7 +5,7 @@ Tài liệu chuyên sâu: [ARCHITECTURE.md](ARCHITECTURE.md) (kiến trúc thự
 
 ## Đọc 3 phút — 8 điều nhớ nhất
 
-1. Close_workflow (tên cũ: FLOW_SKILL) là **closed-loop task engine**: bạn đưa việc vào, worker chạy, trạng thái được lưu, kết quả và chi phí được ghi log. Engine là Python stdlib, chạy được Linux/macOS/Windows, yêu cầu Python 3.9+.
+1. Close_workflow (tên cũ: FLOW_SKILL) là **closed-loop task engine**: bạn đưa việc vào, worker chạy, trạng thái được lưu, kết quả và chi phí được ghi log. Engine là Python stdlib, chạy được Linux/macOS/Windows, yêu cầu Python 3.10+.
 2. Có **2 chế độ làm việc**: task đơn (`enqueue` → listener → worker → `status`) và plan nhiều bước (16 bước, **bắt buộc người duyệt**).
 3. **Không có gì chạy cho đến khi bạn duyệt plan**: `flow-task approve` đóng băng plan bằng hash; sửa `plan.json` sau khi duyệt làm runner từ chối chạy.
 4. Mọi thao tác qua một lệnh duy nhất: `flow-task`. Bắt đầu bằng `flow-task doctor`.
@@ -206,7 +206,7 @@ Warn đã biết là **false alarm**:
 |---|---|---|
 | Task nằm mãi `queued` | Chỉ `submit`/store, không `enqueue`; hoặc listener không chạy | Dùng `enqueue --confirm`; kiểm tra listener bằng flock probe `ROOT/.listener.lock` (flock thành công = KHÔNG có listener) hoặc enqueue task smoke rẻ xem status → done. Log đứng yên KHÔNG phải bằng chứng listener chết |
 | `NOAUTH` / `.env` không nạp | Cài bằng `pip install .` (thiếu `-e`) → ROOT sai trong site-packages | Cài lại: `uv pip install -e .` (hoặc `pip install -e .`) |
-| Leg CI 3.9 fail "needs Python 3.11+ (tomllib)" | Thiếu dep `tomli` cho Python < 3.11 | Merge `origin/main` vào branch (dep đã khai báo trong pyproject), đừng sửa test |
+| Leg CI 3.10 fail "needs Python 3.11+ (tomllib)" | Thiếu dep `tomli` cho Python < 3.11 | Merge `origin/main` vào branch (dep đã khai báo trong pyproject), đừng sửa test |
 | Local xanh, CI đỏ | Runner drift (env/log trên runner khác local) | Repro trung thực: worktree detach đúng head_sha + đúng python của matrix, không có `config.toml`/`.env` untracked. Repro xanh mà runner vẫn đỏ = lỗi runner, báo user + xin log, đừng loop |
 | Plan kẹt `awaiting_approval` | Chưa ai duyệt | `flow-task show <plan>` đọc rồi `approve --hash`; quá 14 ngày thì `expire` |
 | Task bị chặn vì budget | Chạm trần `FLOW_MAX_USD`/token budget | `flow-task budget <task_id> --raise USD --reason "..."` (cần lý do, ghi approval) |

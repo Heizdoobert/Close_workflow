@@ -18,13 +18,13 @@ và ghi lý do trong CHANGELOG.
 - `ruff check .` theo config repo (`[tool.ruff]` trong pyproject.toml) phải sạch.
 - `mypy` strict trên subset thuần `flow_engine.{secrets, claims, cost, apiprice}`
   (`[tool.mypy]` trong pyproject.toml) phải sạch; chạy bằng mypy 1.x pin trong CI
-  (mypy 2.x không hỗ trợ target 3.9).
+  (pin 1.x chọn khi floor còn là 3.9).
 - Phần còn lại của repo chưa bắt buộc strict — mở rộng dần, mỗi lần 1 module, CI xanh trước khi merge.
 
 ## 3. Tương thích và phụ thuộc
 
-- Python floor: **3.9**. Không dùng cú pháp 3.10+ (`X | Y` ở vị trí được evaluate lúc chạy,
-  match/case...) trừ khi file đã có `from __future__ import annotations`.
+- Python floor: **3.10** (nâng từ 3.9: pytest >= 9.0.3, bản vá CVE-2025-71176, cần 3.10). Không dùng cú pháp 3.11+
+  (`except*`...) trừ khi file đã có `from __future__ import annotations`.
 - Runtime dependencies: chỉ `tomli` cho Python < 3.11 (theo pyproject.toml).
   **Thêm phụ thuộc runtime mới = cần DUYỆT** (dev-dependency như mypy/ruff/pytest không cần,
   nhưng vẫn phải pin version trong CI).

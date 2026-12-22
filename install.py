@@ -89,7 +89,7 @@ def install_packages(agent_src, embed):
     try:
         py("-m", "pip", "install", "-q", *target).check_returncode()
     except subprocess.CalledProcessError:
-        # agent-system declares requires-python higher than this interpreter (e.g. needs 3.14 on a 3.9/3.12 CI):
+        # agent-system declares requires-python higher than this interpreter (e.g. needs 3.14 on a 3.10/3.12 CI):
         # the core flow-engine is already installed, so degrade gracefully instead of failing the install.
         say("agent-system install rejected by pip (it declares a higher requires-python than this Python): memory recall/learn and MCP tools stay off; install with Python 3.14+ to enable them")
 
@@ -243,8 +243,8 @@ def main():
     ap.add_argument("--service", action="store_true", help="start the listener at login")
     ap.add_argument("--full", action="store_true", help="agent mode: also rules blocks, Claude Code MCP, persistent PATH on Windows (no manual step left)")
     a = ap.parse_args()
-    if sys.version_info < (3, 9):
-        sys.exit("Python 3.9+ required")
+    if sys.version_info < (3, 10):
+        sys.exit("Python 3.10+ required")
 
     src = None if a.no_agent_system else find_agent_src(a.agent_system)
     make_venv()
