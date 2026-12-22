@@ -648,10 +648,13 @@ def show(pid, limit=2800):
 def spawn(pid):
     d = plans_dir() / pid
     kw = {"start_new_session": True} if os.name != "nt" else {"creationflags": 0x00000008 | 0x00000200}
-    with open(d / "run.log", "ab") as log:
-        subprocess.Popen([sys.executable, "-m", "flow_engine", "run", pid], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                         cwd=str(engine.ROOT), env={**os.environ, "FLOW_HOME": str(engine.ROOT),
-                         "PYTHONPATH": os.pathsep.join(filter(None, [str(Path(__file__).resolve().parent.parent), os.environ.get("PYTHONPATH")]))}, **kw)
+    try:
+        with open(d / "run.log", "ab") as log:
+            subprocess.Popen([sys.executable, "-m", "flow_engine", "run", pid], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                             cwd=str(engine.ROOT), env={**os.environ, "FLOW_HOME": str(engine.ROOT),
+                             "PYTHONPATH": os.pathsep.join(filter(None, [str(Path(__file__).resolve().parent.parent), os.environ.get("PYTHONPATH")]))}, **kw)
+    except OSError as e:  # the plan stays approved: recover() or the command below starts it
+        raise PlanError(f"plan {pid} is approved, but its runner could not start ({e}). Start it with: flow-task run {pid}") from e
 
 
 def _hash(plan, dirty=()):
@@ -704,6 +707,12 @@ def approve(pid, wait_for=False, allow_dirty=False, candidate=None, *, review_ha
     return "started"
 
 
+def _record_decision(db, kind, pid, state, digest):
+    """One ledger row for an owner's decision on a plan. Committed before state.json changes: if the ledger cannot be
+    written, the plan keeps its old status and nothing runs."""
+    intake.record_approval(db, engine.user(), kind, state.get("task_id"), plan_id=pid, reason=f"plan hash: {digest}", actor=engine.user())
+
+
 _APPROVAL_KEYS = ("plan_hash", "approved_patch", "dirty_approved")  # what an approval froze; dropped when the plan needs a new one
 
 
@@ -741,6 +750,8 @@ def _freeze_approval(pid, allow_dirty, candidate, review_hash):
     if dirty:
         state["dirty_approved"] = dirty
     state["steps"] = {s["id"]: state["steps"].get(s["id"], {"status": "pending"}) for s in plan["steps"]}
+    with intake.transaction(engine.ROOT) as db:
+        _record_decision(db, "plan_approve", pid, state, state["plan_hash"])
     _check_transition(d / "state.json", state)
     _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
     _mirror(pid, status="approved")
@@ -848,9 +859,10 @@ def reopen(pid):
         state.update(status=status, reopened=engine.now(), resumes=0)
         for k in ("finished", "error", "superseded_by_head") + (() if approved else _APPROVAL_KEYS):
             state.pop(k, None)
-        if state.get("task_id"):  # the owner chose "open the old plan": it becomes the head again
-            with intake.transaction(engine.ROOT) as db:
+        with intake.transaction(engine.ROOT) as db:
+            if state.get("task_id"):  # the owner chose "open the old plan": it becomes the head again
                 _make_head(db, state["task_id"], pid)
+            _record_decision(db, "plan_reopen", pid, state, state.get("plan_hash") or _hash(plan))
         _check_transition(d / "state.json", state)
         _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
     _mirror(pid, status=status)
@@ -905,8 +917,7 @@ def auto_revise_awaiting(seconds=None, max_per_task=2):
                 auditlog.audit("plan.auto_revise_failed", d.name, result=str(e)[:200])
                 continue
             with intake.transaction(engine.ROOT) as db:
-                db.execute("INSERT INTO approval VALUES (?, ?, 'plan_auto_revise', ?, NULL, '', NULL, '', ?)",
-                           (engine.user(), f"{time.time_ns()}-rev", tid, engine.now()))
+                intake.record_approval(db, engine.user(), "plan_auto_revise", tid, plan_id=new_pid, reason=f"replaces {old}")  # no actor: the engine did it
             _mirror(old, status="superseded")
             auditlog.audit("plan.auto_revise", old, result=f"revised to {new_pid}", detail=f"no approval for {age:.0f}s (FLOW_PLAN_AUTO_REVISE_SECS)")
             out.append((old, new_pid))

@@ -2,14 +2,17 @@
 
 Only the runner process, git and the dashboards are faked, so these tests also run on Windows."""
 
+import io
 import json
 import os
+import sqlite3
+import sys
 import time
 from types import SimpleNamespace
 
 import pytest
 
-from flow_engine import cli, engine, plan
+from flow_engine import agents, cli, engine, intake, plan
 
 
 @pytest.fixture
@@ -227,3 +230,160 @@ def test_a_runner_outlasts_a_short_lock_and_gives_up_on_a_long_one(ledger, monke
     monkeypatch.setattr(plan.time, "sleep", lambda _: lock.close())
     with pytest.raises(plan.PlanError):  # it got the lock and read the state: awaiting approval
         plan.run("p")
+
+
+# --- the approval ledger ---
+
+
+def _rows(kind, task_id="task"):
+    with intake.transaction(engine.ROOT) as db:
+        return db.execute("SELECT plan_id, reason, amount_usd FROM approval WHERE namespace=? AND task_id=? AND kind=? ORDER BY rowid",
+                          (engine.user(), task_id, kind)).fetchall()
+
+
+def _break_ledger(broken=True):
+    with intake.transaction(engine.ROOT) as db:
+        db.execute("CREATE TRIGGER reject BEFORE INSERT ON approval BEGIN SELECT RAISE(ABORT, 'ledger unavailable'); END"
+                   if broken else "DROP TRIGGER reject")
+
+
+@pytest.mark.parametrize("task_id", ["", "task"])
+def test_approve_writes_one_row_before_the_runner_starts(ledger, monkeypatch, task_id):
+    digest = _draft("p", task_id=task_id)
+    seen = []
+    monkeypatch.setattr(plan, "spawn", lambda pid: seen.append(_rows("plan_approve", task_id)))
+    assert plan.approve("p", review_hash=digest) == "started"
+    with pytest.raises(plan.PlanError, match="plan is approved"):
+        plan.approve("p", review_hash=digest)
+    assert seen == [[("p", f"plan hash: {digest}", None)]]
+    assert _rows("plan_approve", task_id) == seen[0]
+
+
+def test_a_refused_approval_writes_no_row(ledger, launches):
+    _draft("p")
+    with pytest.raises(plan.PlanError, match="review hash"):
+        plan.approve("p", review_hash="wrong")
+    assert _rows("plan_approve") == []
+
+
+def test_no_ledger_no_approval(ledger, launches, capsys):
+    digest = _draft("p")
+    _break_ledger()
+    assert cli.main(["approve", "p", "--hash", digest, "--confirm"]) == 1
+    assert "ledger unavailable" in capsys.readouterr().err
+    assert _disk("p")["status"] == "awaiting_approval"
+    assert launches == []
+    _break_ledger(False)
+    assert cli.main(["approve", "p", "--hash", digest, "--confirm"]) == 0
+    assert launches == ["p"]
+    assert len(_rows("plan_approve")) == 1
+
+
+def test_no_ledger_no_reopen_and_the_head_stays(ledger, launches):
+    digest = _draft("old")
+    _draft("new", previous=("old", 1, digest))
+    _break_ledger()
+    with pytest.raises(sqlite3.Error, match="ledger unavailable"):
+        plan.reopen("old")
+    assert plan.load("new")[2]["status"] == "awaiting_approval"
+    assert plan.load("old")[2]["status"] == "superseded"
+
+
+@pytest.mark.parametrize("frozen", [True, False])
+def test_reopen_writes_one_row(ledger, launches, frozen):
+    digest = _draft("p", status="expired", frozen=frozen)
+    plan.reopen("p")
+    assert _rows("plan_reopen") == [("p", f"plan hash: {digest}", None)]
+    assert _rows("plan_approve") == []  # reopening is not an approval
+
+
+def test_auto_revision_row_names_both_plans(ledger, monkeypatch):
+    digest = _draft("old")
+    _age_state("old", 301)
+    monkeypatch.setattr(plan, "create", lambda *args, **kwargs: _draft("new", previous=("old", 1, digest)) and "new")
+    assert plan.auto_revise_awaiting(seconds=300) == [("old", "new")]
+    assert _rows("plan_auto_revise") == [("new", "replaces old", None)]
+
+
+def test_a_runner_that_cannot_start_is_a_plan_error_and_keeps_the_approval(ledger, monkeypatch, capsys):
+    digest = _draft("p")
+
+    def fail(*args, **kwargs):
+        raise OSError("no more processes")
+
+    monkeypatch.setattr(plan.subprocess, "Popen", fail)
+    assert cli.main(["approve", "p", "--hash", digest, "--confirm"]) == 1
+    err = capsys.readouterr().err
+    assert "no more processes" in err and "flow-task run p" in err and "Redis" not in err
+    assert _disk("p")["status"] == "approved"
+    assert len(_rows("plan_approve")) == 1
+
+
+def test_route_confirmation_is_recorded(ledger, capsys):
+    assert cli.main(["route", "plan a feature", "--confirm"]) == 0
+    models = sorted({d.model for d in cli.orchestrator.route_and_export("plan a feature")[0]})
+    assert models and _rows("route_confirm", "") == [(None, f"approved route models: {', '.join(models)}", None)]
+
+
+def test_refused_route_is_not_recorded(ledger, monkeypatch):
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    assert cli.main(["route", "plan a feature"]) == 1
+    assert _rows("route_confirm", "") == []
+
+
+@pytest.fixture
+def confirm_model(monkeypatch):
+    answers = io.StringIO("y\n")
+    monkeypatch.setattr(answers, "isatty", lambda: True)
+    monkeypatch.setattr(sys, "stdin", answers)
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    monkeypatch.setenv("FLOW_CONFIRM_MODEL", "1")
+
+
+def test_model_confirmation_is_recorded_once_across_its_retries(ledger, confirm_model, monkeypatch):
+    monkeypatch.setenv("FLOW_API_RETRIES", "1")
+    replies = iter([agents.Result(False, transient=True), agents.Result(True, text="done")])
+    monkeypatch.setitem(agents.BACKENDS, "claude", lambda *_: next(replies))
+    assert agents.call(["claude:sonnet"], "task", agents.Opts(), sleep=lambda _: None)[0].ok
+    assert _rows("model_confirm", "") == [(None, "approved model claude:sonnet", None)]
+
+
+def test_no_ledger_no_model_call(ledger, confirm_model, monkeypatch):
+    _break_ledger()
+    monkeypatch.setitem(agents.BACKENDS, "claude", lambda *_: pytest.fail("dispatched"))
+    result, spent, _ = agents.call(["claude:sonnet"], "task", agents.Opts())
+    assert not result.ok and "ledger unavailable" in result.error and spent == 0
+
+
+# --- budget raises ---
+
+
+def _raise(amount, reason="why", actor="owner"):
+    with intake.transaction(engine.ROOT) as db:
+        return intake.raise_budget(db, engine.user(), "task", reason, amount, actor=actor)
+
+
+def test_repeating_the_latest_raise_adds_no_row(ledger):
+    first = _raise(12)
+    assert _raise(12) == first
+    assert _raise(12, "another reason") != first
+    assert _raise(12, "another reason", actor="someone else") != first
+    assert _raise(12) != first  # no longer the latest decision, so a new one
+    assert [row[1] for row in _rows("budget_raise")] == ["why", "another reason", "another reason", "why"]
+
+
+@pytest.mark.parametrize("amount", [float("nan"), float("inf"), float("-inf"), 0, -1])
+def test_a_raise_needs_a_finite_positive_amount(ledger, amount):
+    with pytest.raises(ValueError, match="finite positive"):
+        _raise(amount)
+    assert _rows("budget_raise") == []
+
+
+def test_a_raise_cannot_lower_the_cap(ledger):
+    with pytest.raises(ValueError, match=r"current cap is \$5"):
+        _raise(4)  # below the default cap
+    _raise(20)
+    with pytest.raises(ValueError, match=r"current cap is \$20"):
+        _raise(12)
+    with intake.transaction(engine.ROOT) as db:
+        assert intake.task_budget(db, engine.user(), "task") == 20

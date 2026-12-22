@@ -23,6 +23,11 @@ ID TEXT giữ nguyên ID số dài và ID plan cũ. Thời gian UTC. Tiền: s�
 
 Chỉ mục cần tra: namespace+task_id, task_id theo status, plan_id, ts. Dùng FK + transaction SQLite.
 
+**Ledger `approval` hiện ghi các kind:** `plan_approve`, `plan_reopen`, `plan_auto_revise`, `route_confirm`, `model_confirm`, `budget_raise`.
+Hash của plan nằm trong `reason` (`plan hash: ...`). Dòng ledger được commit **trước** khi `state.json` đổi trạng thái (engine đang giữ `run.lock`):
+không ghi được ledger thì plan giữ nguyên trạng thái cũ và không có gì chạy. Nếu process chết giữa hai bước, ledger có thể có một dòng
+cho quyết định chưa có hiệu lực; chạy lại lệnh sẽ ghi thêm một dòng nữa.
+
 ## Giao dịch và quy tắc
 
 1. **Nhận task:** ghi `task` + sự kiện nhận trong 1 transaction; sau commit mới phát tín hiệu. Process chết giữa 2 bước → listener quét task `queued` thiếu tín hiệu; worker giành quyền bằng conditional update.

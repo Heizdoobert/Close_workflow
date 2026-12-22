@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **`flow-task reopen` no longer approves a plan.** Reopening an expired or superseded plan that nobody approved set it to `approved` and started the runner. It now goes back to `awaiting_approval` and prints the approve command; only a plan whose current content was approved runs again. `run` also refuses a plan that says `approved` or `running` but has no approval hash, and returns it to `awaiting_approval`.
+- `reopen`, `reject`, `retry`, `expire` and `recover` take the plan's `run.lock` and re-read its state before writing, and auto-revise no longer rewrites the old plan's state, so none of them can overwrite an approval, a cancel or a reopen that landed first.
+- Plan approve and reopen, route confirm and model confirm each write a row to the `approval` ledger before they take effect; if the row cannot be written, the action is refused. `flow-task budget --raise` rejects NaN, infinite and non-positive amounts and amounts below the current cap, and repeating the latest raise adds no second row. A runner that cannot be started is reported as such instead of "Failed to reach Redis".
+
 ### Changed
 
 - **Python 3.9 is no longer supported; the floor is 3.10.** pytest 9.0.3, the first version with the fix for CVE-2025-71176 (GHSA-6w46-j5rx-g56g, unsafe `/tmp/pytest-of-<user>` handling), needs Python 3.10, so `uv.lock` had to keep pytest 8.4.2 for 3.9. The `test` extra now asks for `pytest>=9.0.3`, the CI floor leg runs 3.10, and the installers and `flow-task doctor` check for 3.10.

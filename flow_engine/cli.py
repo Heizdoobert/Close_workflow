@@ -142,6 +142,8 @@ def main(argv=None):
             # which models the orchestrator may use before any work runs on them.
             models = sorted({d.model for d in decisions})
             agents.require_confirm(f"route ({', '.join(models)})", rest)
+            with intake.transaction(engine.ROOT) as db:
+                intake.record_approval(db, engine.user(), "route_confirm", reason=f"approved route models: {', '.join(models)}", actor=engine.user())
             auditlog.audit("orchestrator.route", request[:80], result=",".join(models))
             print(orchestrator.format_routing_decisions(decisions))
             print()

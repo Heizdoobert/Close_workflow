@@ -26,7 +26,8 @@ def test_model_approval_blocks_headless_even_with_action_confirmation(monkeypatc
     assert not result.ok and "interactive terminal" in result.error and cost == 0
 
 
-def test_each_fallback_requires_separate_model_approval(monkeypatch, capsys):
+def test_each_fallback_requires_separate_model_approval(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(engine, "ROOT", tmp_path)
     monkeypatch.setenv("FLOW_CONFIRM_MODEL", "1")
     answers = io.StringIO("first\ny\nn\n")
     monkeypatch.setattr(answers, "isatty", lambda: True)

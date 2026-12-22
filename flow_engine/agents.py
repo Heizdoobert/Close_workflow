@@ -14,6 +14,7 @@ import random
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -620,6 +621,15 @@ def chain_from_env(default=None, parent_model=None, role="code"):
 _model_prompt_lock = threading.Lock()
 
 
+_model_confirm_recorder = None  # engine installs it: importing the ledger here would close an import cycle
+
+
+def set_model_confirm_recorder(fn):
+    """Install the function that writes one confirmed "backend:model" to the approval ledger."""
+    global _model_confirm_recorder
+    _model_confirm_recorder = fn
+
+
 def _confirm_model(name, model):
     """Return the explicit model approved for this dispatch, including same-model retries."""
     if not model and name == "agy":
@@ -672,8 +682,12 @@ def call(chain, prompt, o, trace=None, sleep=time.sleep):
                 if os.environ.get("FLOW_CONFIRM_MODEL") == "1":
                     try:
                         model = _confirm_model(name, model)
+                        if _model_confirm_recorder:
+                            _model_confirm_recorder(f"{name}:{model}")
                     except (ValueError, EOFError, OSError) as exc:
                         return Result(False, error=str(exc), backend=spec, unknown_cost=unknown), spent, tokens
+                    except sqlite3.Error as exc:  # no ledger row, no paid call
+                        return Result(False, error=f"model approval was not recorded: {exc}", backend=spec, unknown_cost=unknown), spent, tokens
                     spec = f"{name}:{model}"
             res = fn(model or None, prompt_now, oo)
             spent += res.cost or 0.0  # an unknown cost (None) adds nothing here; cost.warn_unknown logged it
