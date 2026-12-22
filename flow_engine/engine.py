@@ -20,10 +20,13 @@ TTL = 30 * 24 * 3600  # task:<id> lives 30 days
 
 
 def load_env():
-    """Read ROOT/.env into os.environ without overriding what the caller already set."""
-    f = ROOT / ".env"
-    if f.is_file():
-        for line in f.read_text(encoding="utf-8").splitlines():
+    """Read ROOT/.env, then ~/.config/flow_redis/redis.env (Redis password), into os.environ without overriding what the caller already set."""
+    for f in (ROOT / ".env", Path("~/.config/flow_redis/redis.env").expanduser()):
+        try:
+            lines = f.read_text(encoding="utf-8").splitlines()
+        except OSError:  # missing, or unreadable by this uid (flowexec): skip silently
+            continue
+        for line in lines:
             k, sep, v = line.partition("=")
             if sep and not k.startswith("#"):
                 os.environ.setdefault(k.strip(), v.strip())
