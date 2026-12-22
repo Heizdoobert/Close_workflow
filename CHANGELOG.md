@@ -9,8 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- **`flow-task reopen` no longer approves a plan.** Reopening an expired or superseded plan that nobody approved set it to `approved` and started the runner. It now goes back to `awaiting_approval` and prints the approve command; only a plan whose current content was approved runs again. `run` also refuses a plan that says `approved` or `running` but has no approval hash, and returns it to `awaiting_approval`.
-- `reopen`, `reject`, `retry`, `expire` and `recover` take the plan's `run.lock` and re-read its state before writing, and auto-revise no longer rewrites the old plan's state, so none of them can overwrite an approval, a cancel or a reopen that landed first.
+- **`flow-task reopen` no longer approves a plan.** Reopening an expired or superseded plan that nobody approved set it to `approved` and started the runner. It now goes back to `awaiting_approval` and prints the approve command; only a plan whose current content was approved runs again. A finished plan edited after its approval cannot be reopened, and auto-revise leaves a reopened plan alone. `run` also refuses a plan that says `approved` or `running` but has no approval hash, and returns it to `awaiting_approval`.
+- `reopen`, `reject`, `retry`, `cancel`, `expire` and `recover` take the plan's `run.lock` and re-read its state before writing, and auto-revise no longer rewrites the old plan's state, so none of them can overwrite an approval, a cancel or a reopen that landed first.
 - Plan approve and reopen, route confirm and model confirm each write a row to the `approval` ledger before they take effect; if the row cannot be written, the action is refused. `flow-task budget --raise` rejects NaN, infinite and non-positive amounts and amounts below the current cap, and repeating the latest raise adds no second row. A runner that cannot be started is reported as such instead of "Failed to reach Redis".
 
 ### Changed

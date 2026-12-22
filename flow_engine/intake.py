@@ -159,7 +159,7 @@ def task_budget(db, namespace, tid):
     """The current cap for one task: the latest approved raise, else the default."""
     row = db.execute("SELECT amount_usd FROM approval WHERE namespace=? AND task_id=? AND kind='budget_raise' "
                      "ORDER BY rowid DESC LIMIT 1", (namespace, tid)).fetchone()
-    return float(row[0]) if row and row[0] else DEFAULT_TASK_BUDGET_USD
+    return float(row[0]) if row and row[0] and math.isfinite(row[0]) else DEFAULT_TASK_BUDGET_USD  # an old row can hold inf
 
 
 def settled_spend(db, namespace, tid):

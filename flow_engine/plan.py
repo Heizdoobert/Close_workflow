@@ -517,7 +517,8 @@ def _draft_context(task_id):
     return payload, head
 
 
-def _publish_version(task_id, pid, digest, previous):
+def _publish_version(task_id, pid, digest, previous, auto_revision=False):
+    """Make `pid` the task's head in place of `previous`. An auto-revision writes its ledger row in the same transaction."""
     try:
         with intake.transaction(engine.ROOT) as db:
             key = (engine.user(), task_id)
@@ -535,8 +536,11 @@ def _publish_version(task_id, pid, digest, previous):
                 with lock:
                     if json.loads((folder / "state.json").read_text(encoding="utf-8"))["status"] != "awaiting_approval":
                         raise PlanError("only a plan awaiting approval can be replaced")
-            db.execute("INSERT INTO plan_version VALUES (?, ?, ?, ?, ?, 1)",
-                       (*key, previous[1] + 1 if previous else 1, pid, digest))
+            # Not previous + 1: after a reopen the head can be an older revision than the newest one.
+            revision = db.execute("SELECT COALESCE(MAX(revision), 0) + 1 FROM plan_version WHERE namespace=? AND task_id=?", key).fetchone()[0]
+            db.execute("INSERT INTO plan_version VALUES (?, ?, ?, ?, ?, 1)", (*key, revision, pid, digest))
+            if auto_revision:  # no actor: the engine did it
+                intake.record_approval(db, key[0], "plan_auto_revise", task_id, plan_id=pid, reason=f"replaces {previous[0]}")
             db.execute("UPDATE plan_version SET head=0 WHERE namespace=? AND task_id=? AND plan_id<>?",
                        (*key, pid))
     except sqlite3.IntegrityError:
@@ -544,7 +548,7 @@ def _publish_version(task_id, pid, digest, previous):
         raise PlanError("plan head changed while drafting; review the latest version")
 
 
-def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None):
+def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None, auto_revision=False):
     """Ask the planner agent for a plan, validate it, store it awaiting approval. Returns the plan id.
     `brief` = what the interview step (flow_engine/interview.py) cleared with the user; it must be complete and confirmed."""
     if candidate is not None and not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", candidate):
@@ -634,7 +638,7 @@ def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None)
     _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
     (d / "plan.md").write_text(render_md(pid, plan, state), encoding="utf-8")
     if task_id:
-        _publish_version(task_id, pid, state["review_hash"], previous)
+        _publish_version(task_id, pid, state["review_hash"], previous, auto_revision)
     _mirror(pid, status="awaiting_approval", goal=goal[:200])
     return pid
 
@@ -803,6 +807,9 @@ def cancel(pid):
     if lock is None:
         raise PlanError("plan has an active runner; cancel it with the runner stopped (flow-task recover kills orphans)")
     with lock:
+        d, plan, state = load(pid)  # again, under the lock: the runner may have finished since the first read
+        if state["status"] not in ("running", "approved"):
+            raise PlanError(f"plan is {state['status']}; only a running or approved plan can be cancelled")
         _kill_orphans(d, state)
         state.update(status="cancelled", cancelled=engine.now(), error="cancelled by user", finished=engine.now())
         _check_transition(d / "state.json", state)
@@ -848,13 +855,16 @@ def reopen(pid):
     SRS v3.0: an auto-revised (superseded) or expired awaiting plan can also be reopened — the owner's
     "open the old plan" choice; its review hash is kept, so the approve command is unchanged.
     Reopening is not an approval: a plan whose current content was never approved goes back to awaiting_approval
-    and nothing runs. Returns the new status."""
+    and nothing runs. If such a plan already has step results, it is refused: approving it would keep those results
+    for steps whose text may have changed. Returns the new status."""
     d, _, _ = load(pid)
     with _own(d):
         d, plan, state = load(pid)
         if state["status"] not in ("done", "superseded", "expired"):
             raise PlanError(f"plan is {state['status']}; only a done, superseded or expired plan can be reopened")
         approved = bool(state.get("plan_hash")) and state["plan_hash"] == _approval_hash(plan, state, state.get("dirty_approved", []))
+        if not approved and (state["status"] == "done" or any(ev["status"] != "pending" for ev in state["steps"].values())):
+            raise PlanError("the plan has results, but its current content does not match a recorded approval; draft a new plan")
         status = "approved" if approved else "awaiting_approval"
         state.update(status=status, reopened=engine.now(), resumes=0)
         for k in ("finished", "error", "superseded_by_head") + (() if approved else _APPROVAL_KEYS):
@@ -897,8 +907,8 @@ def auto_revise_awaiting(seconds=None, max_per_task=2):
                 state = load(d.name)[2]
         except (OSError, ValueError, PlanError):
             continue
-        if state.get("status") != "awaiting_approval":
-            continue
+        if state.get("status") != "awaiting_approval" or state.get("reopened"):
+            continue  # reopened: the owner already chose this version over a new draft
         age = time.time() - sf.stat().st_mtime
         if age < seconds:
             continue
@@ -907,17 +917,15 @@ def auto_revise_awaiting(seconds=None, max_per_task=2):
             with intake.transaction(engine.ROOT) as db:
                 if _auto_revision_count(db, engine.user(), tid) >= max_per_task:
                     continue  # revision budget spent: leave it for the owner
-            # F7: draft the new version BEFORE recording the revision, and OUTSIDE the count
-            # transaction — create() opens its own SQLite connection; nesting it inside an
+            # F7: the revision is recorded only when the new version is published (_publish_version), and create()
+            # runs OUTSIDE the count transaction: it opens its own SQLite connection; nesting it inside an
             # open BEGIN IMMEDIATE write-lock would deadlock (same process, second connection).
             try:
                 old = state.get("id") or d.name
-                new_pid = create(state.get("goal", ""), state.get("parent_model") or None, None, task_id=tid)
-            except (PlanError, OSError, ValueError) as e:
+                new_pid = create(state.get("goal", ""), state.get("parent_model") or None, None, task_id=tid, auto_revision=True)
+            except (PlanError, OSError, ValueError, sqlite3.Error) as e:
                 auditlog.audit("plan.auto_revise_failed", d.name, result=str(e)[:200])
                 continue
-            with intake.transaction(engine.ROOT) as db:
-                intake.record_approval(db, engine.user(), "plan_auto_revise", tid, plan_id=new_pid, reason=f"replaces {old}")  # no actor: the engine did it
             _mirror(old, status="superseded")
             auditlog.audit("plan.auto_revise", old, result=f"revised to {new_pid}", detail=f"no approval for {age:.0f}s (FLOW_PLAN_AUTO_REVISE_SECS)")
             out.append((old, new_pid))

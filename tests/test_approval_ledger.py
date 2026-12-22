@@ -5,6 +5,7 @@ Only the runner process, git and the dashboards are faked, so these tests also r
 import io
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import time
@@ -34,7 +35,7 @@ def launches(monkeypatch):
     return calls
 
 
-def _draft(pid, *, task_id="task", status="awaiting_approval", frozen=False, previous=None):
+def _draft(pid, *, task_id="task", status="awaiting_approval", frozen=False, previous=None, auto=False):
     proposal = plan.validate({"goal": "g", "repo": str(engine.ROOT), "base": "a" * 40, "steps": [{
         "id": "s", "title": "Add note", "reason": "Record results",
         "prompt": "Write note", "files": ["note.md"], "acceptance": "test -f note.md",
@@ -52,7 +53,7 @@ def _draft(pid, *, task_id="task", status="awaiting_approval", frozen=False, pre
     (folder / "plan.json").write_text(json.dumps(proposal), encoding="utf-8")
     (folder / "state.json").write_text(json.dumps(state), encoding="utf-8")
     if task_id:
-        plan._publish_version(task_id, pid, digest, previous)
+        plan._publish_version(task_id, pid, digest, previous, auto)
     return digest
 
 
@@ -109,12 +110,14 @@ def test_reopen_of_an_approved_plan_starts_the_runner(ledger, launches):
     assert launches == ["p"]
 
 
-def test_reopen_of_a_plan_edited_after_its_approval_waits_for_a_new_one(ledger, launches):
+def test_reopen_of_a_finished_plan_edited_after_its_approval_is_refused(ledger, launches):
     _draft("p", task_id="", status="done", frozen=True)
     path = plan.plans_dir() / "p" / "plan.json"
     path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "goal": "edited"}), encoding="utf-8")
-    assert plan.reopen("p") == "awaiting_approval"
-    assert "plan_hash" not in _disk("p")
+    before = _disk("p")
+    with pytest.raises(plan.PlanError, match="does not match a recorded approval"):
+        plan.reopen("p")  # approving it later would keep the old step results for the edited steps
+    assert _disk("p") == before
     assert launches == []
 
 
@@ -221,6 +224,32 @@ def test_recover_does_not_revive_a_plan_cancelled_after_its_read(ledger, launche
     assert launches == []
 
 
+def test_a_reopened_version_is_not_auto_revised_and_can_be_replaced_by_hand(ledger, launches, monkeypatch):
+    digest = _draft("old")
+    _draft("new", previous=("old", 1, digest))
+    plan.reopen("old")
+    _age_state("old", 301)
+    monkeypatch.setattr(plan, "create", lambda *args, **kwargs: pytest.fail("paid for a draft the owner did not want"))
+    assert plan.auto_revise_awaiting(seconds=300) == []
+    _draft("third", previous=("old", 1, digest))  # revision 2 is taken by "new"
+    assert plan.load("third")[2]["revision"] == 3
+
+
+@pytest.mark.parametrize("command, status", [(plan.cancel, "approved"), (plan.retry, "failed")])
+def test_a_plan_that_finished_before_the_lock_keeps_its_result(ledger, launches, monkeypatch, command, status):
+    _draft("p", status=status, frozen=True)
+
+    def finish():
+        path = plan.plans_dir() / "p" / "state.json"
+        path.write_text(json.dumps({**_disk("p"), "status": "done"}), encoding="utf-8")
+
+    _run_before_lock(monkeypatch, finish)
+    with pytest.raises(plan.PlanError, match="plan is done"):
+        command("p")
+    assert _disk("p")["status"] == "done"
+    assert launches == []
+
+
 def test_a_runner_outlasts_a_short_lock_and_gives_up_on_a_long_one(ledger, monkeypatch):
     _draft("p")
     lock = engine.try_lock(plan.plans_dir() / "p" / "run.lock")
@@ -280,11 +309,13 @@ def test_no_ledger_no_approval(ledger, launches, capsys):
 
 
 def test_no_ledger_no_reopen_and_the_head_stays(ledger, launches):
-    digest = _draft("old")
+    digest = _draft("old", status="awaiting_approval")
     _draft("new", previous=("old", 1, digest))
+    before = _disk("old")
     _break_ledger()
     with pytest.raises(sqlite3.Error, match="ledger unavailable"):
         plan.reopen("old")
+    assert _disk("old") == before  # load() derives the status from the head, so check the file itself
     assert plan.load("new")[2]["status"] == "awaiting_approval"
     assert plan.load("old")[2]["status"] == "superseded"
 
@@ -300,7 +331,12 @@ def test_reopen_writes_one_row(ledger, launches, frozen):
 def test_auto_revision_row_names_both_plans(ledger, monkeypatch):
     digest = _draft("old")
     _age_state("old", 301)
-    monkeypatch.setattr(plan, "create", lambda *args, **kwargs: _draft("new", previous=("old", 1, digest)) and "new")
+    monkeypatch.setattr(plan, "create", lambda *args, auto_revision, **kwargs: _draft("new", previous=("old", 1, digest), auto=auto_revision) and "new")
+    _break_ledger()
+    assert plan.auto_revise_awaiting(seconds=300) == []  # no row, no new head, and the listener survives
+    assert plan.load("old")[2]["status"] == "awaiting_approval"
+    _break_ledger(False)
+    shutil.rmtree(plan.plans_dir() / "new")
     assert plan.auto_revise_awaiting(seconds=300) == [("old", "new")]
     assert _rows("plan_auto_revise") == [("new", "replaces old", None)]
 
