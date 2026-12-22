@@ -32,7 +32,7 @@ def human_tty(env: Optional[Mapping[str, str]] = None) -> bool:
 
 def _read_tty(prompt: str) -> str:
     """Prompt on and read one line (max 256 chars) from /dev/tty, never stdin."""
-    with open("/dev/tty", "r+", encoding="utf-8", errors="replace") as t:
-        t.write(prompt)
-        t.flush()
-        return t.readline(256).rstrip("\n")
+    # Binary unbuffered: text "r+" on a tty raises UnsupportedOperation (not seekable).
+    with open("/dev/tty", "r+b", buffering=0) as t:
+        t.write(prompt.encode("utf-8", "replace"))
+        return t.readline(256).decode("utf-8", "replace").rstrip("\r\n")
