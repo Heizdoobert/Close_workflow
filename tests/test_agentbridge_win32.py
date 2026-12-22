@@ -18,7 +18,7 @@ APPEND = (
 
 
 def test_modules_import() -> None:
-    import flow_engine.agentbridge.cli  # noqa: F401
+    import flow_engine.agentbridge.cli
     import flow_engine.agentbridge.ledger  # noqa: F401
 
 

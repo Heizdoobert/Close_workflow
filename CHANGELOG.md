@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Windows: `agent-bridge status` and `ledger verify` and the ledger work under `%LOCALAPPDATA%\agent-bridge`; `approve` and grants are refused. File permissions (ACLs) are not enforced.
 - **B2 trust boundary: `flowexec` runner and `agent-bridge` CLI** (PR #27). Linux only; nothing existing calls it until `deploy/b2/b2_setup.sh --apply` is run on a host.
   - `flow_engine/agentbridge/`: plan schema and write-once `plan_submit` (the only write path an agent has into the plans directory, also served as an MCP stdio server), hash-chained ledger, single-use grants, and `agent-bridge approve|status|ledger verify` for the human (approval needs a real tty, see `tty.py`).
   - `flow_engine/flowexec/`: the runner (job states, child slots, per-repo checkouts, budgets with a 150k context cut, script handover and quota markers), hash-verified inputs, a bwrap worker sandbox, and a secret scan of reports and of each commit before it is pushed to the staging repo.
