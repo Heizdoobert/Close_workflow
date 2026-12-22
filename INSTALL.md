@@ -94,6 +94,21 @@ agent ──MCP──> agent-system ──flow_task_submit / flow_plan_*──> 
 - **FLOW → Agent_system:** before each task `memory search` adds up to 1.2 KB of relevant earlier insights to the prompt; after success the result is indexed; a gate retry records a recipe (`flow-gate:<failed gates>`).
 - **Agent_system → FLOW:** MCP tools `flow_task_submit`, `flow_task_status`, `flow_plan_create`, `flow_plan_approve`, `flow_plan_status`.
 
+### Trust boundary mode (Linux, optional)
+
+A second, stricter path splits the work across uids so a model session can propose a plan but never run it. It spans both repos:
+
+- **Agent_system** (`deploy/trust_boundary/`, B1) prepares the host: the `agent` and `flowexec` uids, `/var/lib/agent-bridge` (plans, grants, checkouts, reports), root-owned bare staging repos for `Agent_system` and `Close_workflow`, and the managed policy for the `agent` uid (its only bridge tool is `mcp__agent-bridge__plan_submit`).
+- **Close_workflow** (`deploy/b2/`, B2) holds the code and its installer. It does not read the scripts of Agent_system and Agent_system does not install it: run `b2_setup.sh` from a root-owned copy staged at `/root/stage-<commit sha>` (dry-run by default, `--apply` as root). It installs the runner into `/opt/flowexec/close_workflow`, the `agent-bridge` CLI and MCP server into `/opt/agent-bridge`, the `flowexec` and `flowexec-listen` systemd units, and adds an `agent-bridge` entry to the managed MCP file. `b2_undo.sh` reverses it.
+
+Flow of one plan:
+
+1. The model session (uid `agent`) calls `plan_submit`. The plan lands in `/var/lib/agent-bridge/plans`, write-once.
+2. The human runs `agent-bridge approve <sha>` on a real tty and confirms the summary. This writes a single-use grant that only `flowexec` can read.
+3. `flowexec` (uid `flowexec`) checks the grant, then runs each step in a bwrap sandbox on a repo named in `/etc/flowexec/repos.list`, from the plan's base commit, with hash-verified inputs.
+4. Reports and every commit are scanned for secrets, then pushed as `agent/<plan_id>/<step_id>` to the staging repo. Every state change is appended to a hash-chained ledger (`agent-bridge ledger verify <plan_id>`).
+5. A human reviews the branches and merges them. `flowexec` never merges.
+
 ## 5. Update / uninstall
 
 Update: `git pull` in both repos and re-run the installer (idempotent; keeps `.env`).
