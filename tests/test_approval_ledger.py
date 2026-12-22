@@ -62,6 +62,18 @@ def _age_state(pid, seconds):
     os.utime(plan.plans_dir() / pid / "state.json", (old, old))
 
 
+def _run_before_lock(monkeypatch, winner):
+    """Run a competing command after the outer command's first read, just before it takes the lock."""
+    lock = engine.try_lock
+
+    def interleave(path):
+        monkeypatch.setattr(engine, "try_lock", lock)
+        winner()
+        return lock(path)
+
+    monkeypatch.setattr(engine, "try_lock", interleave)
+
+
 # --- no approval on record, no run ---
 
 
@@ -119,3 +131,99 @@ def test_cli_reopen_prints_the_approve_command_when_approval_is_missing(ledger, 
     out = capsys.readouterr().out
     assert f"flow-task approve p --hash {digest}" in out
     assert "running in the background" not in out
+
+
+# --- one status decision at a time: run.lock, then a fresh read ---
+
+
+def test_expiry_does_not_overwrite_an_approval_that_landed_first(ledger, launches, monkeypatch):
+    digest = _draft("p")
+    _age_state("p", 2 * 86400)
+
+    def approve():
+        assert plan.approve("p", review_hash=digest) == "started"
+        _age_state("p", 2 * 86400)  # an old mtime alone must not expire it
+
+    _run_before_lock(monkeypatch, approve)
+    assert plan.expire_stale_awaiting(days=1) == []
+    assert _disk("p")["status"] == "approved"
+    assert _disk("p")["plan_hash"] == digest
+
+
+@pytest.mark.parametrize("command", [plan.reopen, plan.reject, plan.retry])
+def test_a_locked_plan_is_refused_and_left_unchanged(ledger, launches, command):
+    _draft("p", status={plan.reopen: "expired", plan.reject: "awaiting_approval", plan.retry: "failed"}[command])
+    before = _disk("p")
+    with engine.try_lock(plan.plans_dir() / "p" / "run.lock"):
+        with pytest.raises(plan.PlanError, match="active runner or approval"):
+            command("p")
+    assert _disk("p") == before
+    assert launches == []
+
+
+def test_expiry_skips_a_locked_plan(ledger):
+    _draft("p")
+    _age_state("p", 2 * 86400)
+    with engine.try_lock(plan.plans_dir() / "p" / "run.lock"):
+        assert plan.expire_stale_awaiting(days=1) == []
+    assert plan.expire_stale_awaiting(days=1) == ["p"]
+
+
+def test_reject_does_not_overwrite_an_approval_that_landed_first(ledger, launches, monkeypatch):
+    digest = _draft("p")
+    _run_before_lock(monkeypatch, lambda: plan.approve("p", review_hash=digest))
+    with pytest.raises(plan.PlanError, match="plan is approved"):
+        plan.reject("p")
+    assert _disk("p")["status"] == "approved"
+
+
+def test_two_reopens_start_one_runner(ledger, launches, monkeypatch):
+    _draft("p", status="done", frozen=True)
+    _run_before_lock(monkeypatch, lambda: plan.reopen("p"))
+    with pytest.raises(plan.PlanError, match="plan is approved"):
+        plan.reopen("p")
+    assert launches == ["p"]
+
+
+def test_reopen_is_refused_while_the_current_version_is_approved_or_run(ledger, launches):
+    digest = _draft("old")
+    _draft("new", previous=("old", 1, digest))
+    with engine.try_lock(plan.plans_dir() / "new" / "run.lock"):
+        with pytest.raises(plan.PlanError, match="new, the current version, is being approved or run"):
+            plan.reopen("old")
+    assert plan.load("new")[2]["status"] == "awaiting_approval"  # still the head
+    assert plan.load("old")[2]["status"] == "superseded"
+
+
+def test_auto_revision_does_not_overwrite_a_concurrent_reopen(ledger, launches, monkeypatch):
+    digest = _draft("old")
+    _age_state("old", 301)
+
+    def create(*args, **kwargs):
+        _draft("new", previous=("old", 1, digest))
+        assert plan.reopen("old") == "awaiting_approval"  # the owner picks the old plan before the sweep is done
+        return "new"
+
+    monkeypatch.setattr(plan, "create", create)
+    assert plan.auto_revise_awaiting(seconds=300) == [("old", "new")]
+    assert plan.load("old")[2]["status"] == "awaiting_approval"
+    assert plan.approve("old", review_hash=digest) == "started"
+
+
+def test_recover_does_not_revive_a_plan_cancelled_after_its_read(ledger, launches, monkeypatch):
+    _draft("p", status="approved", frozen=True)
+    _run_before_lock(monkeypatch, lambda: plan.cancel("p"))
+    assert plan.recover() == []
+    assert _disk("p")["status"] == "cancelled"
+    assert launches == []
+
+
+def test_a_runner_outlasts_a_short_lock_and_gives_up_on_a_long_one(ledger, monkeypatch):
+    _draft("p")
+    lock = engine.try_lock(plan.plans_dir() / "p" / "run.lock")
+    monkeypatch.setattr(plan, "LOCK_WAIT_S", 0)
+    assert plan.run("p") == "already running"
+    monkeypatch.setattr(plan, "LOCK_WAIT_S", 5)
+    monkeypatch.setattr(plan.time, "sleep", lambda _: lock.close())
+    with pytest.raises(plan.PlanError):  # it got the lock and read the state: awaiting approval
+        plan.run("p")

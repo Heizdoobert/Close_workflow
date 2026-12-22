@@ -682,15 +682,20 @@ def overlaps(pid, plan):
     return out
 
 
+def _own(d):
+    """The plan's run.lock, or PlanError. Every status decision re-reads state.json after taking it, so none can overwrite another."""
+    lock = engine.try_lock(d / "run.lock")
+    if lock is None:
+        raise PlanError("plan has an active runner or approval")
+    return lock
+
+
 def approve(pid, wait_for=False, allow_dirty=False, candidate=None, *, review_hash=None):
     """Freeze the (possibly hand-edited) plan by hash and start the runner in the background.
     Uncommitted files in the repo are not seen by the steps (they run from the commit), so approve refuses them unless `allow_dirty`;
     with it, the list is recorded in state and part of plan_hash."""
     d, _, _ = load(pid)
-    lock = engine.try_lock(d / "run.lock")
-    if lock is None:
-        raise PlanError("plan has an active runner or approval")
-    with lock:
+    with _own(d):
         if not _freeze_approval(pid, allow_dirty, candidate, review_hash):
             return "awaiting_approval"
     if wait_for:
@@ -744,30 +749,34 @@ def _freeze_approval(pid, allow_dirty, candidate, review_hash):
 
 def retry(pid):
     """Re-run a failed/partial plan: steps already merged stay, every other step starts again in a fresh worktree."""
-    d, plan, state = load(pid)
-    if state["status"] not in ("failed", "partial"):
-        raise PlanError(f"plan is {state['status']}; only a failed or partial plan can be retried")
-    for ev in state["steps"].values():
-        if ev["status"] != "done":
-            old = {k: ev[k] for k in ("status", "error") if ev.get(k)}
-            ev.clear()
-            ev.update(status="pending", previous=old)
-    for k in ("integration", "error", "finished"):
-        state.pop(k, None)
-    state.update(status="approved", retries=state.get("retries", 0) + 1, resumes=0)
-    _check_transition(d / "state.json", state)
-    _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
+    d, _, _ = load(pid)
+    with _own(d):
+        d, plan, state = load(pid)
+        if state["status"] not in ("failed", "partial"):
+            raise PlanError(f"plan is {state['status']}; only a failed or partial plan can be retried")
+        for ev in state["steps"].values():
+            if ev["status"] != "done":
+                old = {k: ev[k] for k in ("status", "error") if ev.get(k)}
+                ev.clear()
+                ev.update(status="pending", previous=old)
+        for k in ("integration", "error", "finished"):
+            state.pop(k, None)
+        state.update(status="approved", retries=state.get("retries", 0) + 1, resumes=0)
+        _check_transition(d / "state.json", state)
+        _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
     _mirror(pid, status="approved")
     spawn(pid)
 
 
 def reject(pid):
-    d, plan, state = load(pid)
-    if state["status"] != "awaiting_approval":
-        raise PlanError(f"plan is {state['status']}; only a plan awaiting approval can be rejected")
-    state["status"] = "rejected"
-    _check_transition(d / "state.json", state)
-    _atomic(d / "state.json", json.dumps(state, indent=2))
+    d, _, _ = load(pid)
+    with _own(d):
+        d, plan, state = load(pid)
+        if state["status"] != "awaiting_approval":
+            raise PlanError(f"plan is {state['status']}; only a plan awaiting approval can be rejected")
+        state["status"] = "rejected"
+        _check_transition(d / "state.json", state)
+        _atomic(d / "state.json", json.dumps(state, indent=2))
     _mirror(pid, status="rejected")
     auditlog.audit("plan.reject", pid, result="rejected")
 
@@ -811,25 +820,39 @@ def _cancel_remote(plan, state, pid):
         auditlog.audit("plan.cancel_remote_failed", pid, result=str(e)[:200])
 
 
+def _make_head(db, task_id, pid):
+    """Move the task's head to `pid`, unless the current head is being approved or run.
+    The caller's write transaction makes any later approve or run of the old head wait, then see it as superseded."""
+    head = intake.plan_head(db, engine.user(), task_id)
+    if head and head[0] != pid and (plans_dir() / head[0]).is_dir():
+        lock = engine.try_lock(plans_dir() / head[0] / "run.lock")
+        if lock is None:
+            raise PlanError(f"plan {head[0]}, the current version, is being approved or run")
+        lock.close()
+    intake.set_head(db, engine.user(), task_id, pid)
+
+
 def reopen(pid):
     """Reopen a done plan (SRS §3.2): back to approved, the runner re-runs integration and SHIP on the kept flow/<pid> branch.
     SRS v3.0: an auto-revised (superseded) or expired awaiting plan can also be reopened — the owner's
     "open the old plan" choice; its review hash is kept, so the approve command is unchanged.
     Reopening is not an approval: a plan whose current content was never approved goes back to awaiting_approval
     and nothing runs. Returns the new status."""
-    d, plan, state = load(pid)
-    if state["status"] not in ("done", "superseded", "expired"):
-        raise PlanError(f"plan is {state['status']}; only a done, superseded or expired plan can be reopened")
-    approved = bool(state.get("plan_hash")) and state["plan_hash"] == _approval_hash(plan, state, state.get("dirty_approved", []))
-    status = "approved" if approved else "awaiting_approval"
-    state.update(status=status, reopened=engine.now(), resumes=0)
-    for k in ("finished", "error", "superseded_by_head") + (() if approved else _APPROVAL_KEYS):
-        state.pop(k, None)
-    _check_transition(d / "state.json", state)
-    _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
-    if state.get("task_id"):  # the owner chose "open the old plan": it becomes the head again
-        with intake.transaction(engine.ROOT) as db:
-            intake.set_head(db, engine.user(), state["task_id"], pid)
+    d, _, _ = load(pid)
+    with _own(d):
+        d, plan, state = load(pid)
+        if state["status"] not in ("done", "superseded", "expired"):
+            raise PlanError(f"plan is {state['status']}; only a done, superseded or expired plan can be reopened")
+        approved = bool(state.get("plan_hash")) and state["plan_hash"] == _approval_hash(plan, state, state.get("dirty_approved", []))
+        status = "approved" if approved else "awaiting_approval"
+        state.update(status=status, reopened=engine.now(), resumes=0)
+        for k in ("finished", "error", "superseded_by_head") + (() if approved else _APPROVAL_KEYS):
+            state.pop(k, None)
+        if state.get("task_id"):  # the owner chose "open the old plan": it becomes the head again
+            with intake.transaction(engine.ROOT) as db:
+                _make_head(db, state["task_id"], pid)
+        _check_transition(d / "state.json", state)
+        _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
     _mirror(pid, status=status)
     auditlog.audit("plan.reopen", pid, result=status)
     if approved:
@@ -840,7 +863,9 @@ def reopen(pid):
 def auto_revise_awaiting(seconds=None, max_per_task=2):
     """SRS v3.0: an awaiting_approval plan nobody touches for `seconds` gets an auto-revised
     draft (owner decision 08/12: "after 5 mins is auto draft it and tell user that plan draft
-    want open or create new"). The old plan is marked superseded; the owner then decides:
+    want open or create new"). The old plan becomes superseded because it is no longer the head
+    (_publish_version moves the head under the old plan's run.lock, load() derives the status). Its
+    state.json is not written here: the owner may have reopened it since. The owner then decides:
     reopen the old plan (keeps its hash) or approve the new head. A task whose auto-revision
     count reaches max_per_task is left for the owner instead of looping drafts forever."""
     seconds = float(os.environ.get("FLOW_PLAN_AUTO_REVISE_SECS", seconds if seconds is not None else 300))
@@ -882,11 +907,8 @@ def auto_revise_awaiting(seconds=None, max_per_task=2):
             with intake.transaction(engine.ROOT) as db:
                 db.execute("INSERT INTO approval VALUES (?, ?, 'plan_auto_revise', ?, NULL, '', NULL, '', ?)",
                            (engine.user(), f"{time.time_ns()}-rev", tid, engine.now()))
-            state.update(status="superseded", error=f"auto-revised after {age:.0f}s of no approval (FLOW_PLAN_AUTO_REVISE_SECS)", finished=engine.now())
-            _check_transition(sf, state)
-            _atomic(sf, json.dumps(state, indent=2, ensure_ascii=False))
             _mirror(old, status="superseded")
-            auditlog.audit("plan.auto_revise", old, result=f"revised to {new_pid}")
+            auditlog.audit("plan.auto_revise", old, result=f"revised to {new_pid}", detail=f"no approval for {age:.0f}s (FLOW_PLAN_AUTO_REVISE_SECS)")
             out.append((old, new_pid))
     return out
 
@@ -917,8 +939,19 @@ def expire_stale_awaiting(days=None):
             continue
         if state.get("status") != "awaiting_approval":
             continue
-        age = (time.time() - sf.stat().st_mtime) / 86400.0
-        if age >= days:
+        if (time.time() - sf.stat().st_mtime) / 86400.0 < days:
+            continue
+        lock = engine.try_lock(d / "run.lock")
+        if lock is None:
+            continue  # being approved right now
+        with lock:
+            try:
+                state = load(d.name)[2]  # again, under the lock: an approval or a reopen may have landed since the first read
+                age = (time.time() - sf.stat().st_mtime) / 86400.0
+            except (OSError, ValueError, PlanError):
+                continue
+            if state.get("status") != "awaiting_approval" or age < days:
+                continue
             state.update(status="expired", error=f"awaiting approval for {age:.0f} days (FLOW_PLAN_EXPIRE_DAYS={days:g})", finished=engine.now())
             _check_transition(d / "state.json", state)
             _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
@@ -1515,6 +1548,9 @@ def _launchable(ctx, running_files):
     return out, skip
 
 
+LOCK_WAIT_S = 5  # a sweep or a refused approval holds run.lock for a moment: a fresh runner must outlast that, not exit
+
+
 def _await_manual(pid, d, state):
     for k in _APPROVAL_KEYS:
         state.pop(k, None)
@@ -1528,9 +1564,11 @@ def _await_manual(pid, d, state):
 def run(pid):
     _nomode()
     d, plan, state = load(pid)
-    lock = engine.try_lock(d / "run.lock")
-    if not lock:
-        return "already running"
+    deadline = time.monotonic() + LOCK_WAIT_S
+    while not (lock := engine.try_lock(d / "run.lock")):
+        if time.monotonic() >= deadline:
+            return "already running"
+        time.sleep(0.05)
     d, plan, state = load(pid)
     if state["status"] in ("approved", "running") and not state.get("plan_hash"):  # a status is not an approval: only approve() records the hash
         with lock:
@@ -1917,6 +1955,8 @@ def _resume_if_dead(d, st, stale):
     if not lk:
         return None  # a live runner holds the lock
     try:
+        if json.loads((d / "state.json").read_text(encoding="utf-8")) != st:
+            return None  # cancelled, finished or resumed since the caller read it: writing `st` back would undo that
         killed = _kill_orphans(d, st)
         n = int(st.get("resumes", 0)) + 1
         if n > int(os.environ.get("FLOW_MAX_RESUMES", "10")):  # a runner that keeps dying is a bug to read, not something to respawn forever
