@@ -8,19 +8,21 @@ Known limit: a chain proves internal consistency, not completeness. Dropping the
 tail lines (or the whole file), or editing the content of the LAST line (no later
 line commits to it), is not detected here; the file permissions (only ``flowexec``
 may write) are the control for that, or callers can anchor the head hash.
+On Windows see ``_win32``: sidecar lock, and that permission control is NOT enforced.
 ``verify`` raises OSError (not LedgerError) for a missing file; the CLI must map it.
 """
 
 from __future__ import annotations
 
-import fcntl
+import contextlib
 import hashlib
 import json
 import math
 import os
+import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 EVENT_TYPES = (
     "decision",
@@ -112,6 +114,23 @@ def events(path: Path) -> List[Dict[str, Any]]:
     return [_parse(x, i) for i, x in enumerate(_split(data), 1)]
 
 
+if sys.platform == "win32":
+    from flow_engine.agentbridge._win32 import locked_ledger
+else:
+    import fcntl
+
+    @contextlib.contextmanager
+    def locked_ledger(path: Path) -> Iterator[Tuple[int, bytes]]:
+        """Yield (append fd, current bytes) while holding an exclusive flock."""
+        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+        try:
+            os.fchmod(fd, 0o644)  # not umask-dependent: the agent uid must read it
+            fcntl.flock(fd, fcntl.LOCK_EX)  # released on close
+            yield fd, os.pread(fd, os.fstat(fd).st_size, 0)
+        finally:
+            os.close(fd)
+
+
 class Ledger:
     def __init__(self, path: Path, plan_sha: str) -> None:
         self.path = path
@@ -135,12 +154,8 @@ class Ledger:
             raise ValueError("ts must be finite")
         if ref is not None and set(ref) != {"path", "sha256"}:
             raise ValueError("ref needs exactly path and sha256")
-        fd = os.open(self.path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
-        try:
-            os.fchmod(fd, 0o644)  # not umask-dependent: the agent uid must read it
-            fcntl.flock(fd, fcntl.LOCK_EX)  # released on close
-            # ponytail: reads the whole file per append (ledgers are small); seek to the last line if that stops holding.
-            data = os.pread(fd, os.fstat(fd).st_size, 0)
+        # ponytail: reads the whole file per append (ledgers are small); seek to the last line if that stops holding.
+        with locked_ledger(self.path) as (fd, data):
             lines = _split(data)
             prev = self.plan_sha
             seq = 1
@@ -168,5 +183,3 @@ class Ledger:
                 raise OSError("short ledger write")
             os.fsync(fd)
             return ev
-        finally:
-            os.close(fd)
