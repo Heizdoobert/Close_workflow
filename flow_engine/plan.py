@@ -461,9 +461,9 @@ _ALLOWED = {
     "running": {"done", "partial", "failed", "cancelled", "awaiting_approval"},  # run end, cancel, recover give-up, approved patch no longer matches on a resumed run (_await_manual)
     "failed": {"approved"},  # retry
     "partial": {"approved"},  # retry
-    "done": {"approved"},  # reopen only: run() refuses a finished plan before any write, so nothing moves done -> failed
-    "superseded": {"approved"},  # reopen
-    "expired": {"approved"},  # reopen
+    "done": {"approved", "awaiting_approval"},  # reopen only: run() refuses a finished plan before any write, so nothing moves done -> failed
+    "superseded": {"approved", "awaiting_approval"},  # reopen: awaiting_approval when no approval is on record
+    "expired": {"approved", "awaiting_approval"},  # reopen, same rule
 }
 
 
@@ -699,6 +699,9 @@ def approve(pid, wait_for=False, allow_dirty=False, candidate=None, *, review_ha
     return "started"
 
 
+_APPROVAL_KEYS = ("plan_hash", "approved_patch", "dirty_approved")  # what an approval froze; dropped when the plan needs a new one
+
+
 def _approval_hash(plan, state, dirty=()):
     payload = {"plan": plan, "patch": state["approved_patch"]} if state.get("approved_patch") else plan
     return _hash(payload, dirty)
@@ -811,21 +814,27 @@ def _cancel_remote(plan, state, pid):
 def reopen(pid):
     """Reopen a done plan (SRS §3.2): back to approved, the runner re-runs integration and SHIP on the kept flow/<pid> branch.
     SRS v3.0: an auto-revised (superseded) or expired awaiting plan can also be reopened — the owner's
-    "open the old plan" choice; its review hash is kept, so the approve command is unchanged."""
+    "open the old plan" choice; its review hash is kept, so the approve command is unchanged.
+    Reopening is not an approval: a plan whose current content was never approved goes back to awaiting_approval
+    and nothing runs. Returns the new status."""
     d, plan, state = load(pid)
     if state["status"] not in ("done", "superseded", "expired"):
         raise PlanError(f"plan is {state['status']}; only a done, superseded or expired plan can be reopened")
-    state.update(status="approved", reopened=engine.now(), resumes=0)
-    for k in ("finished", "error"):
+    approved = bool(state.get("plan_hash")) and state["plan_hash"] == _approval_hash(plan, state, state.get("dirty_approved", []))
+    status = "approved" if approved else "awaiting_approval"
+    state.update(status=status, reopened=engine.now(), resumes=0)
+    for k in ("finished", "error", "superseded_by_head") + (() if approved else _APPROVAL_KEYS):
         state.pop(k, None)
     _check_transition(d / "state.json", state)
     _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
     if state.get("task_id"):  # the owner chose "open the old plan": it becomes the head again
         with intake.transaction(engine.ROOT) as db:
             intake.set_head(db, engine.user(), state["task_id"], pid)
-    _mirror(pid, status="approved")
-    auditlog.audit("plan.reopen", pid, result="approved")
-    spawn(pid)
+    _mirror(pid, status=status)
+    auditlog.audit("plan.reopen", pid, result=status)
+    if approved:
+        spawn(pid)
+    return status
 
 
 def auto_revise_awaiting(seconds=None, max_per_task=2):
@@ -1507,8 +1516,8 @@ def _launchable(ctx, running_files):
 
 
 def _await_manual(pid, d, state):
-    state.pop("approved_patch", None)
-    state.pop("plan_hash", None)
+    for k in _APPROVAL_KEYS:
+        state.pop(k, None)
     state.update(status="awaiting_approval")
     _check_transition(d / "state.json", state)
     _atomic(d / "state.json", json.dumps(state, indent=2, ensure_ascii=False))
@@ -1523,14 +1532,17 @@ def run(pid):
     if not lock:
         return "already running"
     d, plan, state = load(pid)
-    if state.get("review_hash") and (state["status"] not in ("approved", "running")
-                                     or not state.get("plan_hash") or state["review_hash"] != _hash(plan)):
+    if state["status"] in ("approved", "running") and not state.get("plan_hash"):  # a status is not an approval: only approve() records the hash
+        with lock:
+            auditlog.audit("plan.run_refused", pid, result="no approval on record")
+            return _await_manual(pid, d, state)
+    if state.get("review_hash") and (state["status"] not in ("approved", "running") or state["review_hash"] != _hash(plan)):
         lock.close()
         raise PlanError("the current plan version and hash must be approved before execution")
     if state["status"] not in ("approved", "running"):  # refuse before the tamper guard: a finished result is never rewritten (done, partial, failed, cancelled, rejected, superseded, expired)
         lock.close()
         raise PlanError(f"plan is {state['status']}")
-    if state.get("plan_hash") and _approval_hash(plan, state, state.get("dirty_approved", [])) != state["plan_hash"]:  # approval froze this plan: an edited plan.json must not run (or resume)
+    if _approval_hash(plan, state, state.get("dirty_approved", [])) != state["plan_hash"]:  # approval froze this plan: an edited plan.json must not run (or resume)
         if state.get("approved_patch"):
             with lock:
                 return _await_manual(pid, d, state)

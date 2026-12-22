@@ -61,8 +61,8 @@ def test_reopen_keeps_the_old_hash(env, fake_redis, monkeypatch):
     head = plan.load(pid)[2]
     _age_state(env, 301)
     plan.auto_revise_awaiting(seconds=300, max_per_task=2)
-    plan.reopen(pid)  # reopen the old plan
-    assert plan.status(pid)["status"] == "approved"
+    assert plan.reopen(pid) == "awaiting_approval"  # nobody approved it: reopening must not run it
+    assert plan.status(pid)["status"] == "awaiting_approval"
     assert plan.load(pid)[2]["review_hash"] == head["review_hash"]
 
 def test_failed_auto_revision_does_not_burn_the_budget(env, fake_redis, monkeypatch):
