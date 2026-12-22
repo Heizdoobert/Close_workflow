@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import os
 import re
+import shlex
 import subprocess
 from pathlib import Path
 from typing import IO, Callable, List, Mapping, Optional, Sequence, Set, Tuple
@@ -194,9 +195,12 @@ def push_branch(
     )  # fmt: skip
     sha = _git(["rev-parse", "HEAD"], ws, cwd=workspace).stdout.strip()
     scan_push(workspace, base, sha, secrets)  # a hit or a git error raises: nothing is pushed
+    # the receive-pack child is a fresh git: it needs its own safe.directory (root-owned staging)
+    rp = "git -c core.hooksPath=/dev/null -c safe.directory=%s receive-pack" % shlex.quote(
+        os.path.realpath(staging)
+    )
     _git(
-        ["push", "--no-verify",
-         "--receive-pack=git -c core.hooksPath=/dev/null receive-pack",
+        ["push", "--no-verify", "--receive-pack=" + rp,
          str(staging), "%s:refs/heads/agent/%s/%s" % (sha, plan_id, step_id)],
         [workspace, staging], cwd=workspace,
     )  # fmt: skip

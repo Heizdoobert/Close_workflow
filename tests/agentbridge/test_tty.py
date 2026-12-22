@@ -121,29 +121,31 @@ def test_oserror_is_false(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
     assert tty.human_tty({}) is False
 
 
-def test_read_tty_opens_dev_tty(monkeypatch: pytest.MonkeyPatch) -> None:
-    import io
-
-    seen: Dict[str, Any] = {}
-
-    class Fake(io.StringIO):
-        def readline(self, n: int = -1) -> str:  # type: ignore[override]
-            seen["n"] = n
-            return "abc\n"
-
-        def close(self) -> None:
-            seen["written"] = self.getvalue()
-            super().close()
-
-    f = Fake()
-
-    def fake_open(path: str, mode: str, **kw: Any) -> Any:
-        seen["args"] = (path, mode, kw)
-        return f
-
-    monkeypatch.setattr(tty, "open", fake_open, raising=False)
-    monkeypatch.setattr(sys, "stdin", io.StringIO("never\n"))
-    assert tty._read_tty("p> ") == "abc"
-    assert seen["args"][0] == "/dev/tty" and seen["args"][1] == "r+"
-    assert seen["n"] == 256
-    assert seen["written"] == "p> "
+def test_read_tty_real_dev_tty_via_pty() -> None:
+    """Regression: text-mode open('/dev/tty', 'r+') raised 'not seekable' on a real tty."""
+    code = (
+        "from flow_engine.agentbridge.tty import _read_tty\n"
+        "print('GOT=' + _read_tty('p> '), flush=True)\n"
+    )
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            os.execve(sys.executable, [sys.executable, "-B", "-c", code], {"PYTHONPATH": str(ROOT)})
+        finally:
+            os._exit(3)
+    os.write(fd, "h\u00e9llo\n".encode())
+    out = b""
+    try:
+        while True:
+            try:
+                d = os.read(fd, 4096)
+            except OSError:
+                break
+            if not d:
+                break
+            out += d
+        _, status = os.waitpid(pid, 0)
+    finally:
+        os.close(fd)
+    assert os.waitstatus_to_exitcode(status) == 0, out
+    assert b"p> " in out and "GOT=h\u00e9llo".encode() in out

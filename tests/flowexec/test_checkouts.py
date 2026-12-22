@@ -213,7 +213,11 @@ def test_argv_and_env_hardening(
                 assert want < safe and len(safe) == 2
     pushes = [a for a, _ in calls if "push" in a]
     assert pushes and all(
-        "--receive-pack=git -c core.hooksPath=/dev/null receive-pack" in p
+        any(
+            a.startswith("--receive-pack=git -c core.hooksPath=/dev/null ")
+            and a.endswith(" receive-pack")
+            for a in p
+        )
         and re.fullmatch(r"[0-9a-f]{40}:refs/heads/agent/p/s", p[-1]) is not None
         for p in pushes
     )
@@ -401,3 +405,27 @@ def test_push_branch_requires_base_and_secrets(repo: Tuple[Path, str, Path]) -> 
         push_branch(ws, bare, "p", "s", "m")  # type: ignore[call-arg]
     with pytest.raises(TypeError):
         push_branch(ws, bare, "p", "s", "m", base=_sha)  # type: ignore[call-arg]
+
+
+def test_receive_pack_child_gets_safe_directory(
+    repo: Tuple[Path, str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The receive-pack child is a fresh git: -c safe.directory on the local push does not reach it."""
+    import shlex
+
+    bare, _sha, ws = repo
+    seen: List[List[str]] = []
+
+    def spy(argv: List[str], **kw: Any) -> "subprocess.CompletedProcess[str]":
+        if "push" in argv:
+            seen.append(argv)
+        return _RUN(argv, **kw)
+
+    monkeypatch.setattr(subprocess, "run", spy)
+    (ws / "new.txt").write_text("x\n")
+    assert pb(ws, bare, "p", "s", "msg") is not None
+    (rp,) = [a for a in seen[0] if a.startswith("--receive-pack=")]
+    words = shlex.split(rp.split("=", 1)[1])
+    assert "core.hooksPath=/dev/null" in words
+    assert "safe.directory=" + os.path.realpath(bare) in words
+    assert words[-1] == "receive-pack"
