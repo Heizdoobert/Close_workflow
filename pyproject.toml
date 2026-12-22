@@ -136,6 +136,11 @@ strict = true
 module = "flow_engine.planbase"
 strict = true
 
+# B2-T1 (P16): the agent-bridge server and the flowexec executor are strict from the start.
+[[tool.mypy.overrides]]
+module = ["flow_engine.agentbridge.*", "flow_engine.flowexec.*"]
+strict = true
+
 [tool.mutmut]
 # Mutation testing (mutmut 3.x, `pip install -e ".[mutation]"`, then `mutmut run`).
 # Only pure-logic modules: plan.py, agents.py, sandbox.py and engine.py are

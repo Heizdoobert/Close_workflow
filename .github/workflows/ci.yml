@@ -26,6 +26,10 @@ jobs:
         with: { python-version: "${{ matrix.python }}" }
       - run: pip install "uv==0.13.6"  # pinned to the local version that wrote uv.lock (lock revision 5)
       - run: uv sync --frozen --extra test
+      - name: install bubblewrap
+        # flowexec worker sandbox tests run the real bwrap; ubuntu-22.04 images do not ship it
+        if: runner.os == 'Linux'
+        run: command -v bwrap || { sudo apt-get update -q && sudo apt-get install -y -q bubblewrap; }
       - name: pytest
         shell: bash
         run: |

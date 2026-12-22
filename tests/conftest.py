@@ -3,11 +3,16 @@
 import os
 import re
 import socketserver
+import sys
 import threading
 
 import pytest
 
 from flow_engine import engine
+
+# flowexec and agentbridge are Linux-only by design (uid split, bwrap sandbox, fcntl/termios):
+# their tests cannot even import elsewhere, so do not collect them off Linux.
+collect_ignore = [] if sys.platform.startswith("linux") else ["flowexec", "agentbridge"]
 
 # The developer's real .env / config.toml leak into os.environ at import time
 # (engine.load_env / load_config): FLOW_BACKENDS then points every test at a
