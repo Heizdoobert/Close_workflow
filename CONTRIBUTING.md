@@ -4,7 +4,7 @@ Thank you for helping improve this project.
 
 ## Setup
 
-1. Use Python 3.9 or newer. Install the test dependency and pinned static tools:
+1. Use Python 3.10 or newer. Install the test dependency and pinned static tools:
 
    ```bash
    python3 -m pip install -e ".[test]" "ruff==0.17.6" "mypy==1.20.2"

@@ -85,7 +85,7 @@ stateDiagram-v2
 
 - **Bảo mật tối thiểu (single-operator):** redact log, gitleaks trong CI, audit trail credential (BR ở §5), SSH của owner là đủ cho điều khiển từ xa — không thêm auth layer mới. Rate limit enqueue: không bắt buộc ở mốc này (single-operator, script tự kiểm soát).
 - **Hiệu năng:** đo và báo cáo sau khi đổi Redis→SQLite (thời gian xếp hàng, throughput). Không cam kết SLA cho tới khi có baseline trên máy đích.
-- **CI:** giữ matrix ubuntu/windows × python (3.9 trên ubuntu-22.04, 3.12) + gitleaks. **Windows vẫn được hỗ trợ và phát hành tag kèm cả 2 OS.**
+- **CI:** giữ matrix ubuntu/windows × python (3.10 trên ubuntu-22.04, 3.12) + gitleaks. **Windows vẫn được hỗ trợ và phát hành tag kèm cả 2 OS.**
 - **Phát hành:** semver (hiện 0.5.0), tag release cho Windows + Linux, CHANGELOG cập nhật mỗi release.
 - **Nghiệm thu:** chạy kịch bản trên repo thử, lưu task ID, SHA, backend thật, PR, chi phí. Một lần chạy thật đường local Ollama trước khi cam kết.
 

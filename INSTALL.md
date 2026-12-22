@@ -1,6 +1,6 @@
 # Install
 
-Works on Linux, macOS and Windows. Needs Python 3.9+ and, for Redis, Docker. Nothing else: the engine is stdlib Python (no `redis-cli`, no `inotify`, no bash on Windows).
+Works on Linux, macOS and Windows. Needs Python 3.10+ and, for Redis, Docker. Nothing else: the engine is stdlib Python (no `redis-cli`, no `inotify`, no bash on Windows).
 
 Two projects, one system:
 

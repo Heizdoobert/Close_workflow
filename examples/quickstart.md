@@ -1,6 +1,6 @@
 # Quickstart — FLOW_SKILL closed-loop task engine
 
-Five minutes from zero to a running task. Everything below runs on Linux, macOS and Windows with Python 3.9+.
+Five minutes from zero to a running task. Everything below runs on Linux, macOS and Windows with Python 3.10+.
 
 ## 1. Install
 

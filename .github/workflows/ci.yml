@@ -16,8 +16,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         python: ["3.12"]
         include:
-          # pyproject requires-python is >=3.9; ubuntu-latest no longer ships 3.9
-          - { os: ubuntu-22.04, python: "3.9" }
+          # pyproject requires-python is >=3.10: this leg tests the floor
+          - { os: ubuntu-22.04, python: "3.10" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20  # a hung test (seen once on Windows, >30 min) fails the job instead of sitting silently
     steps:
@@ -50,7 +50,7 @@ jobs:
 
   mypy:
     # Audit 2026-12-10 (C2): strict typing on the pure-stdlib subset (see [tool.mypy] in pyproject.toml).
-    # mypy 2.x dropped Python 3.9 targets, so pin the 1.x line that supports the requires-python floor.
+    # mypy is pinned to the 1.x line (chosen when the requires-python floor was 3.9).
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

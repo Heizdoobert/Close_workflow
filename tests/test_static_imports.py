@@ -19,7 +19,7 @@ PACKAGE = ROOT / "flow_engine"
 MODULES = {path.stem: path for path in PACKAGE.glob("*.py")}
 
 # Explicit roots used by this package. Add a new stdlib root here only after
-# checking its availability on the Python 3.9 floor and supported platforms.
+# checking its availability on the Python 3.10 floor and supported platforms.
 STDLIB_ROOTS = {
     "__future__", "ast", "codecs", "collections", "concurrent", "contextlib",
     "csv", "ctypes", "dataclasses", "datetime", "email", "fcntl", "fnmatch",

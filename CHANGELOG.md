@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Python 3.9 is no longer supported; the floor is 3.10.** pytest 9.0.3, the first version with the fix for CVE-2025-71176 (GHSA-6w46-j5rx-g56g, unsafe `/tmp/pytest-of-<user>` handling), needs Python 3.10, so `uv.lock` had to keep pytest 8.4.2 for 3.9. The `test` extra now asks for `pytest>=9.0.3`, the CI floor leg runs 3.10, and the installers and `flow-task doctor` check for 3.10.
 - **License: MIT → Apache-2.0** (patent grant, for the open-source release). `LICENSE` replaced with the verbatim Apache-2.0 text; `pyproject.toml` declares `license = {text = "Apache-2.0"}`; `tests/test_repo_files.py` updated to assert the Apache license.
 - Repo hygiene for the public release: removed debug scratch files (`a.py`, `b.py`, `c.py`, `debug_test*.py`), stale `.env.bak-*` backups (they held the live Redis password) and `pixon_review/` (internal PixOn game-test code — NDA, must never be published).
 
