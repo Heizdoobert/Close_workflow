@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **B2 trust boundary: `flowexec` runner and `agent-bridge` CLI** (PR #27). Linux only; nothing existing calls it until `deploy/b2/b2_setup.sh --apply` is run on a host.
+  - `flow_engine/agentbridge/`: plan schema and write-once `plan_submit` (the only write path an agent has into the plans directory, also served as an MCP stdio server), hash-chained ledger, single-use grants, and `agent-bridge approve|status|ledger verify` for the human (approval needs a real tty, see `tty.py`).
+  - `flow_engine/flowexec/`: the runner (job states, child slots, per-repo checkouts, budgets with a 150k context cut, script handover and quota markers), hash-verified inputs, a bwrap worker sandbox, and a secret scan of reports and of each commit before it is pushed to the staging repo.
+  - `deploy/b2/`: `b2_setup.sh` / `b2_undo.sh` (run from a root-owned staged copy, dry-run by default), `flowexec.service`, `flowexec-listen.service`, the `agent-bridge` wrapper, and on-host probes P1..P22 in `deploy/b2/probes/`.
+  - Tests: `tests/agentbridge/` and `tests/flowexec/` (547 at merge), plus `demo/b2-demo-1r/` and `demo/b2-demo-2/`, the files the two acceptance demo plans committed through flowexec.
+  - CI: the `test` job installs bubblewrap on Linux runners (the sandbox tests run the real `bwrap`), and `tests/conftest.py` does not collect `tests/flowexec` and `tests/agentbridge` off Linux.
+  - See `INSTALL.md` section 4 for how this connects to Agent_system.
 - H0: gates and acceptance run without secrets and in bwrap (claude=False); tests gate timeout from FLOW_GATE_TESTS_TIMEOUT, timeouts reported as `timeout after N s`; accept and tests share FLOW_MAX_AGENTS slots; `bench run` refuses a foreign flow_engine; the three test files are tests/test_h0_*.py.
 - `config.toml` (`[models]`: `task`, `default`, `bench`, `backends`, `parent`) picks the models without env vars; see `config.toml.example`. `FLOW_DEFAULT_BACKEND` is the default chain for plans and the interview. `flow-task doctor` prints the models in effect.
 - **Human confirmation gate (default ON)** — `flow-task enqueue/approve/exec/submit` now refuse to act until the user confirms: pass `--confirm`, answer `y` at the TTY prompt, or (automation only) set `FLOW_ASK_USER=0`. The MCP tools `flow_task_submit` and `flow_plan_approve` require `confirmed=true`.
@@ -38,6 +45,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Claims layer (anti-lying) before SHIP: step PASS/FAIL claims rerun at the step commit, `analysis.md` hash checked, one LLM cross-check; an unrun check is NO-GO (`FLOW_CLAIMS`, `FLOW_CLAIMS_USD`).
 - `pyproject.toml` declares the Apache-2.0 license.
+
+### Fixed
+
+- `agent-bridge approve` crashed on a real tty ("File or stream is not seekable"): `/dev/tty` is now opened in binary mode (`r+b`, unbuffered) and encoded and decoded by hand in `flow_engine/agentbridge/tty.py`. The old test mocked `open` and missed it; `test_read_tty_real_dev_tty_via_pty` uses a real pty (PR #28).
+- `flowexec` workers ended `FAILED_WORKER` (`push: CalledProcessError`) because the `--receive-pack` child of `push_branch` had no `safe.directory` and refused the root-owned staging repo ("dubious ownership"). It now gets `-c safe.directory=<realpath(staging)>` (shlex-quoted); the test only asserts the command carries it, the fix itself was proven in the real demo runs on a host (PR #29).
 
 ### Security
 
