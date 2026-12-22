@@ -1,4 +1,5 @@
 import json
+import os
 import stat
 import subprocess
 import sys
@@ -317,3 +318,18 @@ def test_workdir_fallback_survives_an_unwritable_log(fake_redis, monkeypatch, tm
     monkeypatch.setattr(engine.intake, "transaction", boom)
 
     assert engine._task_workdir("do the thing", "123") == Path(str(tmp_path / "env"))
+
+
+def test_load_env_reads_flow_redis_env_without_override(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / ".config" / "flow_redis").mkdir(parents=True)
+    (home / ".config" / "flow_redis" / "redis.env").write_text("REDIS_PASSWORD=from-file\nFLOW_TEST_KEEP=from-file\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(engine, "ROOT", tmp_path / "no-root")  # no repo .env
+    monkeypatch.delenv("REDIS_PASSWORD", raising=False)
+    monkeypatch.setenv("FLOW_TEST_KEEP", "already-set")
+    engine.load_env()
+    assert os.environ["REDIS_PASSWORD"] == "from-file"
+    assert os.environ["FLOW_TEST_KEEP"] == "already-set"
+    monkeypatch.setenv("HOME", str(tmp_path / "nohome"))  # missing file: no error
+    engine.load_env()
