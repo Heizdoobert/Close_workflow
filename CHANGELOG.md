@@ -11,7 +11,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Windows: file ACLs are not enforced (the owner is checked only on files opened for writing), `plan_submit` is not ported and `flowexec` is Linux only.
 - The approval hardening applies on Linux too. A budget raised too high cannot be lowered, a second runner may see "plan is done", retry, reject, cancel and expire write no ledger row, and on Windows a failed `state.json` write can leave a duplicate approval row. The last commit of that change (b9e4b90) has not had a second review.
-- One test, `test_load_env_reads_flow_redis_env_without_override`, fails on Windows, as it did before these changes.
 
 ### Repository
 
