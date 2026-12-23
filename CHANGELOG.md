@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Known gaps
+
+- Windows: file ACLs are not enforced (the owner is checked only on files opened for writing), `plan_submit` is not ported and `flowexec` is Linux only.
+- The approval hardening applies on Linux too. A budget raised too high cannot be lowered, a second runner may see "plan is done", retry, reject, cancel and expire write no ledger row, and on Windows a failed `state.json` write can leave a duplicate approval row. The last commit of that change (b9e4b90) has not had a second review.
+- One test, `test_load_env_reads_flow_redis_env_without_override`, fails on Windows, as it did before these changes.
+
+### Repository
+
+- `.agent/*.db*` and `*.aof` are ignored by git, so local databases are not committed by accident.
+
+### Security
+
+- **`flow-task reopen` no longer approves a plan.** Reopening an expired or superseded plan that nobody approved set it to `approved` and started the runner. It now goes back to `awaiting_approval` and prints the approve command; only a plan whose current content was approved runs again. A finished plan edited after its approval cannot be reopened, and auto-revise leaves a reopened plan alone. `run` also refuses a plan that says `approved` or `running` but has no approval hash, and returns it to `awaiting_approval`.
+- `reopen`, `reject`, `retry`, `cancel`, `expire` and `recover` take the plan's `run.lock` and re-read its state before writing, and auto-revise no longer rewrites the old plan's state, so none of them can overwrite an approval, a cancel or a reopen that landed first.
+- Plan approve and reopen, route confirm and model confirm each write a row to the `approval` ledger before they take effect; if the row cannot be written, the action is refused. `flow-task budget --raise` rejects NaN, infinite and non-positive amounts and amounts below the current cap, and repeating the latest raise adds no second row. A runner that cannot be started is reported as such instead of "Failed to reach Redis".
+
 ### Changed
 
 - **Python 3.9 is no longer supported; the floor is 3.10.** pytest 9.0.3, the first version with the fix for CVE-2025-71176 (GHSA-6w46-j5rx-g56g, unsafe `/tmp/pytest-of-<user>` handling), needs Python 3.10, so `uv.lock` had to keep pytest 8.4.2 for 3.9. The `test` extra now asks for `pytest>=9.0.3`, the CI floor leg runs 3.10, and the installers and `flow-task doctor` check for 3.10.
@@ -15,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Windows: `agent-bridge status` and `ledger verify` and the ledger work under `%LOCALAPPDATA%\agent-bridge`; `approve` and grants are refused. File permissions (ACLs) are not enforced.
 - **B2 trust boundary: `flowexec` runner and `agent-bridge` CLI** (PR #27). Linux only; nothing existing calls it until `deploy/b2/b2_setup.sh --apply` is run on a host.
   - `flow_engine/agentbridge/`: plan schema and write-once `plan_submit` (the only write path an agent has into the plans directory, also served as an MCP stdio server), hash-chained ledger, single-use grants, and `agent-bridge approve|status|ledger verify` for the human (approval needs a real tty, see `tty.py`).
   - `flow_engine/flowexec/`: the runner (job states, child slots, per-repo checkouts, budgets with a 150k context cut, script handover and quota markers), hash-verified inputs, a bwrap worker sandbox, and a secret scan of reports and of each commit before it is pushed to the staging repo.

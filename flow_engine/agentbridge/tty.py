@@ -8,6 +8,7 @@ passes it (residual R-B2W, see grants.py). Stdlib only (GAP-5).
 from __future__ import annotations
 
 import os
+import sys
 from typing import Mapping, Optional
 
 
@@ -17,6 +18,8 @@ def human_tty(env: Optional[Mapping[str, str]] = None) -> bool:
     A convenience check, not a control: a pty child with ``env -u CLAUDECODE``
     passes (R-B2W). ``CLAUDECODE`` present, even empty, means a model session.
     """
+    if sys.platform == "win32":
+        return False  # human approval is unsupported on Windows
     if "CLAUDECODE" in (os.environ if env is None else env):
         return False
     try:
@@ -32,6 +35,8 @@ def human_tty(env: Optional[Mapping[str, str]] = None) -> bool:
 
 def _read_tty(prompt: str) -> str:
     """Prompt on and read one line (max 256 chars) from /dev/tty, never stdin."""
+    if sys.platform == "win32":
+        raise OSError("unsupported on Windows: human approval needs a POSIX terminal")
     # Binary unbuffered: text "r+" on a tty raises UnsupportedOperation (not seekable).
     with open("/dev/tty", "r+b", buffering=0) as t:
         t.write(prompt.encode("utf-8", "replace"))

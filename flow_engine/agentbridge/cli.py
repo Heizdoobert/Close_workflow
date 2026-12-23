@@ -12,10 +12,11 @@ import json
 import math
 import os
 import stat
+import sys
 import time
 import unicodedata
 from pathlib import Path
-from typing import Callable, Iterable, List, Optional
+from typing import Callable, Iterable, List, Optional, Tuple
 
 from flow_engine.agentbridge import APPROVER_UID, BRIDGE
 from flow_engine.agentbridge import ledger as ledger_mod
@@ -31,6 +32,9 @@ from flow_engine.agentbridge.planschema import (
     validate_plan,
 )
 from flow_engine.agentbridge.tty import _read_tty, human_tty
+
+if sys.platform == "win32":
+    from flow_engine.agentbridge import _win32
 
 SENSITIVE_DIRS = {".claude", ".githooks", "hooks"}
 SENSITIVE_FILES = {"claude.md", ".mcp.json"}
@@ -81,6 +85,9 @@ def render_summary(plan: Plan) -> str:
 
 def _read_plan(bridge: Path, sha: str) -> bytes:
     """Read plans/<sha> without following links or blocking; OSError on any problem."""
+    if sys.platform == "win32":
+        with _win32.pinned_dir(bridge / "plans") as real:
+            return _win32.read_file(bridge / "plans" / sha, MAX_PLAN_BYTES + 1, real)
     dfd = os.open(bridge / "plans", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fd = os.open(sha, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
@@ -104,6 +111,9 @@ def approve(
     policy: Policy = Policy(),
     tty_ok: Callable[[], bool] = human_tty,
 ) -> int:
+    if sys.platform == "win32":
+        show("UNSUPPORTED_ON_WINDOWS: approve is unsupported on Windows; run it on Linux")
+        return 2
     if not tty_ok():
         show("NOT_HUMAN: approve needs a human terminal")
         return 2
@@ -140,17 +150,24 @@ def approve(
     return 0
 
 
+def _plan_names(plans: Path) -> List[str]:
+    if sys.platform == "win32":
+        with _win32.pinned_dir(plans):
+            return sorted(os.listdir(plans))
+    dfd = os.open(plans, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        return sorted(os.listdir(dfd))
+    finally:
+        os.close(dfd)
+
+
 def status(
     bridge: Path, now: float, policy: Policy = Policy(), expect_uid: int = APPROVER_UID
 ) -> str:
     try:
-        dfd = os.open(bridge / "plans", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        names = _plan_names(bridge / "plans")
     except OSError:
         return "NO_PLANS_DIR"
-    try:
-        names = sorted(os.listdir(dfd))
-    finally:
-        os.close(dfd)
     L: List[str] = []
     for name in names:
         if not SHA_RE.fullmatch(name):
@@ -199,22 +216,27 @@ def _refusal_row(line: bytes) -> str:
     return safe(f"{ts} {sha} {code}")
 
 
-def _refusals(bridge: Path) -> List[str]:
-    """Header plus the last 20 lines of reports/refusals.jsonl (flowexec-written); [] if none."""
-    try:
-        fd = os.open(bridge / "reports" / "refusals.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        return []
+def _refusals_tail(path: Path) -> Tuple[int, bytes]:
+    if sys.platform == "win32":
+        with _win32.pinned_dir(path.parent) as real:
+            return _win32.read_tail(path, REFUSALS_CAP, real)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            return []
+            raise OSError("not a regular file")
         off = max(0, st.st_size - REFUSALS_CAP)
-        data = os.pread(fd, REFUSALS_CAP, off)
-    except OSError:
-        return []
+        return off, os.pread(fd, REFUSALS_CAP, off)
     finally:
         os.close(fd)
+
+
+def _refusals(bridge: Path) -> List[str]:
+    """Header plus the last 20 lines of reports/refusals.jsonl (flowexec-written); [] if none."""
+    try:
+        off, data = _refusals_tail(bridge / "reports" / "refusals.jsonl")
+    except OSError:
+        return []
     lines = data.split(b"\n")
     if off:
         lines = lines[1:]  # the first line of a tail read is cut
@@ -236,6 +258,11 @@ def _ledger_verify(bridge: Path, plan_id: str) -> int:
     if not ID_RE.fullmatch(plan_id):
         print("BAD_ID")
         return 1
+    if sys.platform == "win32":
+        print(
+            "WARNING: file permissions are not enforced on Windows (ACLs unchecked)",
+            file=sys.stderr,
+        )
     path = bridge / "reports" / plan_id / "ledger.jsonl"
     try:
         first = path.read_bytes().split(b"\n", 1)[0]

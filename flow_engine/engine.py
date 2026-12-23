@@ -148,6 +148,14 @@ def set_plan_maintenance(fn):
     _plan_maintenance = fn
 
 
+def _record_model_confirm(spec):
+    with intake.transaction(ROOT) as db:
+        intake.record_approval(db, user(), "model_confirm", reason=f"approved model {spec}", actor=user())
+
+
+agents.set_model_confirm_recorder(_record_model_confirm)
+
+
 def _payload(message, parent_model=None, workdir=None):
     extra = {k: v for k, v in (("parent_model", parent_model), ("workdir", workdir)) if v}
     return {"task_id": str(time.time_ns()), "message": message, "status": "queued", "timestamp": now(), **extra}

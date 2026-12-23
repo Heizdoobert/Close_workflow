@@ -28,3 +28,7 @@ vendor/
 mutants/
 .mutmut-cache
 mutmut-debug.log
+
+# --- local databases ---
+.agent/*.db*
+*.aof

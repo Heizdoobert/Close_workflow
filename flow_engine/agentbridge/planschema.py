@@ -12,6 +12,7 @@ import json
 import os
 import re
 import stat
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Set, Tuple
@@ -199,6 +200,8 @@ def _check_dag(steps: Tuple[Step, ...]) -> None:
 
 
 def _secrets_enabled(policy: Policy) -> bool:
+    if sys.platform == "win32":
+        return False  # st_uid is always 0 there, so the owner check would prove nothing
     try:
         st = os.lstat(policy.secrets_flag)
     except OSError:

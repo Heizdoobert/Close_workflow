@@ -18,6 +18,7 @@ import math
 import os
 import secrets
 import stat
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -46,6 +47,12 @@ class GrantError(Exception):
         self.reason = reason
 
 
+def _need_posix() -> None:
+    """Grants rest on uid and mode checks that Windows cannot express: fail closed."""
+    if sys.platform == "win32":
+        raise GrantError("UNSUPPORTED_ON_WINDOWS", "human-approval grants need Linux")
+
+
 def _need_sha(sha: str) -> None:
     if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
         raise ValueError("bad sha")
@@ -65,6 +72,7 @@ def write_grant(
     *,
     tty_ok: Callable[[], bool] = human_tty,
 ) -> Path:
+    _need_posix()
     if not tty_ok():
         raise GrantError("NOT_HUMAN")
     _need_sha(sha)
@@ -148,6 +156,7 @@ def _load(sha: str, grants_dir: Path, expect_uid: int) -> Grant:
 def check_grant(
     sha: str, grants_dir: Path, now: float, expect_uid: int = APPROVER_UID
 ) -> Grant:
+    _need_posix()
     if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
         raise GrantError("PENDING_APPROVAL", "bad sha")
     try:
@@ -162,6 +171,7 @@ def check_grant(
 
 
 def consume(sha: str, state_dir: Path, now: float) -> None:
+    _need_posix()
     _need_sha(sha)
     (state_dir / "consumed").mkdir(mode=0o700, exist_ok=True)
     dfd = os.open(state_dir / "consumed", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
