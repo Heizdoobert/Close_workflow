@@ -146,7 +146,7 @@ def _added_tree(root, dst):
         path = os.path.join(dst, f)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8", errors="replace") as fh:
-            fh.write("".join(lines.get(i, "\n") for i in range(1, max(lines) + 1)))
+            fh.write("\n".join(lines.get(i, "") for i in range(1, max(lines) + 1)) + "\n")
 
 
 def secrets_builtin(root="."):

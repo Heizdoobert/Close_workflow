@@ -83,3 +83,10 @@ def test_gates_fail_when_head_is_unreadable(repo):
     (repo / "a.py").write_text("")  # a gutted file that a blind gate would let through
     out = gate.run_gates(str(repo))
     assert out["ok"] is False and "git" in out["gates"]
+
+
+def test_added_tree_keeps_each_added_line_on_its_own_line(repo, tmp_path_factory):
+    (repo / "a.py").write_text("A = 1\nB = 2\nC = 3\n")
+    dst = tmp_path_factory.mktemp("added")
+    gate._added_tree(str(repo), str(dst))
+    assert (dst / "a.py").read_text() == "\nB = 2\nC = 3\n"
