@@ -321,11 +321,14 @@ def test_load_env_reads_flow_redis_env_without_override(tmp_path, monkeypatch):
     (home / ".config" / "flow_redis").mkdir(parents=True)
     (home / ".config" / "flow_redis" / "redis.env").write_text("REDIS_PASSWORD=from-file\nFLOW_TEST_KEEP=from-file\n", encoding="utf-8")
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # Windows expanduser() ignores HOME
     monkeypatch.setattr(engine, "ROOT", tmp_path / "no-root")  # no repo .env
-    monkeypatch.delenv("REDIS_PASSWORD", raising=False)
+    monkeypatch.setenv("REDIS_PASSWORD", "")  # registers the undo: delenv alone would leak load_env's value into later tests
+    monkeypatch.delenv("REDIS_PASSWORD")
     monkeypatch.setenv("FLOW_TEST_KEEP", "already-set")
     engine.load_env()
     assert os.environ["REDIS_PASSWORD"] == "from-file"
     assert os.environ["FLOW_TEST_KEEP"] == "already-set"
     monkeypatch.setenv("HOME", str(tmp_path / "nohome"))  # missing file: no error
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "nohome"))
     engine.load_env()
