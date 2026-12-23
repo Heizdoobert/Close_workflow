@@ -61,7 +61,7 @@ Nothing runs until you approve. The approval freezes the plan by hash: editing `
 ## 5. Prove it works on this machine
 
 ```bash
-flow-task selftest
+flow-task selftest --confirm
 ```
 
 Runs the whole plan flow once, for real, in a throwaway git repo (about 0.03 USD): planner, three parallel step agents, review, SHIP. Prints OK/FAIL per check and removes its own plan and repo unless `--keep`.

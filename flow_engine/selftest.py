@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from flow_engine import plan
+from flow_engine import human, plan
 
 GOAL = ("Add three independent stdlib-only modules to this repo, each in its own file with its own test file: slug.py (slugify(text) lowercases, replaces non-alphanumerics with single "
         "hyphens, strips hyphens), wordcount.py (top_words(text, n) returns the n most common words, case-insensitive, ties alphabetical), roman.py (to_roman(n) for 1..3999, ValueError "
@@ -24,6 +24,7 @@ def _git(cwd, *a):
 
 def run(model=None, keep=False, out=print):
     """Returns 0 when every check passed. Each check is printed as OK or FAIL with what was seen."""
+    human.require("selftest")
     results = []
 
     def check(name, ok, detail=""):

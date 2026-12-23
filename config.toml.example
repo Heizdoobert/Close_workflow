@@ -28,7 +28,7 @@ agy_model = ""
 # e.g. FLOW_PRICE_GEMINI_4_HYDROGEN="0.10,0.40" (or the 4-part input,cache_read,cache_create,output form).
 # off/0/false disables the parent-model policy (callers keep their model). -> FLOW_POLICY
 policy = ""
-# on by default: ask the user before flow-task acts; 0 = automation escape. -> FLOW_ASK_USER
+# ignored since the human-grant gate: flow-task always needs --confirm or a typed yes. Kept so an old config still loads. -> FLOW_ASK_USER
 ask_user = ""
 
 # Optional backend settings. Empty values use packaged defaults.

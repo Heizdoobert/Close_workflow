@@ -37,11 +37,9 @@ def test_restart_after_commit_before_file_publish(fake_redis, monkeypatch):
     assert (payload["parent_model"], payload["workdir"]) == ("caller-model", "/original")
 
 
-def test_script_drop_retains_identity_across_cache_and_archive_failure(fake_redis, monkeypatch):
+def test_delivery_retains_identity_across_cache_and_archive_failure(fake_redis, monkeypatch):
     runs = record_runs(monkeypatch)
-    engine.INCOMING.mkdir()
-    path = engine.INCOMING / "from-script.txt"
-    path.write_text("the message", encoding="utf-8")
+    path = engine.INCOMING / f"{engine.enqueue('the message')}.txt"
     with monkeypatch.context() as patch:
         def offline(*args):
             raise RedisError("offline")
@@ -57,7 +55,7 @@ def test_script_drop_retains_identity_across_cache_and_archive_failure(fake_redi
             engine._process(path, engine.redis())
     engine._process(path, engine.redis())
     assert runs == [(tid, "the message")]
-    assert len(list((engine.INCOMING / "processed").glob("*from-script.txt"))) == 1
+    assert len(list((engine.INCOMING / "processed").glob(f"*_{tid}.txt"))) == 1
 
 
 def test_plain_submit_is_never_dispatched_by_recovery(fake_redis):

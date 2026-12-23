@@ -16,6 +16,7 @@ from flow_engine import (
     doctor_api,
     engine,
     gate,
+    human,
     intake,
     interview,
     orchestrator,
@@ -30,11 +31,11 @@ USAGE = ('usage: flow-task "<task message>"      store a task (with FLOW_EXEC=1 
          "       flow-task import-history <exec-log>   import terminal records for the current namespace\n"
          "       flow-task status <id> | listen | gate [dir] | doctor | exec <id> <message>\n"
          '       flow-task plan "<goal>" [--model <your model id>] [--brief FILE --confirmed] [--candidate COMMIT_SHA] [--task TASK_ID]   draft a plan (nothing runs until approve)\n'
-         '       flow-task selftest [--model ID] [--keep]   run the whole plan flow once in a throwaway repo (real agents, about 0.03 USD) and print OK/FAIL per check\n'
+         '       flow-task selftest [--model ID] [--keep] [--confirm]   run the whole plan flow once in a throwaway repo (real agents, about 0.03 USD) and print OK/FAIL per check\n'
          '       flow-task interview "<goal>" [--model ID]   ask what you really want (one question at a time), then draft the plan from the confirmed brief\n'
          '       flow-task interview-step "<goal>" [--qa FILE] [--model ID]   one interview round as JSON, for agents without a terminal\n'
          "       flow-task where [<plan>]   where a plan stands and the next action (default: newest plan of this repo)\n"
-         "       flow-task show <plan> | approve <plan> [--hash REVIEW_HASH] [--wait] [--allow-dirty] [--confirm] | retry <plan> | reject <plan> | cancel <plan> | reopen <plan> | report <plan> | run <plan> | plans\n"
+         "       flow-task show <plan> | approve <plan> [--hash REVIEW_HASH] [--wait] [--allow-dirty] [--confirm] | retry <plan> [--confirm] | reject <plan> | cancel <plan> | reopen <plan> | report <plan> | run <plan> | plans\n"
          "       flow-task expire   mark awaiting_approval plans older than FLOW_PLAN_EXPIRE_DAYS (default 14) as expired\n"
          "       flow-task audit [N]   show the last N audit-log lines (logs/audit.log)\n"
          "       flow-task triage [--apply]   classify failed tasks and optionally requeue eligible tasks\n"
@@ -109,7 +110,7 @@ def doctor():
     print(f"models task={env('FLOW_MODEL') or '-'} default={env('FLOW_DEFAULT_BACKEND') or '-'} bench={env('FLOW_BENCH_BACKENDS') or '-'}"
           f" backends={env('FLOW_BACKENDS') or '-'} parent={env('FLOW_PARENT_MODEL') or '-'} (config.toml: {'yes' if (engine.ROOT / 'config.toml').is_file() else 'no'})")
     print(f"models code={env('FLOW_CODE_MODEL') or agents.code_model()} general={env('FLOW_GENERAL_MODEL') or agents.general_model()} agy={env('FLOW_AGY_MODEL') or agents.agy_default_model()}"
-          f" policy={'off' if (env('FLOW_POLICY') or '').strip().lower() in ('off', '0', 'false') else 'on'} ask_user={env('FLOW_ASK_USER') or 'on (confirm required)'}")
+          f" policy={'off' if (env('FLOW_POLICY') or '').strip().lower() in ('off', '0', 'false') else 'on'} ask_user=ignored (a human must always confirm)")
     return 0 if all(ok for _, ok, _, req in checks if req) else 1
 
 
@@ -174,7 +175,9 @@ def main(argv=None):
             print(plan.show(pid))
             return 0
         if cmd == "selftest" and all(r.startswith("--") or rest[i - 1] == "--model" for i, r in enumerate(rest)):
-            return selftest.run(_opt(rest, "--model"), "--keep" in rest)
+            agents.require_confirm("selftest", rest)
+            with human.grant():
+                return selftest.run(_opt(rest, "--model"), "--keep" in rest)
         if cmd == "interview" and rest:
             if not interview.tty():
                 raise plan.PlanError("interview needs a terminal; an agent uses `flow-task interview-step` and asks the user itself")
@@ -192,14 +195,17 @@ def main(argv=None):
         if cmd == "approve" and rest:
             agents.require_confirm("approve", rest)
             approval = {"review_hash": _opt(rest, "--hash")} if "--hash" in rest else {}
-            out = plan.approve(rest[0], "--wait" in rest, allow_dirty="--allow-dirty" in rest, **approval)
+            with human.grant():
+                out = plan.approve(rest[0], "--wait" in rest, allow_dirty="--allow-dirty" in rest, **approval)
             auditlog.audit("plan.approve", rest[0], result=out if isinstance(out, str) else "started")
             for o in plan.load(rest[0])[2].get("overlap", []):
                 print(f"warning: plan {rest[0]} shares files with plan {o['plan']}: {', '.join(o['files'])} (merging both may conflict)", file=sys.stderr)
             print(out if out != "started" else f"approved: running in the background. Check: flow-task status {rest[0]}")
             return 0 if out in ("started", "done") else 1
         if cmd == "retry" and rest:
-            plan.retry(rest[0])
+            agents.require_confirm("retry", rest)
+            with human.grant():
+                plan.retry(rest[0])
             print(f"retrying the failed steps in the background. Check: flow-task status {rest[0]}")
             return 0
         if cmd == "reject" and rest:
@@ -377,7 +383,9 @@ def main(argv=None):
             if not auditlog.rate_limit():
                 raise plan.PlanError("rate limit: too many tasks for this user (FLOW_RATE_LIMIT per FLOW_RATE_WINDOW seconds)")
             auditlog.audit("task.enqueue", _goal(rest)[:80], result="queued")
-            print(engine.enqueue(_goal(rest), _opt(rest, "--model"), _caller_dir()))
+            with human.grant():
+                tid = engine.enqueue(_goal(rest), _opt(rest, "--model"), _caller_dir())
+            print(tid)
             return 0
         if cmd == "exec":
             if len(rest) != 2 and not (len(rest) == 3 and rest[2] == "--confirm"):

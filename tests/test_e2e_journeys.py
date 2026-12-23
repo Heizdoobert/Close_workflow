@@ -46,7 +46,7 @@ def launcher(d, src):
 
 def clean_env(tmp_path, home, **extra):
     env = {"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path / "userhome"), "FLOW_HOME": str(home), "PYTHONPATH": str(REPO),
-           "FLOW_ASK_USER": "0", "FLOW_RECALL": "0", "FLOW_LEARN": "0", "FLOW_RATE_LIMIT": "0",
+           "FLOW_RECALL": "0", "FLOW_LEARN": "0", "FLOW_RATE_LIMIT": "0",
            "AGENT_SYSTEM_DB_DIR": str(tmp_path / "agent_db"), "FLOW_SLOT_DIR": str(tmp_path / "slots")}
     env.update(extra)
     return env
@@ -76,7 +76,7 @@ def test_enqueue_listener_done_with_cited_missing(tmp_path, monkeypatch):
     stub = launcher(tmp_path, str(tmp_path / "claude_stub.py"))  # a shell launcher: a shebang cannot hold this repo's path (it has a space)
     env = clean_env(tmp_path, home, FLOW_CLAUDE=stub)
 
-    enq = flow(["enqueue", "summarise the app"], work, env)
+    enq = flow(["enqueue", "summarise the app", "--confirm"], work, env)
     assert enq.returncode == 0, enq.stderr
     tid = enq.stdout.strip()
     assert tid.isdigit()

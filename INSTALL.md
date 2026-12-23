@@ -33,14 +33,14 @@ Claude Code CLI registers MCP servers itself; the installer prints the exact com
 
 ## 2. Use
 
-Just installed? Check it before you use it on a real project: `flow-task doctor`, then `flow-task selftest` (runs the whole plan flow once in a throwaway repo, about 0.03 USD). The full ladder is in [AGENT_SETUP.md](AGENT_SETUP.md) section 5.
+Just installed? Check it before you use it on a real project: `flow-task doctor`, then `flow-task selftest --confirm` (runs the whole plan flow once in a throwaway repo, about 0.03 USD). The full ladder is in [AGENT_SETUP.md](AGENT_SETUP.md) section 5.
 
 ```bash
 flow-task doctor                         # health: Redis, listener, claude, agent-system
 flow-task listen                         # run the listener in the foreground (or install with --service)
-flow-task enqueue "summarize README.md"  # queue a task, prints its id
+flow-task enqueue "summarize README.md" --confirm  # queue a task, prints its id
 flow-task status <id>                    # status, cost, tokens, result
-echo "task:[check the build]" > incoming_tasks/t.txt   # file drop works too
+# a file dropped into incoming_tasks/ by hand is refused: only a task queued with enqueue carries the human approval
 ```
 
 Task settings (env): `FLOW_MODEL` (haiku) · `FLOW_TOOLS` (read-only `Read,Grep,Glob`; add `Edit,Write,Bash` deliberately) · `FLOW_MAX_USD` · `FLOW_TIMEOUT` · `FLOW_WORKDIR` · `FLOW_GATE=1` run gates after the task and retry on failure (`FLOW_RETRIES`, default 2) · `FLOW_CRITIC=1` add Agent_system's critic as a gate · `FLOW_RECALL=0` / `FLOW_LEARN=0` turn memory off.
