@@ -142,6 +142,8 @@ def main(argv=None):
             # which models the orchestrator may use before any work runs on them.
             models = sorted({d.model for d in decisions})
             agents.require_confirm(f"route ({', '.join(models)})", rest)
+            with intake.transaction(engine.ROOT) as db:
+                intake.record_approval(db, engine.user(), "route_confirm", reason=f"approved route models: {', '.join(models)}", actor=engine.user())
             auditlog.audit("orchestrator.route", request[:80], result=",".join(models))
             print(orchestrator.format_routing_decisions(decisions))
             print()
@@ -211,7 +213,10 @@ def main(argv=None):
             return 0
         if cmd == "reopen" and rest:
             agents.require_confirm("reopen", rest)
-            plan.reopen(rest[0])
+            if plan.reopen(rest[0]) == "awaiting_approval":
+                print(f"reopened: {rest[0]} — no approval on record, so nothing runs until you approve it")
+                print(plan.show(rest[0]))
+                return 0
             print(f"reopened: {rest[0]} — running in the background. Check: flow-task status {rest[0]}")
             return 0
         if cmd == "expire" and not rest:

@@ -1,6 +1,7 @@
 """Durable task payloads, file-delivery receipts, and the budget/approval ledger."""
 
 import json
+import math
 import os
 import sqlite3
 import time
@@ -158,7 +159,7 @@ def task_budget(db, namespace, tid):
     """The current cap for one task: the latest approved raise, else the default."""
     row = db.execute("SELECT amount_usd FROM approval WHERE namespace=? AND task_id=? AND kind='budget_raise' "
                      "ORDER BY rowid DESC LIMIT 1", (namespace, tid)).fetchone()
-    return float(row[0]) if row and row[0] else DEFAULT_TASK_BUDGET_USD
+    return float(row[0]) if row and row[0] and math.isfinite(row[0]) else DEFAULT_TASK_BUDGET_USD  # an old row can hold inf
 
 
 def settled_spend(db, namespace, tid):
@@ -176,14 +177,32 @@ def record_cost(db, namespace, tid, call_id, backend, usd):
                (namespace, call_id, tid, backend, 0.0, float(usd), _now()))
 
 
-def raise_budget(db, namespace, tid, reason, amount, actor=""):
-    """A budget raise is recorded as an approval; the reason is mandatory (BR-4)."""
-    if not (reason or "").strip():
-        raise ValueError("budget raise needs a reason: flow-task budget <task_id> --raise USD --reason \"why\"")
+def record_approval(db, namespace, kind, tid="", plan_id=None, reason="", amount=None, actor=""):
+    """Append one decision to the approval ledger. Callers commit it before the decision takes effect,
+    so nothing approved is missing from the ledger. Returns the approval id."""
     approval_id = f"{time.time_ns()}-{uuid.uuid4().hex[:8]}"
-    db.execute("INSERT INTO approval VALUES (?, ?, 'budget_raise', ?, NULL, ?, ?, ?, ?)",
-               (namespace, approval_id, tid, reason.strip(), float(amount), actor, _now()))
+    db.execute("INSERT INTO approval VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               (namespace, approval_id, kind, tid or "", plan_id, reason, amount, actor, _now()))
     return approval_id
+
+
+def raise_budget(db, namespace, tid, reason, amount, actor=""):
+    """A budget raise is recorded as an approval; the reason is mandatory (BR-4). Repeating the latest raise
+    (same amount, reason and actor) returns its id instead of adding a second row."""
+    reason = (reason or "").strip()
+    if not reason:
+        raise ValueError("budget raise needs a reason: flow-task budget <task_id> --raise USD --reason \"why\"")
+    amount = float(amount)
+    if not math.isfinite(amount) or amount <= 0:
+        raise ValueError("a budget raise needs a finite positive amount of USD")
+    latest = db.execute("SELECT approval_id, amount_usd, reason, actor FROM approval WHERE namespace=? AND task_id=? "
+                        "AND kind='budget_raise' ORDER BY rowid DESC LIMIT 1", (namespace, tid)).fetchone()
+    if latest and latest[1:] == (amount, reason, actor):
+        return latest[0]
+    cap = task_budget(db, namespace, tid)
+    if amount < cap:
+        raise ValueError(f"cannot raise the budget to ${amount:g}: the current cap is ${cap:g}")
+    return record_approval(db, namespace, "budget_raise", tid, reason=reason, amount=amount, actor=actor)
 
 
 def budget_raises(db, namespace, tid):
