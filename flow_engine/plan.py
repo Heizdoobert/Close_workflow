@@ -32,6 +32,7 @@ from flow_engine import (
     claims_llm,
     engine,
     gate,
+    human,
     intake,
     interview,
     journal,
@@ -701,6 +702,7 @@ def approve(pid, wait_for=False, allow_dirty=False, candidate=None, *, review_ha
     """Freeze the (possibly hand-edited) plan by hash and start the runner in the background.
     Uncommitted files in the repo are not seen by the steps (they run from the commit), so approve refuses them unless `allow_dirty`;
     with it, the list is recorded in state and part of plan_hash."""
+    human.require("approve")
     d, _, _ = load(pid)
     with _own(d):
         if not _freeze_approval(pid, allow_dirty, candidate, review_hash):
@@ -764,6 +766,7 @@ def _freeze_approval(pid, allow_dirty, candidate, review_hash):
 
 def retry(pid):
     """Re-run a failed/partial plan: steps already merged stay, every other step starts again in a fresh worktree."""
+    human.require("retry")
     d, _, _ = load(pid)
     with _own(d):
         d, plan, state = load(pid)
@@ -1979,7 +1982,7 @@ def _resume_if_dead(d, st, stale):
         killed = _kill_orphans(d, st)
         n = int(st.get("resumes", 0)) + 1
         if n > int(os.environ.get("FLOW_MAX_RESUMES", "10")):  # a runner that keeps dying is a bug to read, not something to respawn forever
-            st.update(status="failed", error=f"runner died {n - 1} times: giving up (flow-task retry {st['id']} to try again)", finished=engine.now())
+            st.update(status="failed", error=f"runner died {n - 1} times: giving up (flow-task retry {st['id']} --confirm to try again)", finished=engine.now())
             _check_transition(d / "state.json", st)
             _atomic(d / "state.json", json.dumps(st, indent=2, ensure_ascii=False))
             _mirror(st["id"], status="failed")
@@ -2196,7 +2199,7 @@ def _next_action(pid, st, d):
     if st in ("approved", "running"):
         return f"wait; check with flow-task status {pid}"
     if st in ("failed", "partial"):
-        return f"flow-task retry {pid}  (merged steps stay, failed ones run again)"
+        return f"flow-task retry {pid} --confirm  (merged steps stay, failed ones run again)"
     if st == "done":
         return f"review flow/{pid}; report: {d / 'report.md'} (ship: see its 'Quyết định SHIP')"
     return f"none (plan is {st})"

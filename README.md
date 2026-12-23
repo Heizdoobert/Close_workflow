@@ -19,7 +19,7 @@ flow-task enqueue "task text"  ->  Redis task:<id>  ->  listener  ->  claude -p 
 ## Use
 ```bash
 flow-task doctor
-flow-task enqueue "summarize README.md"      # or: echo "task:[...]" > incoming_tasks/t.txt
+flow-task enqueue "summarize README.md" --confirm   # a file dropped into incoming_tasks/ by hand is refused
 flow-task status <id>                        # status, cost, tokens, result
 ```
 New here? Start with [examples/quickstart.md](examples/quickstart.md) — install to first plan in five minutes.

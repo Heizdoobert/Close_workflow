@@ -19,7 +19,7 @@ def script(env):
 
 def test_selftest_passes_with_working_agents_and_cleans_up(env, capsys):
     script(env)
-    assert cli.main(["selftest"]) == 0
+    assert cli.main(["selftest", "--confirm"]) == 0
     out = capsys.readouterr().out
     assert "selftest PASSED" in out and "FAIL" not in out.replace("FAILED", "")
     for needle in ("every step merged", "integration re-run", "16-step coverage table", "SHIP ran and decided", "your branch was not touched"):
@@ -33,7 +33,7 @@ def test_selftest_fails_loudly_when_a_step_cannot_pass(env, capsys, monkeypatch,
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))  # --keep leaves its throwaway repo behind: keep it out of /tmp
     steps = [step(f"s{i}", files=[f], acc="python3 -c 'import missing_module'") for i, f in enumerate(MODULES, 1)]
     env.script(steps, {f"s{i}": {"files": {f: src}} for i, (f, src) in enumerate(MODULES.items(), 1)})
-    assert cli.main(["selftest", "--keep"]) == 1
+    assert cli.main(["selftest", "--keep", "--confirm"]) == 1
     out = capsys.readouterr().out
     assert "FAIL  every step merged" in out and "selftest FAILED" in out
     assert list((env.home / "plans").glob("*"))  # kept for inspection

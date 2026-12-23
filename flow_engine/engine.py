@@ -18,6 +18,7 @@ from flow_engine import (
     bridge,
     filelock,
     gate,
+    human,
     intake,
     notify,
     sandbox,
@@ -177,7 +178,9 @@ def submit(message, parent_model=None, workdir=None):
 
 
 def enqueue(message, parent_model=None, workdir=None):
-    payload = _payload(message, parent_model, workdir)
+    """Store a task and queue it for the listener. The record carries the human approval the listener checks before it runs a file."""
+    human.require("enqueue")
+    payload = {**_payload(message, parent_model, workdir), "approved_by_human": True}
     with intake.transaction(ROOT) as db:
         intake.store(db, user(), payload, pending=True)
     try:
@@ -417,7 +420,8 @@ _WARNED = set()
 
 
 def _receive(path, message, client):
-    """Assign one durable ID to this delivery, then claim it before execution."""
+    """Assign one durable ID to this delivery, then claim it before execution.
+    "refused": the file has no stored record that enqueue() wrote under a human grant, so nobody approved it."""
     source = intake.source_id(path)
     namespace = user()
     with intake.transaction(ROOT) as db:
@@ -431,12 +435,13 @@ def _receive(path, message, client):
             return tid, source, "foreign"
         if not row:
             legacy = client.call("GET", f"{_ns('task')}{tid}") if tid.isdecimal() else None
-            payload = json.loads(legacy) if legacy else _payload(message)
-            if legacy:
-                payload["task_id"] = tid
-            intake.store(db, namespace, payload)
+            payload = {**json.loads(legacy), "task_id": tid} if legacy else {}
         else:
             payload = json.loads(row[0])
+        if payload.get("approved_by_human") is not True:
+            return tid, source, "refused"
+        if not row:
+            intake.store(db, namespace, payload)
         tid = payload["task_id"]
         if not prior:
             db.execute("INSERT INTO delivery VALUES (?, ?, ?, 'queued')", (namespace, source, tid))
@@ -509,6 +514,10 @@ def _process(path, redis_):
             tid, source, outcome = _receive(path, message, redis_)
             if outcome in ("foreign", "busy"):
                 return
+            if outcome == "refused":
+                text = f"refused {path.name}: not human-approved (queue it with flow-task enqueue)"
+                print(text, flush=True)
+                log(f"[{now()}] {text}")
             if outcome == "claimed":
                 ok, rec = execute(tid, message)
                 outcome = "done" if ok else "failed"

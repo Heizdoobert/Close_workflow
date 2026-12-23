@@ -21,7 +21,7 @@ MODULES = {path.stem: path for path in PACKAGE.glob("*.py")}
 # Explicit roots used by this package. Add a new stdlib root here only after
 # checking its availability on the Python 3.10 floor and supported platforms.
 STDLIB_ROOTS = {
-    "__future__", "ast", "codecs", "collections", "concurrent", "contextlib",
+    "__future__", "ast", "codecs", "collections", "concurrent", "contextlib", "contextvars",
     "csv", "ctypes", "dataclasses", "datetime", "email", "fcntl", "fnmatch",
     "functools", "hashlib", "http", "io", "json", "logging", "math", "msvcrt", "ntpath", "os",
     "pathlib", "random", "re", "secrets", "shlex", "shutil", "signal",

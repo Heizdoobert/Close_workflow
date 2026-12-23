@@ -68,7 +68,7 @@ Do this once on the new machine, before you use the system on a real project.
 |---|---|---|---|
 | 0 | `.venv/bin/pip install pytest && .venv/bin/python -m pytest -q` (Windows: `.venv\Scripts\python`) | 0, about 2 min | `N passed`, no `failed`. Fake Redis and fake agents, so no network and no tokens. POSIX-only tests are skipped on Windows: say so |
 | 1 | `flow-task "smoke test: answer OK, change no file"` prints `Task stored in Redis with ID <id>`; then `flow-task exec <id> "smoke test: answer OK, change no file"` | about 0.002 USD | `done task <id> (1 attempt(s)...)`, and `flow-task status <id>` shows `"status": "done"` |
-| 2 | `flow-task selftest` | about 0.03 USD, 1 to 2 min | every line `OK` and `selftest PASSED` |
+| 2 | `flow-task selftest --confirm` | about 0.03 USD, 1 to 2 min | every line `OK` and `selftest PASSED` |
 | 3 | `flow-task interview-step "make the thing faster"` | about 0.002 USD | JSON with `confidence` below 95, one `question`, a `guess`, and `coverage` naming 7 items (who, why, impact, success, constraints, non_goals, risks) |
 
 - Level 0 proves the code. Level 1 proves `claude`, Redis and the listener path. Level 2 runs the real flow once in a throwaway git repo: planner, three parallel steps in git worktrees, the gates, the merge, the integration re-run, the review, the SHIP personas and the report. It also proves git worktrees work between the temp dir and this install folder (two filesystems on many machines). Level 3 proves the interview. Run level 2 unless the user said to spend nothing; then say it was skipped.
@@ -93,7 +93,7 @@ flow-task interview-step "<goal>" --qa qa.json        # one JSON round: confiden
 ```
 Ask the user only the `question` (with the `guess`), append `{"q": "...", "a": "..."}` to `qa.json` (write `(chấp nhận đoán) <guess>` if they only accepted the guess), call again. When `brief` appears, show it and ask "đúng chưa?". After an explicit yes: save the brief to a file and run `flow-task plan "<goal>" --brief brief.json --confirmed`. `--confirmed` only after their yes.
 
-Commands you will use: `flow-task where` (state and next action), `show <plan>`, `approve <plan> [--wait]`, `retry <plan>` (failed steps run again), `report <plan>`, `reject <plan>`, `recover` (resume plans whose runner died), `clean` (remove finished plans' worktrees), `doctor`, `selftest`.
+Commands you will use: `flow-task where` (state and next action), `show <plan>`, `approve <plan> [--wait]`, `retry <plan> --confirm` (failed steps run again), `report <plan>`, `reject <plan>`, `recover` (resume plans whose runner died), `clean` (remove finished plans' worktrees), `doctor`, `selftest`.
 
 ## 7. Limits you must tell the user (do not hide them)
 - Root cause, approach, fix and spec are written by the model; the harness only checks that they are there and that cited research files exist. Their rows say `MỘT PHẦN`.

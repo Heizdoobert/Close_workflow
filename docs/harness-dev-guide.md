@@ -172,7 +172,7 @@ Ghi chú mặc định không an toàn:
 | `FLOW_API_MAX_BYTES` | 4000000 | no | API maintainer | 2027-06-30 |
 | `FLOW_API_MAX_TOKENS` | 4096 | no | API maintainer | 2027-06-30 |
 | `FLOW_API_RETRIES` | 3 | no | API maintainer | 2027-06-30 |
-| `FLOW_ASK_USER` | 1 (0, off or false skips the confirmation) | yes | engine maintainer | none |
+| `FLOW_ASK_USER` | ignored: `--confirm` or a typed yes is always needed | yes | engine maintainer | none |
 | `FLOW_BACKENDS` | unset | no | engine maintainer | none |
 | `FLOW_BACKOFF_BASE` | 2 (s) | no | agent backends maintainer | 2027-06-30 |
 | `FLOW_BACKOFF_CAP` | 30 (s) | no | agent backends maintainer | 2027-06-30 |
