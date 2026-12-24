@@ -11,6 +11,16 @@ import os
 import sys
 
 from flow_engine import agents
+from flow_engine.method import (
+    BRIEF_ITEM,
+    BRIEF_ITEMS,
+    BRIEF_TEXT,
+    UTF8,
+    capped,
+    clip,
+    clip_chars,
+    split_more,
+)
 from flow_engine.planbase import (  # the shared plan primitives (audit C3: leaf module, no plan import)
     PlanError,
     extract_json,
@@ -59,12 +69,13 @@ def set_create(fn):
 
 
 # No memory recall here: it is searched by words across every project, and a hit from another project made the real-run interview ask about a folder that was not in the task.
-def _s(x, n=600):
-    return str(x or "").strip()[:n]
+def _s(x, n=BRIEF_TEXT):
+    return clip_chars(redact(x or ""), n)  # redact first: a key across the cut would no longer match
 
 
-def _list(x, n=6):
-    return [_s(i, 200) for i in (x if isinstance(x, list) else []) if _s(i)][:n]
+def _list(x, n=BRIEF_ITEMS):
+    items, more = split_more([_s(i, BRIEF_ITEM) for i in (x if isinstance(x, list) else []) if _s(i)])
+    return capped(items, n, more)
 
 
 def brief_problems(b):
@@ -91,22 +102,34 @@ def coverage(c):
 def clean(b, cost=0.0):
     """The known keys only, cut and redacted, so plan.json stays small and holds no key a user pasted into an answer. The assumptions are completed by code, not by the agent:
     every answer where the user only accepted a guess and every dimension that is not known is listed as unconfirmed."""
-    qa = [{"q": redact(_s(x.get("q"), 300)), "a": redact(_s(x.get("a"), 500))} for x in b.get("qa", []) if isinstance(x, dict)][:12]
+    asked = [x for x in b.get("qa", []) if isinstance(x, dict)]
+    qa = [{"q": _s(x.get("q"), 300), "a": _s(x.get("a"), 500)} for x in asked[:12]]
+    cut = b.get("qa_cut")  # from a brief file: anything but a whole number of 0 or more counts as 0
+    qa_cut = (cut if type(cut) is int and cut > 0 else 0) + len(asked[12:])
     cov = coverage(b.get("coverage"))
-    extra = [f"user only accepted my guess: {x['q']}"[:200] for x in qa if x["a"].startswith(ACCEPTED)] + [f"{k} is {v}, not confirmed" for k, v in cov.items() if v != "known"]
+    extra = [clip_chars(f"user only accepted my guess: {x['q']}", BRIEF_ITEM) for x in qa if x["a"].startswith(ACCEPTED)] + [f"{k} is {v}, not confirmed" for k, v in cov.items() if v != "known"]
+    own, more = split_more(_list(b.get("assumptions"), sys.maxsize))
+    # 10 of the agent's at most, so the unconfirmed points fit. A count of cut entries says the list was cleaned before: it is kept and counted as it is.
+    pool, head = (own, own) if more else (own + extra, own[:10] + extra)
+    kept = list(dict.fromkeys(head))[:12]
+    more += len(set(pool) - set(kept))
     out = {"intent": _s(b.get("intent")), "who": _s(b.get("who")), "why": _s(b.get("why")), "scope": _s(b.get("scope")), "impact": _list(b.get("impact")), "non_goals": _list(b.get("non_goals")),
-           "constraints": _list(b.get("constraints")), "success": _s(b.get("success")), "risks": _list(b.get("risks")), "assumptions": list(dict.fromkeys(_list(b.get("assumptions"), 10) + extra))[:12],
+           "constraints": _list(b.get("constraints")), "success": _s(b.get("success")), "risks": _list(b.get("risks")), "assumptions": capped(kept, 12, more),
            "coverage": cov, "confidence": max(0, min(100, int(b.get("confidence") or 0))), "qa": qa, "confirmed": True, "cost_usd": round(float(b.get("cost_usd") or cost), 4)}
-    return {k: (redact(v) if isinstance(v, str) else [redact(i) for i in v] if isinstance(v, list) and v and isinstance(v[0], str) else v) for k, v in out.items()}
+    return {**out, **({"qa_cut": qa_cut} if qa_cut else {})}
 
 
-def text(b, limit=1400):
+# 5 text fields, 4 lists and the 12 assumptions at their maximum, plus labels: a safety cap that clean() output does not reach
+TEXT_CAP = (5 * BRIEF_TEXT + (4 * BRIEF_ITEMS + 12) * (BRIEF_ITEM + 2) + 1000) * UTF8
+
+
+def text(b, limit=TEXT_CAP):
     """The brief as the planner and the step agents read it: requirements the user confirmed."""
     def j(k):
         return "; ".join(b[k]) or "-"
     t = (f"Requirements the user confirmed (follow them):\nintent: {b['intent']}\nwhy (root problem): {b['why']}\nwho: {b['who'] or '-'}\nscope: {b['scope']}\nimpact (what else is affected, must not change): {j('impact')}\n"
          f"non-goals: {j('non_goals')}\nconstraints: {j('constraints')}\nsuccess: {b['success']}\nrisks and edge cases: {j('risks')}\nnot confirmed, assumed: {j('assumptions')}\n\n")
-    return t.encode()[:limit].decode(errors="ignore")
+    return clip(t, limit)
 
 
 def md(b):
@@ -120,8 +143,8 @@ def report_md(b):
         return ["_Không phỏng vấn: yêu cầu đi thẳng vào plan, không có brief đã xác nhận._"]
     return ([f"**Ý định:** {b['intent']}", f"**Vì sao (vấn đề gốc):** {b['why']}", f"**Cho ai:** {b['who'] or '-'}", f"**Phạm vi:** {b['scope']}", f"**Ảnh hưởng / không được đổi:** {'; '.join(b['impact'])}",
              f"**Rủi ro, trường hợp biên:** {'; '.join(b['risks']) or '-'}", "**Bao phủ 7 mục:** " + ", ".join(f"{k} {v}" for k, v in b["coverage"].items()), f"**Ngoài phạm vi:** {'; '.join(b['non_goals']) or '-'}", f"**Ràng buộc:** {'; '.join(b['constraints']) or '-'}", f"**Thành công là:** {b['success']}",
-             f"**Chưa xác nhận, đã giả định:** {'; '.join(b['assumptions']) or '-'}", f"**Độ tự tin khi chốt:** {b['confidence']}% sau {len(b['qa'])} câu hỏi"]
-            + [f"- hỏi: {x['q']} → đáp: {x['a']}" for x in b["qa"]])
+             f"**Chưa xác nhận, đã giả định:** {'; '.join(b['assumptions']) or '-'}", f"**Độ tự tin khi chốt:** {b['confidence']}% sau {len(b['qa']) + b.get('qa_cut', 0)} câu hỏi"]
+            + [f"- hỏi: {x['q']} → đáp: {x['a']}" for x in b["qa"]] + ([f"- [+{b['qa_cut']} more cut]"] if b.get("qa_cut") else []))
 
 
 def step(goal, qa, chain, wd, rounds=None, trace=None):

@@ -28,7 +28,9 @@ from flow_engine import filelock, sandbox, secrets
 from flow_engine.backend_config import backend_setting
 from flow_engine.cost import estimate_spent
 from flow_engine.result import (
+    PERMANENT,
     Result,  # now lives in flow_engine/result.py (leaf); api.py imports it directly — no more agents<->api cycle (audit C3)
+    cut_error,
 )
 
 # matched against error text only, never against a successful answer
@@ -43,9 +45,6 @@ PROMPT_ONLY_SYSTEM = "You are a careful reviewer. Follow the user's instructions
 BASH_ALLOW = os.environ.get("FLOW_BASH_ALLOW", "Bash(python3:*) Bash(python:*) Bash(pytest:*) Bash(git status:*) Bash(git diff:*) Bash(ls:*) Bash(cat:*)")
 
 
-# errors no retry can fix: fail loudly instead of looping forever
-PERMANENT = re.compile(r"\b(401|403)\b|api key|unauthori[sz]ed|forbidden|expired|invalid (model|argument)|(model|command) .{0,40}not found|unknown model|unsupported model|billing|"
-                       r"OCI runtime|no such file or directory|exec failed|permission denied|docker daemon|not found in \$PATH", re.IGNORECASE)
 # Audit C3: agents must not import engine (that edge closed the engine/agents cycle).
 # engine hands in its ROOT through this seam (a call-time read of the engine.ROOT global, so
 # monkeypatching engine.ROOT still works); the fallback is the same expression as engine.ROOT.
@@ -99,9 +98,10 @@ def claude_bin():
     return str(real) if real.exists() else shutil.which("claude")
 
 
-def _fail(msg, backend, force_transient=None):
-    msg = (msg or "unknown error").strip()[:400]
-    return Result(False, error=msg, transient=TRANSIENT.search(msg) is not None if force_transient is None else force_transient, backend=backend)
+def _fail(msg, backend, force_transient=None, stream=False):
+    msg, seen, permanent = cut_error(msg, stream)
+    return Result(False, error=msg, transient=TRANSIENT.search(seen) is not None if force_transient is None else force_transient, backend=backend,
+                  permanent=permanent)
 
 
 # Global cap on concurrent agent subprocesses (FLOW_MAX_AGENTS, default 4, minimum 1).
@@ -320,7 +320,7 @@ def run_claude(model, prompt, o):
     except subprocess.TimeoutExpired:
         return _fail(f"timeout after {o.timeout}s", f"claude:{model}", True)
     except OSError as e:
-        return _fail(str(e), f"claude:{model}", False)
+        return _fail(str(e), f"claude:{model}", False, stream=True)
     finally:
         if scratch is not None:  # removed on every path, including a non-OSError from sandbox.wrap
             shutil.rmtree(scratch, ignore_errors=True)
@@ -370,7 +370,7 @@ def run_claude(model, prompt, o):
             elif obj.get("type") == "result":
                 r = obj
         if r is None:
-            return _fail(p.stderr or p.stdout or f"exit {p.returncode}", f"claude:{model}")
+            return _fail(p.stderr or p.stdout or f"exit {p.returncode}", f"claude:{model}", stream=bool(p.stderr))
         if isinstance(r.get("permission_denials"), list):
             for d in r["permission_denials"]:
                 if isinstance(d, dict) and isinstance(d.get("tool_use_id"), str) and d["tool_use_id"] in by_id:
@@ -380,14 +380,14 @@ def run_claude(model, prompt, o):
             out = json.loads(p.stdout)
             r = [e for e in out if e.get("type") == "result"][-1] if isinstance(out, list) else out
         except Exception:
-            return _fail(p.stderr or p.stdout or f"exit {p.returncode}", f"claude:{model}")
+            return _fail(p.stderr or p.stdout or f"exit {p.returncode}", f"claude:{model}", stream=bool(p.stderr))
         if not isinstance(r, dict):
-            return _fail(p.stderr or p.stdout or f"exit {p.returncode}", f"claude:{model}")
+            return _fail(p.stderr or p.stdout or f"exit {p.returncode}", f"claude:{model}", stream=bool(p.stderr))
     u = r.get("usage") if isinstance(r.get("usage"), dict) else {}
     tokens = {"input_tokens": u.get("input_tokens", 0), "cache_read": u.get("cache_read_input_tokens", 0),
                   "cache_create": u.get("cache_creation_input_tokens", 0), "output_tokens": u.get("output_tokens", 0)}
     if p.returncode != 0 or r.get("is_error"):
-        res = _fail(r.get("result") or p.stderr or f"exit {p.returncode}", f"claude:{model}")
+        res = _fail(r.get("result") or p.stderr or f"exit {p.returncode}", f"claude:{model}", stream=not r.get("result"))
         res.cost, res.tokens = r.get("total_cost_usd", 0), tokens
         return res
     return Result(True, r.get("result") or "", r.get("total_cost_usd", 0), tokens, backend=f"claude:{model}")
@@ -410,11 +410,11 @@ def run_agy(model, prompt, o):
     except subprocess.TimeoutExpired:
         return _fail(f"timeout after {o.timeout}s", name, True)
     except OSError as e:
-        return _fail(str(e), name, False)
+        return _fail(str(e), name, False, stream=True)
     try:
         r = json.loads(p.stdout)
     except Exception:
-        return _fail(p.stderr or p.stdout or f"exit {p.returncode}", name)
+        return _fail(p.stderr or p.stdout or f"exit {p.returncode}", name, stream=bool(p.stderr))
     u = r.get("usage", {})
     tokens = {"input_tokens": u.get("input_tokens", 0), "cache_read": u.get("cache_read_tokens", 0), "cache_create": 0, "output_tokens": u.get("output_tokens", 0),
                   "thinking": u.get("thinking_tokens", 0)}
@@ -440,7 +440,7 @@ def run_opencode(model, prompt, o):
     except subprocess.TimeoutExpired:
         return _fail(f"timeout after {o.timeout}s", "opencode", True)
     except OSError as e:
-        return _fail(str(e), "opencode", False)
+        return _fail(str(e), "opencode", False, stream=True)
     texts, err, cost, tok = [], None, 0.0, {"input_tokens": 0, "cache_read": 0, "cache_create": 0, "output_tokens": 0}
     permanent = False
     for line in p.stdout.splitlines():
@@ -465,7 +465,7 @@ def run_opencode(model, prompt, o):
             tok["cache_read"] += cache.get("read", 0)
             tok["cache_create"] += cache.get("write", 0)
     if err or p.returncode != 0 or not texts:
-        result = _fail(err or p.stderr or "no text in opencode output", "opencode", False if permanent else None)
+        result = _fail(err or p.stderr or "no text in opencode output", "opencode", False if permanent else None, stream=True)
         return replace(result, cost=cost, tokens=tok)
     return Result(True, "".join(texts).strip(), cost, tok, backend="opencode")
 
@@ -523,9 +523,9 @@ def run_ollama(model, prompt, o):
             data = json.loads(r.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", "replace")[:200]
-        return _fail(f"ollama HTTP {e.code}: {detail}", name, e.code in (429, 500, 502, 503, 504))
+        return _fail(f"ollama HTTP {e.code}: {detail}", name, e.code in (429, 500, 502, 503, 504), stream=True)
     except (urllib.error.URLError, OSError, TimeoutError) as e:
-        return _fail(f"ollama unreachable at {ollama_base()}: {e}", name, True)
+        return _fail(f"ollama unreachable at {ollama_base()}: {e}", name, True, stream=True)
     text = ((data.get("message") or {}).get("content") or "").strip()
     tok = {"input_tokens": int(data.get("prompt_eval_count") or 0),
            "output_tokens": int(data.get("eval_count") or 0)}
@@ -695,7 +695,7 @@ def call(chain, prompt, o, trace=None, sleep=time.sleep):
                 unknown += 1
             for k, v in res.tokens.items():
                 tokens[k] = tokens.get(k, 0) + v
-            ev = {"t": time.time(), "backend": spec, "attempt": attempt + 1, "ok": res.ok, "error": res.error[:200], "transient": res.transient}
+            ev = {"t": time.time(), "backend": spec, "attempt": attempt + 1, "ok": res.ok, "error": res.error[:300], "transient": res.transient}
             last = res
             if res.ok:
                 trace.append({**ev, "action": "done"})
@@ -703,7 +703,8 @@ def call(chain, prompt, o, trace=None, sleep=time.sleep):
             if res.over_budget:  # the budget is the limit, not the backend: no retry and no fallback
                 trace.append({**ev, "action": "over budget: stop"})
                 return replace(last, unknown_cost=unknown), spent, tokens
-            permanent = PERMANENT.search(res.error) is not None and not res.transient
+            # the _fail helpers saw the text before the cut; a Result built elsewhere has only .error
+            permanent = (PERMANENT.search(res.error) is not None if res.permanent is None else res.permanent) and not res.transient
             # pinned/preferred: any error that a retry could cure is retried; others only when transient
             retryable = (res.transient or (pinned or prefer)) and not permanent
             if retryable and attempt < limit:
