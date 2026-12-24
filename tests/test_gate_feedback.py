@@ -1,7 +1,6 @@
 """A retrying agent must be told what failed: the failed gates' findings, files or pytest output reach the retry text."""
 
 import json
-import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -24,6 +23,11 @@ def _repo(path, test_body):
     (path / "tests" / "test_x.py").write_text(test_body, encoding="utf-8")
     _git(path, "add", "-A")
     _git(path, "commit", "-q", "-m", "base")
+
+
+def _py(code):
+    # acceptance runs under bash on POSIX and under cmd.exe on Windows: only double quotes work on both, so code uses single quotes
+    return f'"{sys.executable}" -c "{code}"'
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="fake claude is a POSIX script")
@@ -66,7 +70,7 @@ def test_each_failed_gate_keeps_its_share_and_passing_gates_add_nothing():
 
 def test_noisy_stderr_does_not_remove_stdout(tmp_path):
     code = "import sys; print('FAILED test_name'); sys.stderr.write('noise ' * 500 + 'LASTERR'); sys.exit(1)"
-    r = plan.accept({"acceptance": f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"}, str(tmp_path))
+    r = plan.accept({"acceptance": _py(code)}, str(tmp_path))
     assert "FAILED test_name" in r["tail"] and r["tail"].endswith("LASTERR") and len(r["tail"]) <= 600
 
 
@@ -88,7 +92,7 @@ def test_plan_recipe_names_the_failed_test(env, monkeypatch):
 def test_plan_recipe_keeps_the_end_of_an_acceptance_failure(env, monkeypatch):
     seen = _recipes(monkeypatch)
     code = "print('noise ' * 200 + 'LAST' + 'ERR'); raise SystemExit(1)"
-    env.script([step("s1", files=["a.py"], acc=f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}")], {"s1": {"files": {"a.py": "X = 1\n"}}})
+    env.script([step("s1", files=["a.py"], acc=_py(code))], {"s1": {"files": {"a.py": "X = 1\n"}}})
     plan.approve(plan.create("g"), wait_for=True)
     assert "LASTERR" in seen[0]
 
@@ -142,10 +146,6 @@ def _attempts(env, monkeypatch, write=lambda wd, n: None, acc=None):
     plan.approve(pid, wait_for=True)
     ev = json.loads((env.home / "plans" / pid / "state.json").read_text(encoding="utf-8"))["steps"]["s1"]
     return bool(ev.get("stuck")), len(ev["attempts"])
-
-
-def _py(code):
-    return f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
 
 
 def test_a_random_temporary_path_in_the_tests_output_is_stuck(env, monkeypatch):
