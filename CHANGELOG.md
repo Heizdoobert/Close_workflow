@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A retry says what failed.** The retry prompt of a task or a plan step names each failed gate with its findings, files or the end of the test output, and the acceptance output of stdout is no longer pushed out by a noisy stderr.
 - Step agents get the whole spec and the confirmed requirements; a text that still has to be cut ends in ` [cut]`.
+- Recalled lessons keep their result instead of being cut at 200 characters.
 - A cut review diff names the files it does not show.
 
 ### Changed
