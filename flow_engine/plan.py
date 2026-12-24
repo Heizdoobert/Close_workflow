@@ -590,7 +590,7 @@ def create(goal, parent_model=None, brief=None, *, candidate=None, task_id=None,
         unknown += res.unknown_cost
         calls.append({"role": "map", "backend": res.backend, **_unknown_row(res.unknown_cost), **tok})
         if not res.ok:  # Gemini must get its hands from GPT-OSS: no GPT-OSS, no plan
-            raise PlanError(f"GPT-OSS map call failed: {redact(res.error)[:200]}")
+            raise PlanError(f"GPT-OSS map call failed: {redact(res.error)[:300]}")
         try:
             ctx += method.scout_text(method.parse_scout(extract_json(res.text), start).get("facts"), 5000).replace("read the merged result", "searched the repository for this goal")
         except PlanError:
@@ -1787,7 +1787,7 @@ def scout_pass(ctx):
     res, cost, tok = agents.call(chain, method.scout_prompt(ctx.plan["goal"], (ctx.plan.get("analysis") or {}).get("spec", ""), changed), agents.Opts(wt, agents.READ_TOOLS, cap, int(os.environ.get("FLOW_CALL_TIMEOUT", "300")), budget_exhausted=ctx.budget_exhausted, role="code", tag=ctx.pid), [])
     ctx.add_cost(cost, tok, role="scout", backend=res.backend, unknown=res.unknown_cost)
     if not res.ok:
-        return {"status": "not_run", "error": redact(res.error)[:200]}
+        return {"status": "not_run", "error": redact(res.error)[:300]}
     try:
         return method.parse_scout(extract_json(res.text), wt)
     except PlanError as e:
@@ -1802,7 +1802,7 @@ def _json_call(ctx, chain, prompt, opts, role):
         res, cost, tok = agents.call(chain, prompt + ("\n\nYour previous reply was not a JSON object. Reply with the JSON object only, no prose, no code fence." if attempt else ""), opts, [])
         ctx.add_cost(cost, tok, role=role, backend=res.backend, unknown=res.unknown_cost)
         if not res.ok:
-            raise PlanError(redact(res.error)[:200])
+            raise PlanError(redact(res.error)[:300])
         try:
             return extract_json(res.text)
         except PlanError as e:
@@ -2037,7 +2037,7 @@ def diagnose(tid):
             findings.append("reason: CI failure on the PR")
             action = "inspect the PR checks, fix, then resume"
         elif err:
-            findings.append(f"reason: {err[:200]}")
+            findings.append(f"reason: {err[:300]}")
             action = "read the report, fix, then resume"
         else:
             findings.append("reason: unknown failure with no error text")

@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Step agents get the whole spec and the confirmed requirements; a text that still has to be cut ends in ` [cut]`.
 - Recalled lessons keep their result instead of being cut at 200 characters.
 - A cut review diff names the files it does not show.
+- A long agent error keeps its start and its end, where the cause often is, and is classified as transient or permanent from the text before the cut.
 
 ### Changed
 
