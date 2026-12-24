@@ -181,6 +181,35 @@ def blast_radius(root, allowed):
     return {"ok": not findings, "findings": findings[:10]}
 
 
+def _fit(items, sep, room, most):
+    """At most `most` whole items within `room` chars, then "[more not shown]" (no number: the gates keep 10 at most); "[cut]" when not even one fits."""
+    for k in range(min(len(items), most), 0, -1):
+        text = sep.join(items[:k]) + (f"{sep}[more not shown]" if k < len(items) else "")
+        if len(text) <= room:
+            return text
+    return (sep.join(items)[:max(room - 5, 0)] + "[cut]")[:room]
+
+
+def failures(res, limit=1500):
+    """What the failed gates of a run_gates result found (findings, else files, else output tail), for a retry: each gets an equal share of `limit`."""
+    bad = {n: x for n, x in res["gates"].items() if not x["ok"]}
+    out = []
+    for n, x in bad.items():
+        found, files = x.get("findings"), x.get("files")
+        head = f'"{n}": '
+        room = max(limit // len(bad) - len(head) - 1, 1)
+        if found:
+            text = _fit([redact(f) for f in found], "; ", room, 5)
+        elif files:
+            text = _fit([redact(f) for f in files], ", ", room, len(files))
+        else:
+            text = redact("\n".join(x.get("tail") or []))
+            if len(text) > room:  # pytest text: the summary is at the end
+                text = ("[cut]" + text[len(text) - max(room - 5, 0):])[:room]
+        out.append(head + text)
+    return "\n".join(out)
+
+
 def run_gates(root=".", allowed=None):
     """allowed = the files a plan step declared; given, the blast_radius, security (hardening) and code_verify gates run too."""
     try:
@@ -230,7 +259,12 @@ def _run_gates(root, allowed):
         elif r.returncode == 124 and r.stderr.startswith("timeout after"):
             gates["tests"] = {"ok": False, "timeout": True, "findings": [r.stderr.strip()]}
         else:
-            gates["tests"] = {"ok": r.returncode == 0, "tail": r.stdout.strip().splitlines()[-1:]}
+            out = r.stdout.strip() or r.stderr.strip()  # a conftest that fails to import says so on stderr only
+            shown = redact(out)  # redact first: a cut key escapes the pattern
+            tail = shown[-4000:].splitlines()[-30:]
+            if "\n".join(tail) != "\n".join(shown.splitlines()):
+                tail.insert(0, "[cut]")
+            gates["tests"] = {"ok": r.returncode == 0, "tail": tail}
     else:
         gates["tests"] = {"ok": True, "skipped": "no tests found"}
 

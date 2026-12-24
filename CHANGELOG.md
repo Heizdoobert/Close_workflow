@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A retry says what failed.** The retry prompt of a task or a plan step names each failed gate with its findings, files or the end of the test output, and the acceptance output of stdout is no longer pushed out by a noisy stderr.
+
+### Changed
+
+- The `gate` field of the task status (`flow-task status`) now holds `ok`, the state of each gate and `failures`, as valid JSON within 1000 characters. It was the gate output cut at 1000 characters.
+
 ### Known gaps
 
 - Windows: file ACLs are not enforced (the owner is checked only on files opened for writing), `plan_submit` is not ported and `flowexec` is Linux only.

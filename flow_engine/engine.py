@@ -234,11 +234,17 @@ def status(tid):
     return d
 
 
-def _failed(gate_out):
-    try:
-        return [n for n, g in json.loads(gate_out)["gates"].items() if not g["ok"]]
-    except Exception:
-        return ["unknown"]
+def _failed(g):
+    return [n for n, x in g["gates"].items() if not x["ok"]]
+
+
+def _saved_gate(g):
+    """The gate field of the task status: valid JSON within 1000 characters, with every gate's state and what failed."""
+    state = {n: {k: x[k] for k in ("ok", "skipped") if k in x} for n, x in g["gates"].items()}
+    limit = 600
+    while len(text := json.dumps({"ok": g["ok"], "gates": state, "failures": gate.failures(g, limit)}, ensure_ascii=False)) > 1000 and limit:
+        limit = limit * 3 // 4  # JSON escaping makes the text longer than the limit
+    return text
 
 
 # A backticked path in the answer (`dir/file.py` or `dir/file.py:12`). ponytail: only paths with a "/" are checked;
@@ -312,7 +318,7 @@ def _execute(tid, message):
     t0 = time.time()
     rec = {"event": "exec", "task_id": tid, "model": model}
     tok = {"input_tokens": 0, "cache_read": 0, "cache_create": 0, "output_tokens": 0}
-    spent, attempt, ok, res, gate_out, first_fail, trace = 0.0, 0, False, agents.Result(False), "", "", []
+    spent, attempt, ok, res, gate_out, first_fail, trace = 0.0, 0, False, agents.Result(False), "", None, []
     prompt = bridge.recall(message) + message
     budget_hit = False
     with intake.transaction(ROOT) as db:  # BR-4: the cap is the task's pool, raised only via an approval with reason
@@ -338,13 +344,13 @@ def _execute(tid, message):
         ok = res.ok
         if ok and gated:
             g = gate.run_gates(workdir)
-            gate_out = json.dumps(g, ensure_ascii=False)
+            gate_out = _saved_gate(g)
             gate_failed, ok = not g["ok"], g["ok"]
         budget_hit = spent >= budget
         if ok or not gate_failed or attempt > retries or budget_hit:
             break
-        first_fail = first_fail or gate_out
-        prompt = f"{message}\n\nYour previous attempt failed these automated checks. Fix them:\n{gate_out[:1500]}"
+        first_fail = first_fail or g
+        prompt = f"{message}\n\nYour previous attempt failed these automated checks. Fix them:\n{gate.failures(g)}"
 
     result = (res.text or "")[:4000]
     if res.text:  # Redis keeps 4000 chars; the whole answer goes to a file
@@ -375,10 +381,10 @@ def _execute(tid, message):
         rec["gate_ok"] = not gate_failed
         if attempt > 1:  # a retry happened: keep the lesson so recall finds it next time
             outcome = "still failing after" if gate_failed else "fixed by"
-            bridge.record_recipe(",".join(_failed(first_fail)), f"task '{message[:80]}': {outcome} {attempt} attempts; first failure {first_fail[:300]}")
+            bridge.record_recipe(",".join(_failed(first_fail)), f"task '{message[:80]}': {outcome} {attempt} attempts; first failure {gate.failures(first_fail, 300)}")
     if ok:
         bridge.learn(tid, message, result)
-    _save_status(tid, **{k: v for k, v in rec.items() if k not in ("event", "task_id")}, result=result, gate=gate_out[:1000], finished=now())
+    _save_status(tid, **{k: v for k, v in rec.items() if k not in ("event", "task_id")}, result=result, gate=gate_out, finished=now())
     log(json.dumps({"ts": now(), "user": user(), **rec}, ensure_ascii=False))
     try:  # SRS v3.0: best-effort notification; a broken notifier never fails the task
         notify.notify(rec["status"], tid, detail=rec.get("error", ""), cost_usd=rec.get("cost_usd"))

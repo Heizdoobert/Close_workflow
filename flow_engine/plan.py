@@ -1175,14 +1175,18 @@ def accept(step, wt):
             except subprocess.TimeoutExpired:
                 _kill_group(p)
                 return {"cmd": cmd, "ok": False, "rc": None, "tail": f"timeout after {timeout} s", "timeout": True}
-        tail = redact((_tail(out) + _tail(err)).strip())[-600:]
-    return {"cmd": cmd, "ok": p.returncode == 0, "rc": p.returncode, "tail": tail}
+        raw_o, raw_e = _tail(out), _tail(err)
+        seen = redact((raw_o + raw_e).strip())[-500:]  # what the stuck check compares; "tail" is what the agent reads
+        o, e = redact(raw_o.strip()), redact(raw_e.strip())
+        e = e[-max(300, 599 - len(o)):]  # noisy stderr must not push stdout out of the 600
+        tail = "\n".join(x for x in (o[-(599 - len(e)):] if e else o[-600:], e) if x)
+    return {"cmd": cmd, "ok": p.returncode == 0, "rc": p.returncode, "tail": tail, "seen": seen}
 
 
 def _gate_details(g):
     """What the failed gates found (security, code_verify and blast_radius name file:line and rule), so a retry knows what to fix."""
-    bits = [f"{n}: {'; '.join(x['findings'][:5])}" for n, x in g["gates"].items() if not x["ok"] and x.get("findings")]
-    return ("\nFindings: " + " | ".join(bits))[:900] if bits else ""
+    bits = gate.failures(g)
+    return f"\nFindings: {bits}" if bits else ""
 
 
 def _gate_line(g):
@@ -1320,9 +1324,13 @@ def _claim(text):
     return found[-1] if found else None
 
 
-def _fail_hash(fb):
-    """Identity of a failure: digits stripped, so a line number or a timestamp moving does not make a new failure."""
-    return hashlib.sha256(re.sub(r"\d+", "", fb).encode()).hexdigest()[:12]
+def _fail_hash(g, acc):
+    """Identity of a failure: gate marks, the first findings and the end of the acceptance output, digits stripped, so a line number or a timestamp moving
+    does not make a new failure. Not the retry text: that says more, and what it adds changes from run to run."""
+    bits = [f"{n}: {'; '.join(x['findings'][:5])}" for n, x in g["gates"].items() if not x["ok"] and x.get("findings")]
+    found = ("\nFindings: " + " | ".join(bits))[:900] if bits else ""
+    text = f"Gates: {_gate_line(g)}{found}\nAcceptance `{acc['cmd']}` rc={acc.get('rc')}:\n{acc.get('seen', acc.get('tail', ''))[-500:]}"
+    return hashlib.sha256(re.sub(r"\d+", "", text).encode()).hexdigest()[:12]
 
 
 def _streak(prior):
@@ -1490,10 +1498,11 @@ def do_step(ctx, step, rescues_used=0):
             passed = True
             journal.append(ctx.pid, sid, {"n": n, "status": "passed", "backend": res.backend, "files": _touched(str(wt)), "summary": summary[:300], "reflection": _tagged(reflection, wt)})
             break
-        fb = f"Gates: {_gate_line(g)}{_gate_details(g)}\nAcceptance `{acc['cmd']}` rc={acc.get('rc')}:\n{acc.get('tail', '')[-500:]}"
-        first_fail = first_fail or fb
+        fb = f"Gates: {_gate_line(g)}{_gate_details(g)}\nAcceptance `{acc['cmd']}` rc={acc.get('rc')}:\n{acc.get('tail', '')}"
+        # the recipe is short: a gate failure by failed gate, an acceptance-only failure by its end
+        first_fail = first_fail or (gate.failures(g, 300) if not g["ok"] else f"acceptance `{acc['cmd'][:80]}` rc={acc.get('rc')}: {acc.get('tail', '')[-250:]}")
         failed_names = ",".join([k for k, x in g["gates"].items() if not x.get("skipped") and not x["ok"]] + ([] if acc["ok"] else ["acceptance"]))
-        fh = _fail_hash(fb)
+        fh = _fail_hash(g, acc)
         streak, last_hash = (streak + 1 if fh == last_hash else 1), fh
         journal.append(ctx.pid, sid, {"n": n, "status": "gate-failed" if not g["ok"] else "acceptance-failed", "backend": res.backend, "failed": failed_names.split(","),
                                       "files": _touched(str(wt)), "summary": summary[:300], "reflection": _tagged(reflection, wt), "hash": fh})
@@ -1510,7 +1519,7 @@ def do_step(ctx, step, rescues_used=0):
               handoff=claims.build_handoff(sid, _handoff_facts(wt, acc_last, ev.get("reflection", ""), ev.get("claimed")), str(wt)))
     # a code-level failure happened: keep the lesson (API errors are not lessons); a failure never overwrites a recipe that worked
     if first_fail and failed_names and (passed or not bridge.get_recipe(failed_names)):
-        bridge.record_recipe(failed_names, redact(f"step '{step['title'][:60]}': {'fixed after' if passed else 'still failing after'} {len(ev['attempts'])} attempts; first failure {first_fail[:300]}"))
+        bridge.record_recipe(failed_names, redact(f"step '{step['title'][:60]}': {'fixed after' if passed else 'still failing after'} {len(ev['attempts'])} attempts; first failure {first_fail}"))
         ev["recipe_recorded"] = failed_names
     if not passed:
         ev["uncommitted"] = git(str(wt), "status", "--porcelain", check=False).stdout.strip().splitlines()[:20]
