@@ -1496,6 +1496,7 @@ def do_step(ctx, step, rescues_used=0):
         ctx.save()
         if g["ok"] and acc["ok"]:
             passed = True
+            ev["tests_skipped"] = g["gates"].get("tests", {}).get("skipped", "")
             journal.append(ctx.pid, sid, {"n": n, "status": "passed", "backend": res.backend, "files": _touched(str(wt)), "summary": summary[:300], "reflection": _tagged(reflection, wt)})
             break
         fb = f"Gates: {_gate_line(g)}{_gate_details(g)}\nAcceptance `{acc['cmd']}` rc={acc.get('rc')}:\n{acc.get('tail', '')}"
@@ -1731,12 +1732,17 @@ def run(pid):
     finally:
         stop.set()
         state["finished"] = engine.now()
+        state["unverified"] = _unverified(plan, state)
         ctx.save()
         report(pid)
         write_status(pid)
         _mirror(pid, status=state["status"], cost_usd=round(ctx.spent, 6))
         engine.log(json.dumps({"ts": engine.now(), "event": "plan", "plan": pid, "status": state["status"], "cost_usd": round(ctx.spent, 6)}))
         lock.close()
+        try:  # display only, after every write: a full disk or a closed pipe must not lose the result
+            print(redact("\n".join(_unverified_lines(state))), file=sys.stderr, flush=True)  # not stdout: callers parse it; a background runner's stderr is run.log
+        except OSError:
+            pass
     return state["status"]
 
 
@@ -1747,7 +1753,27 @@ def integrate(ctx):
         if ctx.state["steps"][s["id"]]["status"] == "done" and s["acceptance"]:
             checks.append({"step": s["id"], **accept(s, str(ctx.plan_wt))})
     g = gate.run_gates(str(ctx.plan_wt))
-    return {"ok": all(c["ok"] for c in checks) and g["ok"], "acceptance": checks, "gates": _gate_line(g), "head": git(ctx.plan_wt, "rev-parse", "--short", "HEAD").stdout.strip()}
+    return {"ok": all(c["ok"] for c in checks) and g["ok"], "tests_skipped": g["gates"].get("tests", {}).get("skipped", ""), "acceptance": checks, "gates": _gate_line(g), "head": git(ctx.plan_wt, "rev-parse", "--short", "HEAD").stdout.strip()}
+
+
+def _unverified(plan, state):
+    """Steps counted as done without evidence. Record only: nothing reads it to decide a result."""
+    merged = (state.get("integration") or {}).get("tests_skipped", "")  # a step from an approved patch has no gate run of its own
+    out = []
+    for s in plan["steps"]:
+        ev = state["steps"][s["id"]]
+        if ev["status"] != "done":
+            continue
+        ran = ev.get("tests_skipped")  # seen in the step's own worktree: a test added by a later or parallel step is not there
+        tests = merged if ran is None else ran and f"{ran} (lúc chạy bước)"
+        why = [w for w in ("" if s["acceptance"] else "không có lệnh acceptance", tests) if w]
+        if why:
+            out.append({"step": s["id"], "title": s["title"], "reason": "; ".join(why)})
+    return out
+
+
+def _unverified_lines(state):
+    return [f"Chưa kiểm chứng: {len(state['unverified'])}"] + [f"- [{u['step']}] {u['title']}: {u['reason']}" for u in state["unverified"]]
 
 
 def plan_audit(ctx, kind):
@@ -2083,6 +2109,8 @@ def report(pid):
     L = [f"# Báo cáo kế hoạch {pid}: {st['status'].upper()}", "", f"- Mục tiêu: {plan['goal']}", f"- Branch để review: `flow/{pid}` (base `{plan['base'][:10]}`)",
          f"- Model/backend: {st.get('parent_model') or 'default'} | chain thực tế: {sorted({v.get('backend', '') for v in st['steps'].values() if v.get('backend')})}",
          f"- Chi phí: {_cost_text(st)} | thời gian: {st.get('duration_s', '?')}s | plan hash `{st.get('plan_hash', '')}`", ""]
+    if "unverified" in st:  # plans closed before this field have no list, which is not the same as zero
+        L += [*_unverified_lines(st), ""]
     pt = [e for e in st.get("plan_trace", []) if e["action"] != "done"]
     L += [f"- Lập kế hoạch bởi: {[e['backend'] for e in st.get('plan_trace', []) if e['action'] == 'done']}"] + [f"  - API {e['backend']} lần {e['attempt']}: {e['error'][:120]} → {e['action']}" for e in pt]
     L += ["", "## Làm rõ yêu cầu (phỏng vấn)", ""] + interview.report_md(plan.get("brief"))
