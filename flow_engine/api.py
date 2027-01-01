@@ -15,7 +15,7 @@ import threading
 import time
 
 from flow_engine import apiclient, apilog, apiprice
-from flow_engine.result import Result
+from flow_engine.result import Result, cut_error
 
 # Audit C3: api must not import engine (that edge closed the agents->api->engine->agents cycle).
 # engine installs its JSON-line writer here at import time; without it the attempt log line is
@@ -41,8 +41,9 @@ cache = {}  # sha256 key -> answer text
 _lock = threading.Lock()
 
 
-def _fail(msg, name, transient=False, retry_after=0.0, tokens=None, budget=False):
-    return Result(False, error=msg[:400], transient=transient, backend=name, retry_after=retry_after, tokens=dict(tokens or {}), budget=budget)
+def _fail(msg, name, transient=False, retry_after=0.0, tokens=None, budget=False, stream=False):
+    msg, _, permanent = cut_error(msg, stream)
+    return Result(False, error=msg, transient=transient, backend=name, retry_after=retry_after, tokens=dict(tokens or {}), budget=budget, permanent=permanent)
 
 
 def git_env():
@@ -138,7 +139,7 @@ def run_api(model, prompt, o):
     try:
         apiprice.price_for(model)  # a malformed FLOW_PRICE_* is a config error: fail before any request is sent
     except ValueError as e:
-        return _fail(f"invalid argument: {e}", name)
+        return _fail(f"invalid argument: {e}", name, stream=True)
     # ponytail: in-process only, and replaying a stored answer is safe only for an identical prompt on an identical tree (HEAD is the tree here)
     ckey = _cache_key(o.workdir, model, prompt) if os.environ.get("FLOW_API_CACHE") == "1" else None
     started = time.monotonic()
@@ -167,7 +168,7 @@ def run_api(model, prompt, o):
             else:
                 _breaker_rearm(provider)
             _log(o, provider, model, {}, 0.0, started, "transient" if e.transient else "error")
-            return _fail(str(e), name, transient=e.transient, retry_after=float(e.retry_after or 0.0))
+            return _fail(str(e), name, transient=e.transient, retry_after=float(e.retry_after or 0.0), stream=True)
         except (KeyError, IndexError, TypeError, AttributeError):
             _log(o, provider, model, {}, 0.0, started, "malformed")
             return _fail("malformed API response", name)

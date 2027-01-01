@@ -187,7 +187,7 @@ def run_task(task_dir, n):
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return {'reward': 1 if rc == 0 else 0, 'accept_exit': rc, 'exit_class': cls, 'cost_usd': round(cost, 6), 'tokens': tok, 'ok': res.ok,
-            'error': (res.error or '')[:200], 'backend': res.backend, 'out': out[-2000:], 'trace': trace, 'events': events,
+            'error': (res.error or '')[:300], 'backend': res.backend, 'out': out[-2000:], 'trace': trace, 'events': events,
             'turns': _max_turn(events), 'denied': sum(1 for ev in events if ev.get('denied') is True),
             'latency_ms': latency_ms, 'claims_verified': bool(res.ok) == (rc == 0)}
 

@@ -100,7 +100,7 @@ def scan(incoming: str | Path | None = None, logs: str | Path | None = None) -> 
             action = "requeue"
         else:
             action = "report"
-        rows.append({"tid": tid, "file": f.name, "error": error[:200], "category": cat, "requeue": requeue,
+        rows.append({"tid": tid, "file": f.name, "error": error[:300], "category": cat, "requeue": requeue,
                      "retry_count": rc, "action": action})
     return rows
 

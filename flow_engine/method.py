@@ -32,10 +32,37 @@ RULES = ("Work in this order: 1 research the repo (cite real files in analysis.r
          "step lists it in its files), 6 spec. Then 7 plan the steps.")
 SIMPLE = ("root_cause", "approach", "fix", "spec")
 CUT = 1500
+MARK = " [cut]"
+UTF8 = 4  # most bytes one character takes (Vietnamese: up to 3); source limits count characters, clip() counts bytes
+BRIEF_TEXT, BRIEF_ITEM, BRIEF_ITEMS = 600, 200, 6  # what interview.clean stores: characters of a text field, of a list item, items in a list
+AFFECTED = 800  # bytes of the affected list in a step brief
+MORE = re.compile(r"\[\+(\d+) more cut\]")  # the last entry of a list that was cut by count
+
+
+def _more(n: int) -> str:
+    return f"[+{n} more cut]"
+
+
+def split_more(items: list[Any]) -> tuple[list[Any], int]:
+    """(the entries, how many were cut) of a stored list."""
+    m = MORE.fullmatch(str(items[-1])) if items else None
+    return (items[:-1], int(m[1])) if m else (items, 0)
+
+
+def capped(items: list[Any], n: int, more: int = 0) -> list[Any]:
+    """The first n entries, then one that says how many are missing (`more` = already missing)."""
+    more += max(0, len(items) - n)
+    return items[:n] + ([_more(more)] if more else [])
 
 
 def _s(x: Any, n: int = CUT) -> str:
     return str(x or "").strip()[:n]
+
+
+def clip_chars(x: Any, n: int = CUT) -> str:
+    """_s that says so: a longer value ends in MARK, within n characters."""
+    s = str(x or "").strip()
+    return s if len(s) <= n else s[:n - len(MARK)] + MARK
 
 
 def research_path(x: Any) -> str:
@@ -68,13 +95,23 @@ def problems(a: Any, has_file: Callable[[str], bool]) -> list[str]:
     return out
 
 
+def _note_cut(rows: list[dict[str, str]], total: int, key: str) -> list[dict[str, str]]:
+    """Say on the text of the last kept row how many rows are missing: a row of its own would be read as a file or an option."""
+    if total > len(rows):
+        note = f" {_more(total - len(rows))}"
+        rows[-1][key] = rows[-1][key][:300 - len(note)] + note
+    return rows
+
+
 def clean(a: Any) -> dict[str, Any]:
     """Only the known keys, strings cut, so plan.json stays small and predictable."""
     b = a["blast_radius"]
-    return {"research": [{"file": research_path(_s(r.get("file"), 200)), "finding": _s(r.get("finding"), 300)} for r in a["research"] if isinstance(r, dict)][:8],
-            **{k: _s(a.get(k)) for k in SIMPLE},
-            "alternatives": [{"option": _s(x.get("option"), 300), "rejected_because": _s(x.get("rejected_because"), 300)} for x in a["alternatives"] if isinstance(x, dict)][:5],
-            "blast_radius": {"affected": [_s(x, 200) for x in b["affected"]][:12], "risks": _s(b.get("risks"), 500)}}
+    rs, alts = ([x for x in a[k] if isinstance(x, dict)] for k in ("research", "alternatives"))
+    hit = [clip_chars(x, 200) for x in b["affected"]]
+    return {"research": _note_cut([{"file": research_path(_s(r.get("file"), 200)), "finding": _s(r.get("finding"), 300)} for r in rs[:8]], len(rs), "finding"),
+            **{k: clip_chars(a.get(k)) for k in SIMPLE},
+            "alternatives": _note_cut([{"option": _s(x.get("option"), 300), "rejected_because": _s(x.get("rejected_because"), 300)} for x in alts[:5]], len(alts), "rejected_because"),
+            "blast_radius": {"affected": capped(hit, 12 if len(hit) <= 12 else 11), "risks": clip_chars(b.get("risks"), 500)}}
 
 
 def _as_list(x: Any) -> list[Any]:
@@ -86,13 +123,19 @@ def _cut(text: str, n: int) -> str:
     return text.encode()[:n].decode(errors="ignore")
 
 
-def brief(a: Any, limit: int = 1100) -> str:
+def clip(text: str, n: int) -> str:
+    """_cut that says so: longer text ends in MARK, within n bytes."""
+    return text if len(text.encode()) <= n else _cut(text, max(0, n - len(MARK))) + MARK
+
+
+def brief(a: Any, limit: int = 2 * CUT * UTF8 + AFFECTED + 200) -> str:  # fix + spec + affected + labels
     """What each step agent is told of the analysis: the chosen approach, the blast radius and the spec, within `limit` bytes."""
     if not a:
         return ""
-    t = (f"Plan analysis (follow it):\nfix: {_cut(a['fix'], 250)}\naffected, must keep working: {_cut('; '.join(a['blast_radius']['affected']) or 'nothing existing', 250)}\n"
-         f"spec: {_cut(a['spec'], 450)}\n")
-    return _cut(t, max(0, limit - 1)) + "\n"  # the newline is part of the limit
+    affected, more = split_more(a["blast_radius"]["affected"])  # the count stays outside the byte cap
+    t = (f"Plan analysis (follow it):\nfix: {clip(a['fix'], CUT * UTF8)}\naffected, must keep working: {clip('; '.join(affected) or 'nothing existing', AFFECTED)}{f'; {_more(more)}' if more else ''}\n"
+         f"spec: {clip(a['spec'], CUT * UTF8)}\n")
+    return clip(t, max(0, limit - 1)) + "\n"  # the newline is part of the limit
 
 
 def md(a: Any, each: int = 120) -> list[str]:
@@ -114,23 +157,72 @@ def report_md(a: Any) -> list[str]:
                f"**6. Spec:** {a['spec']}"])
 
 
-def cap_diff(diff: str, limit: int) -> str:
-    """Cut a diff at a line boundary under `limit` bytes, saying so."""
-    if len(diff.encode()) <= limit:
-        return diff
+FILE_CUT = "... (rest of this file not shown)\n"
+NAME, NAMES = 120, 1000  # bytes of one file name, and of the list of cut files in the final note
+
+
+def _file_name(part: str) -> str:
+    """The path of one file's diff. An agent chose it: printable characters only, NAME bytes at most."""
+    head = part.split("\n", 1)[0].removeprefix("diff --git ")
+    m = re.search(r' "?b/(.*?)"?$', head)
+    return clip("".join(c if c.isprintable() else "?" for c in (m.group(1) if m else head)), NAME)
+
+
+def _fit(names: list[str], limit: int) -> list[str]:
+    """The first names that fit in `limit` bytes, two bytes each for the separator."""
+    out: list[str] = []
+    for n in names:
+        limit -= len(n.encode()) + 2
+        if limit < 0:
+            break
+        out.append(n)
+    return out
+
+
+def _head_lines(text: str, limit: int) -> list[str]:
+    """The leading whole lines of `text` within `limit` bytes."""
     out, size = [], 0
-    for line in diff.splitlines():
+    for line in text.split("\n"):
         size += len(line.encode()) + 1
         if size > limit:
             break
         out.append(line)
-    return "\n".join(out) + f"\n... (diff cut at {limit} bytes: judge only the part shown and say what is unseen)"
+    return out
+
+
+def cap_diff(diff: str, limit: int) -> str:
+    """Cut a diff at line boundaries under `limit` bytes, saying so. With several files, the small ones stay whole and the others share the rest,
+    so none vanishes unnamed. The result is at most `limit` bytes plus a note of bounded size."""
+    if len(diff.encode()) <= limit:
+        return diff
+    note = f"... (diff cut at {limit} bytes: judge only the part shown and say what is unseen"
+    parts = [p for p in re.split(r"(?m)^(?=diff --git )", diff) if p]  # only at the start of a line: content lines begin with +, - or a space
+    if len(parts) < 2:
+        return "\n".join(_head_lines("\n".join(diff.splitlines()), limit)) + "\n" + note + ")"
+    sizes = [len(p.encode()) for p in parts]
+    order = sorted(range(len(parts)), key=sizes.__getitem__)
+    left, share, cut = limit, 0, set[int]()
+    for done, i in enumerate(order):  # smallest first: what a small file does not use of its share goes to the larger ones
+        share = left // (len(parts) - done)
+        if sizes[i] > share:
+            cut = set(order[done:])
+            break
+        left -= sizes[i]
+    names = [_file_name(p) for p in parts]
+    if any(share < len(parts[i].split("\n", 1)[0].encode()) + 1 + len(FILE_CUT) for i in cut):  # not even the headers fit: list the files
+        shown = _fit(names, limit)
+        return "".join(n + "\n" for n in shown) + f"{note}; no diff of the {len(names)} changed files fits, {len(shown)} are named above, {len(names) - len(shown)} are not)"
+    out = "".join("".join(line + "\n" for line in _head_lines(p, share - len(FILE_CUT))) + FILE_CUT if i in cut else p for i, p in enumerate(parts))
+    lost = [n for i, n in enumerate(names) if i in cut]
+    shown = _fit(lost, NAMES)
+    more = f" and {len(lost) - len(shown)} more" if len(shown) < len(lost) else ""
+    return out + ("" if out.endswith("\n") else "\n") + f"{note}; files cut: {', '.join(shown)}{more})"
 
 
 def scout_prompt(goal: str, spec: str, changed: Iterable[str]) -> str:
     return ("You are the scout of an automated engineering system. Read-only: do not edit anything. The merged result of a plan is in your current directory.\n"
             "Reviewers who decide whether to ship will rely on what you gather, so they do not have to read the repository again. Gather facts, do not judge.\n"
-            f"Goal: {goal}\nSpec: {_cut(spec, 600)}\nChanged files: {', '.join(changed)}\n\n"
+            f"Goal: {goal}\nSpec: {clip(spec, CUT * UTF8)}\nChanged files: {', '.join(changed)}\n\n"
             "Read every changed file and its tests. Collect up to 12 facts: for each public function or branch that changed, where it is called from, which test "
             "exercises it (or that none does), how error paths and edge cases of the spec are handled, anything touching input validation, files, processes or secrets.\n"
             'Reply with ONLY one JSON object: {"facts":[{"file":"path","line":0,"quote":"one line copied exactly from that file","note":"what this line shows"}]}\n'
@@ -171,7 +263,7 @@ def scout_text(facts: list[dict[str, Any]], limit: int = 6000) -> str:
 
 def review_prompt(goal: str, spec: str, changed: Iterable[str], diff: str, facts: str = "") -> str:
     return ("You are the review and simplification agent of an automated engineering system. You have no tools: judge only the goal, spec, diff and facts below, and say what you could not check.\n"
-            f"Goal: {goal}\nSpec: {_cut(spec, 600)}\nChanged files: {', '.join(changed)}\nDiff:\n{diff}\n\n{facts}"
+            f"Goal: {goal}\nSpec: {clip(spec, CUT * UTF8)}\nChanged files: {', '.join(changed)}\nDiff:\n{diff}\n\n{facts}"
             'Reply with ONLY one JSON object: {"review":[{"file":"","line":0,"severity":"high|medium|low","problem":"","fix":""}],"simplify":[{"file":"","what":""}],'
             '"edge_cases":["edge cases you checked"]}\n'
             "review = wrong logic, unhandled edge cases, callers or behaviour broken, lost behaviour. simplify = dead or duplicated code, needless abstraction, things to delete. "
@@ -213,10 +305,11 @@ def _scan_row(r: Any, gate_name: str, last: list[Any], done: list[Any], what: st
 
 
 def step_brief(plan: Any) -> str:
-    """What each step agent is told: the user's confirmed success criteria and non-goals, then the analysis."""
+    """What each step agent is told: what the user confirmed (not intent and why: the prompt has the goal), then the analysis."""
     b = plan.get("brief")
-    req = (f"Requirements the user confirmed: success: {_cut(b['success'], 200)}; must not change: {_cut('; '.join(b['impact']), 200)}; non-goals: {_cut('; '.join(b['non_goals']) or '-', 200)}; "
-           f"edge cases: {_cut('; '.join(b['risks']) or '-', 200)}\n" if b else "")
+    text, items = BRIEF_TEXT * UTF8, BRIEF_ITEMS * (BRIEF_ITEM + 2) * UTF8  # + 2: the "; " between items
+    req = (f"Requirements the user confirmed: success: {clip(b['success'], text)}; scope: {clip(b['scope'], text)}; constraints: {clip('; '.join(b['constraints']) or '-', items)}; must not change: {clip('; '.join(b['impact']), items)}; non-goals: {clip('; '.join(b['non_goals']) or '-', items)}; "
+           f"edge cases: {clip('; '.join(b['risks']) or '-', items)}\n" if b else "")
     return req + brief(plan.get("analysis"))
 
 
@@ -233,8 +326,8 @@ def coverage(plan: Any, st: Any) -> list[tuple[Any, ...]]:
     def has(k: str) -> tuple[str, str]:
         return ("MỘT PHẦN", f"có, {told}") if a and a.get(k) else no_a
     rows = [("Interview (làm rõ yêu cầu)", *((("OK" if b["confidence"] >= 95 and all(v == "known" for v in b["coverage"].values()) else "MỘT PHẦN"),
-                                                f"{len(b['qa'])} câu hỏi, {sum(v == 'known' for v in b['coverage'].values())}/{len(b['coverage'])} mục (ai, vì sao, ảnh hưởng, thành công, ràng buộc, ngoài phạm vi, rủi ro) đã rõ, độ tự tin {b['confidence']}% (agent tự báo), user xác nhận brief"
-                                                + (f"; còn {len(b['assumptions'])} giả định chưa xác nhận" if b["assumptions"] else "")) if b else ("THIẾU", "không phỏng vấn: yêu cầu đi thẳng vào plan"))),
+                                                f"{len(b['qa']) + b.get('qa_cut', 0)} câu hỏi, {sum(v == 'known' for v in b['coverage'].values())}/{len(b['coverage'])} mục (ai, vì sao, ảnh hưởng, thành công, ràng buộc, ngoài phạm vi, rủi ro) đã rõ, độ tự tin {b['confidence']}% (agent tự báo), user xác nhận brief"
+                                                + (f"; còn {sum((len(split_more(b['assumptions'])[0]), split_more(b['assumptions'])[1]))} giả định chưa xác nhận" if b["assumptions"] else "")) if b else ("THIẾU", "không phỏng vấn: yêu cầu đi thẳng vào plan"))),
             ("Research", *(("OK", f"{len(a['research'])} file dẫn chứng, đều tồn tại ở base") if a else no_a)), ("Thinking Why (nguyên nhân gốc)", *has("root_cause")),
             ("How can do that (cách làm)", *(("MỘT PHẦN", f"có + {len(a['alternatives'])} phương án bị loại, {told}") if a else no_a)), ("How can fix that (cách sửa)", *has("fix")),
             ("Did it effect anything (blast radius)", *(("OK", f"gate blast_radius qua ở {blast}/{len(done)} bước; cảnh báo: drift {sum(bool(e.get('drift')) for e in steps.values())}, "
@@ -273,7 +366,7 @@ def is_small(changed: Sequence[str], lines: int, diff: str) -> bool:
 
 def persona_prompt(name: str, goal: str, spec: str, changed: Iterable[str], diff: str, facts: str = "") -> str:
     return (f"You are the {name} persona of an automated engineering system's ship check. You have no tools: judge only the goal, spec, diff and facts below, and say what you could not check.\n"
-            f"{PERSONAS[name]}\nGoal: {goal}\nSpec: {_cut(spec, 600)}\nChanged files: {', '.join(changed)}\nDiff:\n{diff}\n\n{facts}"
+            f"{PERSONAS[name]}\nGoal: {goal}\nSpec: {clip(spec, CUT * UTF8)}\nChanged files: {', '.join(changed)}\nDiff:\n{diff}\n\n{facts}"
             'Reply with ONLY one JSON object: {"findings":[{"file":"","line":0,"severity":"","problem":"","fix":""}]'
             + (',"rollback_triggers":["observable signals that should make the team roll this change back"]' if name == "code-reviewer" else "")
             + '}. Report only what you can point to in the diff or in files it touches; an empty list when clean.')

@@ -89,7 +89,7 @@ def review(chain, analysis_md, report_md, machine_rows, cap, call, wt=None):
     res, cost, tok = call(chain, build_prompt(analysis_md, report_md, machine_rows), cap)
     unknown = getattr(res, "unknown_cost", 0)
     if not res or not getattr(res, "ok", False):
-        return {"status": "not_run", "error": str(getattr(res, "error", ""))[:200], "cost": cost, "cost_unknown": unknown, "tokens": tok}
+        return {"status": "not_run", "error": str(getattr(res, "error", ""))[:300], "cost": cost, "cost_unknown": unknown, "tokens": tok}
     try:
         parsed = parse(res.text)
     except ValueError:
@@ -186,7 +186,7 @@ def content_review(chain, claims, cap, call, wt=None):
         res, cost, tok = call(chain, build_content_prompt(sent), cap)
         unknown = getattr(res, "unknown_cost", 0)
         if not res or not getattr(res, "ok", False):
-            return {"status": "not_run", "error": str(getattr(res, "error", ""))[:200], "cost": cost, "cost_unknown": unknown, "tokens": tok}
+            return {"status": "not_run", "error": str(getattr(res, "error", ""))[:300], "cost": cost, "cost_unknown": unknown, "tokens": tok}
         try:
             parsed = parse_content(res.text)
         except ValueError:

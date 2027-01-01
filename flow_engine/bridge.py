@@ -246,7 +246,11 @@ def _mcp_recipe(result) -> str:
     return text
 
 
-def recall(message, max_bytes=1200, root=None):
+LEARN_MESSAGE_CHARS, LEARN_RESULT_CHARS = 150, 300
+ITEM_CHARS = len("task:  -> ") + LEARN_MESSAGE_CHARS + LEARN_RESULT_CHARS  # longest text learn writes: recall must not cut its lesson off
+
+
+def recall(message, max_bytes=1500, root=None):
     """Prior insights relevant to the task, as a short prompt prefix ('' when nothing useful). MCP-first, CLI fallback. Insights naming paths outside `root` (default FLOW_WORKDIR or cwd) are dropped."""
     if os.environ.get("FLOW_RECALL", "1") != "1":
         return ""
@@ -257,11 +261,16 @@ def recall(message, max_bytes=1200, root=None):
     if items is None:
         p = run_agent("memory", "search", "--query", message[:300], "--top-k", "3", timeout=30)
         try:
-            items = [r["content"][:200] for r in json.loads(p.stdout)]
+            items = [r["content"][:ITEM_CHARS] for r in json.loads(p.stdout)]
         except Exception:
             return ""
-    items = [i[:200] for i in items if local(i, root)]
-    text = "Known from earlier tasks (use only if relevant):\n" + "\n".join(f"- {i}" for i in items)
+    items = [i[:ITEM_CHARS] for i in items if local(i, root)]
+    text = "Known from earlier tasks (use only if relevant):"
+    for n, item in enumerate(items):
+        longer = f"{text}\n- {item}"
+        if n and len(longer.encode()) > max_bytes:  # drop whole items from the end; the top hit always stays
+            break
+        text = longer
     return text.encode()[:max_bytes].decode(errors="ignore") + "\n\n" if items else ""
 
 
@@ -269,7 +278,7 @@ def learn(task_id, message, result):
     """Index a finished task so the next recall can find it. MCP-first, CLI fallback."""
     if os.environ.get("FLOW_LEARN", "1") != "1" or not result:
         return
-    text = f"task: {message[:150]} -> {result[:300]}"
+    text = f"task: {message[:LEARN_MESSAGE_CHARS]} -> {result[:LEARN_RESULT_CHARS]}"
     ok, _r, _reason = _mcp_call("agent_memory_index", {"task_id": f"flow-{task_id}", "text": text}, timeout=60)
     if not ok and _reason != _UNCONFIRMED:
         run_agent("memory", "index", "--id", f"flow-{task_id}", "--category", "core_knowledge", "--content", text, timeout=60)
