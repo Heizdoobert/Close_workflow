@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- When a plan run ends, the steps that count as done without evidence (the tests gate was skipped, or there is no acceptance command) are listed under "Chưa kiểm chứng" in `report.md` and on the runner's stderr, and saved as `unverified` in `state.json`. No result, retry or status changes.
+
 ### Known gaps
 
 - Windows: file ACLs are not enforced (the owner is checked only on files opened for writing), `plan_submit` is not ported and `flowexec` is Linux only.
