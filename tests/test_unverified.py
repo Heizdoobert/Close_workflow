@@ -15,7 +15,7 @@ env = test_plan.env  # the fixture: repo, fake agents, temp home
 
 def _add_tests(repo):
     (repo / "tests").mkdir()
-    (repo / "tests" / "test_ok.py").write_text("def test_ok():\n    assert True\n")
+    (repo / "tests" / "test_ok.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
     sh(repo, "git", "add", "-A")
     sh(repo, "git", "-c", "user.email=a@b", "-c", "user.name=t", "commit", "-q", "-m", "tests")
 
@@ -26,7 +26,7 @@ def _run(env, capsys):
     capsys.readouterr()
     assert plan.approve(pid, wait_for=True) == "done"
     d = env.home / "plans" / pid
-    return json.loads((d / "state.json").read_text())["unverified"], capsys.readouterr().err, (d / "report.md").read_text()
+    return json.loads((d / "state.json").read_text(encoding="utf-8"))["unverified"], capsys.readouterr().err, (d / "report.md").read_text(encoding="utf-8")
 
 
 def _check(result, reason):
@@ -87,7 +87,7 @@ def test_a_broken_stderr_does_not_lose_the_result(env, monkeypatch, error):
     monkeypatch.setattr(sys, "stderr", Broken())
     assert plan.approve(pid, wait_for=True) == "done"
     d = env.home / "plans" / pid
-    assert json.loads((d / "state.json").read_text())["status"] == "done"
+    assert json.loads((d / "state.json").read_text(encoding="utf-8"))["status"] == "done"
     assert (d / "report.md").is_file()
 
 
